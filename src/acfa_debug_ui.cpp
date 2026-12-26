@@ -1,5 +1,6 @@
 #include "acfa_debug_ui.h"
 #include "acfa_lod_state.h"
+#include "acfa_mission_presets.h"
 #include "acfa_workbench_ipc.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -68,6 +70,13 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "27: Temporal Reproj Error (8x Jitter/MV)",
     "28: Upscaler Inputs Quad (Color/Depth/MV/Aux)",
     "29: Subpixel MVs High-Gain (x40 Drift Check)",
+    "30: Shadow Mask (t33: RT / VSM / CSM)",
+    "31: RT Shadow Raw / Hit Distance",
+    "32: Neural Spec: GGX Linear Roughness",
+    "33: Neural Spec: GGX Specular F0",
+    "34: Neural Spec: Tier (Amber=V1, Cyan=V2, Mag=Ovr)",
+    "35: VSM Clipmap Levels & Page Grid",
+    "36: Terrain Tessellation Mask & Heatmap",
 };
 
 constexpr std::array<const char*, 4> kSmaaPresetNames = {
@@ -190,11 +199,8 @@ bool ParseAndStoreUint(const std::string& val_str, uint32_t min_val, uint32_t ma
 std::atomic<int> g_preserved_launcher_aa_mode{-1};
 std::atomic<int> g_preserved_shadow_resolution_scale{-1};
 
-bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
-  const auto path = GetF6SettingsPath();
-  if (out_path) {
-    *out_path = path;
-  }
+bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesystem::path& path,
+                          bool visual_only = false) {
   std::error_code ec;
   if (!path.parent_path().empty()) {
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -209,8 +215,13 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   }
 
   out << std::fixed << std::setprecision(6);
-  out << "# Armored Core: For Answer - F6 Graphics Settings\n";
-  out << "# Automatically loaded on startup.\n\n";
+  if (visual_only) {
+    out << "# Armored Core: For Answer - Mission / Map Visual Preset\n";
+    out << "# Overrides Global Default (acfa_f6_settings.ini) visual settings for this mission/map.\n\n";
+  } else {
+    out << "# Armored Core: For Answer - F6 Graphics Settings\n";
+    out << "# Automatically loaded on startup.\n\n";
+  }
 
   out << "[gtao]\n";
   out << "gtao_enabled=" << bridge.gtao_enabled.load(std::memory_order_relaxed) << '\n';
@@ -246,6 +257,42 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << bridge.contact_shadow_flip_sun.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[shadows]\n";
+  out << "shadow_backend_mode="
+      << bridge.shadow_backend_mode.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_bypass_guest_csm="
+      << bridge.rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_sun_radius="
+      << bridge.rt_shadow_sun_radius.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_max_dist="
+      << bridge.rt_shadow_max_dist.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_samples="
+      << bridge.rt_shadow_samples.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_denoise_enabled="
+      << bridge.rt_shadow_denoise_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_temporal_alpha="
+      << bridge.rt_shadow_temporal_alpha.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_bias_normal="
+      << bridge.rt_shadow_bias_normal.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_bias_dist_scale="
+      << bridge.rt_shadow_bias_dist_scale.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_dynamic_actors="
+      << bridge.rt_shadow_dynamic_actors.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_volfog_enabled="
+      << bridge.rt_shadow_volfog_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_gi_seed_enabled="
+      << bridge.rt_shadow_gi_seed_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "rt_shadow_flip_sun="
+      << bridge.rt_shadow_flip_sun.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_pcf_taps=" << bridge.vsm_pcf_taps.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_pcf_radius=" << bridge.vsm_pcf_radius.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_normal_bias=" << bridge.vsm_normal_bias.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_slope_bias=" << bridge.vsm_slope_bias.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_max_dirty_pages=" << bridge.vsm_max_dirty_pages.load(std::memory_order_relaxed)
+      << '\n';
+  out << "vsm_static_cache_enabled="
+      << bridge.vsm_static_cache_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "vsm_debug_page_grid=" << bridge.vsm_debug_page_grid.load(std::memory_order_relaxed)
+      << '\n';
   out << "shadow_override_enabled="
       << bridge.shadow_override_enabled.load(std::memory_order_relaxed) << '\n';
   out << "shadow_filter_mode="
@@ -331,15 +378,17 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << '\n';
   out << "sharpen_halo_limit=" << bridge.sharpen_halo_limit.load(std::memory_order_relaxed) << '\n';
 
-  out << "\n[ssaa]\n";
-  out << "ssaa_filter=" << bridge.ssaa_filter.load(std::memory_order_relaxed) << '\n';
-  out << "ssaa_sharpness=" << bridge.ssaa_sharpness.load(std::memory_order_relaxed) << '\n';
-  out << "ssaa_mode=" << bridge.ssaa_mode.load(std::memory_order_relaxed) << '\n';
-  out << "ssaa_base_res=" << bridge.ssaa_base_res.load(std::memory_order_relaxed) << '\n';
-  out << "ssaa_calibrated_step=" << bridge.ssaa_calibrated_step.load(std::memory_order_relaxed)
-      << '\n';
-  out << "ssaa_calibrated_gpu_p95_ms="
-      << bridge.ssaa_calibrated_gpu_p95_ms.load(std::memory_order_relaxed) << '\n';
+  if (!visual_only) {
+    out << "\n[ssaa]\n";
+    out << "ssaa_filter=" << bridge.ssaa_filter.load(std::memory_order_relaxed) << '\n';
+    out << "ssaa_sharpness=" << bridge.ssaa_sharpness.load(std::memory_order_relaxed) << '\n';
+    out << "ssaa_mode=" << bridge.ssaa_mode.load(std::memory_order_relaxed) << '\n';
+    out << "ssaa_base_res=" << bridge.ssaa_base_res.load(std::memory_order_relaxed) << '\n';
+    out << "ssaa_calibrated_step=" << bridge.ssaa_calibrated_step.load(std::memory_order_relaxed)
+        << '\n';
+    out << "ssaa_calibrated_gpu_p95_ms="
+        << bridge.ssaa_calibrated_gpu_p95_ms.load(std::memory_order_relaxed) << '\n';
+  }
 
   out << "\n[smaa]\n";
   out << "smaa_enabled=" << bridge.smaa_enabled.load(std::memory_order_relaxed) << '\n';
@@ -372,55 +421,57 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
       << '\n';
   out << "rubicon_aa_vfx_reactive="
       << bridge.rubicon_aa_vfx_reactive.load(std::memory_order_relaxed) << '\n';
-  out << "\n[rubicon_sr]\n";
-  out << "rubicon_sr_mode=" << bridge.rubicon_sr_mode.load(std::memory_order_relaxed) << '\n';
-  out << "rubicon_sr_dynamic_mv=" << bridge.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed)
-      << '\n';
-  out << "rubicon_sr_mip_bias=" << bridge.rubicon_sr_mip_bias.load(std::memory_order_relaxed)
-      << '\n';
+  if (!visual_only) {
+    out << "\n[rubicon_sr]\n";
+    out << "rubicon_sr_mode=" << bridge.rubicon_sr_mode.load(std::memory_order_relaxed) << '\n';
+    out << "rubicon_sr_dynamic_mv=" << bridge.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed)
+        << '\n';
+    out << "rubicon_sr_mip_bias=" << bridge.rubicon_sr_mip_bias.load(std::memory_order_relaxed)
+        << '\n';
 
-  out << "\n[upscaling]\n";
-  out << "upscaler_backend=" << bridge.upscaler_backend.load(std::memory_order_relaxed) << '\n';
-  out << "upscaler_mode=" << bridge.upscaler_mode.load(std::memory_order_relaxed) << '\n';
-  out << "upscaler_base_res=" << bridge.upscaler_base_res.load(std::memory_order_relaxed) << '\n';
-  out << "upscaler_target_w=" << bridge.upscaler_target_w.load(std::memory_order_relaxed) << '\n';
-  out << "upscaler_target_h=" << bridge.upscaler_target_h.load(std::memory_order_relaxed) << '\n';
-  if (const int laa = g_preserved_launcher_aa_mode.load(std::memory_order_relaxed);
-      laa >= 0 && laa <= 6) {
-    out << "launcher_aa_mode=" << laa << '\n';
+    out << "\n[upscaling]\n";
+    out << "upscaler_backend=" << bridge.upscaler_backend.load(std::memory_order_relaxed) << '\n';
+    out << "upscaler_mode=" << bridge.upscaler_mode.load(std::memory_order_relaxed) << '\n';
+    out << "upscaler_base_res=" << bridge.upscaler_base_res.load(std::memory_order_relaxed) << '\n';
+    out << "upscaler_target_w=" << bridge.upscaler_target_w.load(std::memory_order_relaxed) << '\n';
+    out << "upscaler_target_h=" << bridge.upscaler_target_h.load(std::memory_order_relaxed) << '\n';
+    if (const int laa = g_preserved_launcher_aa_mode.load(std::memory_order_relaxed);
+        laa >= 0 && laa <= 6) {
+      out << "launcher_aa_mode=" << laa << '\n';
+    }
+
+    out << "\n[dlss]\n";
+    out << "dlss_preset=" << bridge.dlss_preset.load(std::memory_order_relaxed) << '\n';
+    out << "dlss_auto_exposure=" << bridge.dlss_auto_exposure.load(std::memory_order_relaxed) << '\n';
+    out << "dlss_mip_bias_extra=" << bridge.dlss_mip_bias_extra.load(std::memory_order_relaxed)
+        << '\n';
+    out << "dlss_jitter_sign_flip=" << bridge.dlss_jitter_sign_flip.load(std::memory_order_relaxed)
+        << '\n';
+    out << "dlss_mv_sign_flip=" << bridge.dlss_mv_sign_flip.load(std::memory_order_relaxed) << '\n';
+
+    out << "\n[fsr]\n";
+    out << "fsr_auto_exposure=" << bridge.fsr_auto_exposure.load(std::memory_order_relaxed) << '\n';
+    out << "fsr_sharpness=" << bridge.fsr_sharpness.load(std::memory_order_relaxed) << '\n';
+    out << "fsr_mip_bias_extra=" << bridge.fsr_mip_bias_extra.load(std::memory_order_relaxed) << '\n';
+
+    out << "\n[xess]\n";
+    out << "xess_auto_exposure=" << bridge.xess_auto_exposure.load(std::memory_order_relaxed) << '\n';
+    out << "xess_mip_bias_extra=" << bridge.xess_mip_bias_extra.load(std::memory_order_relaxed)
+        << '\n';
+
+    const uint32_t ll_mode_save = bridge.low_latency_mode.load(std::memory_order_relaxed);
+    out << "\n[low_latency]\n";
+    out << "low_latency_mode=" << ll_mode_save << '\n';
+    out << "low_latency_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
+        << '\n';
+
+    out << "\n[reflex]\n";
+    out << "reflex_mode=" << (ll_mode_save <= 2u ? ll_mode_save : 0u) << '\n';
+    out << "reflex_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
+        << '\n';
+    out << "reflex_markers_enabled=" << bridge.reflex_markers_enabled.load(std::memory_order_relaxed)
+        << '\n';
   }
-
-  out << "\n[dlss]\n";
-  out << "dlss_preset=" << bridge.dlss_preset.load(std::memory_order_relaxed) << '\n';
-  out << "dlss_auto_exposure=" << bridge.dlss_auto_exposure.load(std::memory_order_relaxed) << '\n';
-  out << "dlss_mip_bias_extra=" << bridge.dlss_mip_bias_extra.load(std::memory_order_relaxed)
-      << '\n';
-  out << "dlss_jitter_sign_flip=" << bridge.dlss_jitter_sign_flip.load(std::memory_order_relaxed)
-      << '\n';
-  out << "dlss_mv_sign_flip=" << bridge.dlss_mv_sign_flip.load(std::memory_order_relaxed) << '\n';
-
-  out << "\n[fsr]\n";
-  out << "fsr_auto_exposure=" << bridge.fsr_auto_exposure.load(std::memory_order_relaxed) << '\n';
-  out << "fsr_sharpness=" << bridge.fsr_sharpness.load(std::memory_order_relaxed) << '\n';
-  out << "fsr_mip_bias_extra=" << bridge.fsr_mip_bias_extra.load(std::memory_order_relaxed) << '\n';
-
-  out << "\n[xess]\n";
-  out << "xess_auto_exposure=" << bridge.xess_auto_exposure.load(std::memory_order_relaxed) << '\n';
-  out << "xess_mip_bias_extra=" << bridge.xess_mip_bias_extra.load(std::memory_order_relaxed)
-      << '\n';
-
-  const uint32_t ll_mode_save = bridge.low_latency_mode.load(std::memory_order_relaxed);
-  out << "\n[low_latency]\n";
-  out << "low_latency_mode=" << ll_mode_save << '\n';
-  out << "low_latency_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
-      << '\n';
-
-  out << "\n[reflex]\n";
-  out << "reflex_mode=" << (ll_mode_save <= 2u ? ll_mode_save : 0u) << '\n';
-  out << "reflex_fps_limit=" << bridge.low_latency_fps_limit.load(std::memory_order_relaxed)
-      << '\n';
-  out << "reflex_markers_enabled=" << bridge.reflex_markers_enabled.load(std::memory_order_relaxed)
-      << '\n';
 
   out << "\n[volumetric_fog]\n";
   out << "volfog_enabled=" << bridge.volfog_enabled.load(std::memory_order_relaxed) << '\n';
@@ -521,18 +572,64 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
   out << "synth_normal_neural_opengl_y="
       << bridge.synth_normal_neural_opengl_y.load(std::memory_order_relaxed) << '\n';
 
-  out << "\n[debug]\n";
-  out << "depth_reversed_mode=" << bridge.depth_reversed_mode.load(std::memory_order_relaxed)
+  out << "\n[neural_specular]\n";
+  out << "synth_spec_mode=" << bridge.synth_spec_mode.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_rough_blend=" << bridge.synth_spec_rough_blend.load(std::memory_order_relaxed)
       << '\n';
-  out << "auto_camera_planes=" << bridge.auto_camera_planes.load(std::memory_order_relaxed) << '\n';
-  out << "depth_near=" << bridge.depth_near.load(std::memory_order_relaxed) << '\n';
-  out << "depth_far=" << bridge.depth_far.load(std::memory_order_relaxed) << '\n';
-  out << "depth_vis_scale=" << bridge.depth_vis_scale.load(std::memory_order_relaxed) << '\n';
-  out << "decode_scene_7e3=" << bridge.decode_scene_7e3.load(std::memory_order_relaxed) << '\n';
-  out << "shadow_contrast=" << bridge.shadow_contrast.load(std::memory_order_relaxed) << '\n';
-  out << "grid_scale=" << bridge.grid_scale.load(std::memory_order_relaxed) << '\n';
-  out << "matrix_transpose=" << bridge.matrix_transpose.load(std::memory_order_relaxed) << '\n';
-  out << "split_pos=" << bridge.split_pos.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_f0_blend=" << bridge.synth_spec_f0_blend.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_spec_f0_gain=" << bridge.synth_spec_f0_gain.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_rough_scale=" << bridge.synth_spec_rough_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_spec_rough_bias=" << bridge.synth_spec_rough_bias.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_spec_metallic_sens="
+      << bridge.synth_spec_metallic_sens.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_cavity_strength="
+      << bridge.synth_spec_cavity_strength.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_tf1_fusion=" << bridge.synth_spec_tf1_fusion.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_spec_max_gens_per_frame="
+      << bridge.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_enabled="
+      << bridge.synth_spec_neural_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_overlap="
+      << bridge.synth_spec_neural_overlap.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_pacing="
+      << bridge.synth_spec_neural_pacing.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[terrain_tess]\n";
+  out << "terrain_tess_enabled=" << bridge.terrain_tess_enabled.load(std::memory_order_relaxed)
+      << '\n';
+  out << "terrain_tess_max_factor="
+      << bridge.terrain_tess_max_factor.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_target_px="
+      << bridge.terrain_tess_target_px.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_phong_alpha="
+      << bridge.terrain_tess_phong_alpha.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_disp_amp="
+      << bridge.terrain_tess_disp_amp.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_tex_relief="
+      << bridge.terrain_tess_tex_relief.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_min_extent="
+      << bridge.terrain_tess_min_extent.load(std::memory_order_relaxed) << '\n';
+  out << "terrain_tess_shadow_subdiv="
+      << bridge.terrain_tess_shadow_subdiv.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[debug]\n";
+  if (!visual_only) {
+    out << "depth_reversed_mode=" << bridge.depth_reversed_mode.load(std::memory_order_relaxed)
+        << '\n';
+    out << "auto_camera_planes=" << bridge.auto_camera_planes.load(std::memory_order_relaxed) << '\n';
+    out << "depth_near=" << bridge.depth_near.load(std::memory_order_relaxed) << '\n';
+    out << "depth_far=" << bridge.depth_far.load(std::memory_order_relaxed) << '\n';
+    out << "depth_vis_scale=" << bridge.depth_vis_scale.load(std::memory_order_relaxed) << '\n';
+    out << "decode_scene_7e3=" << bridge.decode_scene_7e3.load(std::memory_order_relaxed) << '\n';
+    out << "shadow_contrast=" << bridge.shadow_contrast.load(std::memory_order_relaxed) << '\n';
+    out << "grid_scale=" << bridge.grid_scale.load(std::memory_order_relaxed) << '\n';
+    out << "matrix_transpose=" << bridge.matrix_transpose.load(std::memory_order_relaxed) << '\n';
+    out << "split_pos=" << bridge.split_pos.load(std::memory_order_relaxed) << '\n';
+  }
   out << "planar_reflection_half_res="
       << bridge.planar_reflection_half_res.load(std::memory_order_relaxed) << '\n';
 
@@ -556,16 +653,33 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
     out << "promote_shadow_receiver=" << ms.promote_shadow_receiver.load(std::memory_order_relaxed)
         << '\n';
   }
+  {
+    const auto& sky = GetSkySunAlignState();
+    out << "\n[sky_align]\n";
+    out << "align_skybox_to_sun=" << sky.align_skybox_to_sun.load(std::memory_order_relaxed)
+        << '\n';
+  }
 
   out.flush();
   return out.good();
 }
 
-bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
+bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
   const auto path = GetF6SettingsPath();
   if (out_path) {
     *out_path = path;
   }
+  return SaveF6SettingsToPath(bridge, path, false);
+}
+
+bool IsGlobalNonVisualSection(std::string_view sec) {
+  return sec == "ssaa" || sec == "rubicon_sr" || sec == "upscaling" || sec == "dlss" ||
+         sec == "fsr" || sec == "xess" || sec == "low_latency" || sec == "reflex" ||
+         sec == "performance";
+}
+
+bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem::path& path,
+                            bool visual_only = false) {
   std::ifstream in(path);
   if (!in.is_open()) {
     return false;
@@ -577,10 +691,18 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
   bool saw_upscaler_backend = false;
   bool saw_low_latency_mode = false;
   bool saw_low_latency_fps = false;
+  std::string cur_section;
   std::string line;
   while (std::getline(in, line)) {
     const std::string trimmed = Trim(line);
-    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';' || trimmed[0] == '[') {
+    if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') {
+      continue;
+    }
+    if (trimmed[0] == '[') {
+      const size_t close = trimmed.find(']');
+      if (close != std::string::npos && close > 1u) {
+        cur_section = Trim(std::string_view(trimmed).substr(1u, close - 1u));
+      }
       continue;
     }
     const size_t eq = trimmed.find('=');
@@ -591,6 +713,30 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     const std::string val = Trim(std::string_view(trimmed).substr(eq + 1));
     if (key.empty() || val.empty()) {
       continue;
+    }
+    if (visual_only) {
+      if (IsGlobalNonVisualSection(cur_section)) {
+        continue;
+      }
+      if (cur_section == "debug" && key != "planar_reflection_half_res") {
+        continue;
+      }
+      // Also guard global keys even if a legacy file lacks section headers.
+      if (key.starts_with("upscaler_") || key.starts_with("rubicon_sr_") ||
+          key.starts_with("dlss_") || key.starts_with("fsr_") ||
+          key.starts_with("xess_") || key.starts_with("low_latency_") ||
+          key.starts_with("reflex_") || key.starts_with("ssaa_") ||
+          key == "launcher_aa_mode" || key == "single_tile_enabled" ||
+          key == "xenos_disable_2x_msaa" || key == "host_resolve_bypass_enabled" ||
+          key == "zprepass_enabled" || key == "shadow_mask_enabled" ||
+          key == "volfog_froxel_enabled" || key == "gi_checkerboard_enabled" ||
+          key == "rt_xfer_skip_color_to_stencil" || key == "perf_show_mini_hud" ||
+          key == "depth_reversed_mode" || key == "auto_camera_planes" || key == "depth_near" ||
+          key == "depth_far" || key == "depth_vis_scale" || key == "decode_scene_7e3" ||
+          key == "shadow_contrast" || key == "grid_scale" || key == "matrix_transpose" ||
+          key == "split_pos") {
+        continue;
+      }
     }
 
     // [gtao]
@@ -636,7 +782,47 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, bridge.contact_shadow_flip_sun);
     }
     // [shadows]
-    else if (key == "shadow_override_enabled") {
+    else if (key == "shadow_backend_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.shadow_backend_mode);
+    } else if (key == "rt_shadow_bypass_guest_csm") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_bypass_guest_csm);
+    } else if (key == "rt_shadow_sun_radius") {
+      ParseAndStoreFloat(val, 0.0f, 0.06f, bridge.rt_shadow_sun_radius);
+    } else if (key == "rt_shadow_max_dist") {
+      ParseAndStoreFloat(val, 500.0f, 30000.0f, bridge.rt_shadow_max_dist);
+    } else if (key == "rt_shadow_samples") {
+      ParseAndStoreUint(val, 1u, 2u, bridge.rt_shadow_samples);
+    } else if (key == "rt_shadow_denoise_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_denoise_enabled);
+    } else if (key == "rt_shadow_temporal_alpha") {
+      ParseAndStoreFloat(val, 0.04f, 0.50f, bridge.rt_shadow_temporal_alpha);
+    } else if (key == "rt_shadow_bias_normal") {
+      ParseAndStoreFloat(val, 0.001f, 0.50f, bridge.rt_shadow_bias_normal);
+    } else if (key == "rt_shadow_bias_dist_scale") {
+      ParseAndStoreFloat(val, 0.0f, 0.02f, bridge.rt_shadow_bias_dist_scale);
+    } else if (key == "rt_shadow_dynamic_actors") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_dynamic_actors);
+    } else if (key == "rt_shadow_volfog_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_volfog_enabled);
+    } else if (key == "rt_shadow_gi_seed_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_gi_seed_enabled);
+    } else if (key == "rt_shadow_flip_sun") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rt_shadow_flip_sun);
+    } else if (key == "vsm_pcf_taps") {
+      ParseAndStoreUint(val, 1u, 12u, bridge.vsm_pcf_taps);
+    } else if (key == "vsm_pcf_radius") {
+      ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.vsm_pcf_radius);
+    } else if (key == "vsm_normal_bias") {
+      ParseAndStoreFloat(val, 0.05f, 4.0f, bridge.vsm_normal_bias);
+    } else if (key == "vsm_slope_bias") {
+      ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.vsm_slope_bias);
+    } else if (key == "vsm_max_dirty_pages") {
+      ParseAndStoreUint(val, 16u, 256u, bridge.vsm_max_dirty_pages);
+    } else if (key == "vsm_static_cache_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.vsm_static_cache_enabled);
+    } else if (key == "vsm_debug_page_grid") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.vsm_debug_page_grid);
+    } else if (key == "shadow_override_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.shadow_override_enabled);
     } else if (key == "shadow_filter_mode") {
       ParseAndStoreUint(val, 0u, 2u, bridge.shadow_filter_mode);
@@ -1009,6 +1195,52 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
     } else if (key == "synth_normal_neural_opengl_y") {
       ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_neural_opengl_y);
     }
+    // [neural_specular]
+    else if (key == "synth_spec_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.synth_spec_mode);
+    } else if (key == "synth_spec_rough_blend") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_spec_rough_blend);
+    } else if (key == "synth_spec_f0_blend") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_spec_f0_blend);
+    } else if (key == "synth_spec_f0_gain") {
+      ParseAndStoreFloat(val, 0.25f, 2.5f, bridge.synth_spec_f0_gain);
+    } else if (key == "synth_spec_rough_scale") {
+      ParseAndStoreFloat(val, 0.25f, 2.0f, bridge.synth_spec_rough_scale);
+    } else if (key == "synth_spec_rough_bias") {
+      ParseAndStoreFloat(val, -0.4f, 0.4f, bridge.synth_spec_rough_bias);
+    } else if (key == "synth_spec_metallic_sens") {
+      ParseAndStoreFloat(val, 0.0f, 1.5f, bridge.synth_spec_metallic_sens);
+    } else if (key == "synth_spec_cavity_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.synth_spec_cavity_strength);
+    } else if (key == "synth_spec_tf1_fusion") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.synth_spec_tf1_fusion);
+    } else if (key == "synth_spec_max_gens_per_frame") {
+      ParseAndStoreUint(val, 1u, 32u, bridge.synth_spec_max_gens_per_frame);
+    } else if (key == "synth_spec_neural_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.synth_spec_neural_enabled);
+    } else if (key == "synth_spec_neural_overlap") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.synth_spec_neural_overlap);
+    } else if (key == "synth_spec_neural_pacing") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.synth_spec_neural_pacing);
+    }
+    // [terrain_tess]
+    else if (key == "terrain_tess_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.terrain_tess_enabled);
+    } else if (key == "terrain_tess_max_factor") {
+      ParseAndStoreFloat(val, 2.0f, 32.0f, bridge.terrain_tess_max_factor);
+    } else if (key == "terrain_tess_target_px") {
+      ParseAndStoreFloat(val, 6.0f, 32.0f, bridge.terrain_tess_target_px);
+    } else if (key == "terrain_tess_phong_alpha") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.terrain_tess_phong_alpha);
+    } else if (key == "terrain_tess_disp_amp") {
+      ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.terrain_tess_disp_amp);
+    } else if (key == "terrain_tess_tex_relief") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.terrain_tess_tex_relief);
+    } else if (key == "terrain_tess_min_extent") {
+      ParseAndStoreFloat(val, 100.0f, 1000.0f, bridge.terrain_tess_min_extent);
+    } else if (key == "terrain_tess_shadow_subdiv") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.terrain_tess_shadow_subdiv);
+    }
     // [debug]
     else if (key == "depth_reversed_mode") {
       ParseAndStoreUint(val, 0u, 2u, bridge.depth_reversed_mode);
@@ -1044,6 +1276,8 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().replace_sparse_retail_smd);
     } else if (key == "promote_shadow_receiver") {
       ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().promote_shadow_receiver);
+    } else if (key == "align_skybox_to_sun") {
+      ParseAndStoreUint(val, 0u, 1u, GetSkySunAlignState().align_skybox_to_sun);
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -1054,13 +1288,22 @@ bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_pat
       bridge.shadow_c0_bias_scale.load(std::memory_order_relaxed) <= 0.001f) {
     bridge.shadow_c0_bias_scale.store(1.0f, std::memory_order_relaxed);
   }
-  if (!saw_upscaler_backend && bridge.rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
+  if (!visual_only && !saw_upscaler_backend &&
+      bridge.rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
     bridge.upscaler_backend.store(1u, std::memory_order_relaxed);
   }
   if (bridge.gtao_enabled.load(std::memory_order_relaxed) == 0u) {
     bridge.gi_enabled.store(0u, std::memory_order_relaxed);
   }
   return true;
+}
+
+bool LoadF6Settings(AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
+  const auto path = GetF6SettingsPath();
+  if (out_path) {
+    *out_path = path;
+  }
+  return LoadF6SettingsFromPath(bridge, path, false);
 }
 
 void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
@@ -1107,6 +1350,50 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.contact_shadow_flip_sun.store(
       defaults.contact_shadow_flip_sun.load(std::memory_order_relaxed), std::memory_order_relaxed);
   // [shadows]
+  bridge.shadow_backend_mode.store(defaults.shadow_backend_mode.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.rt_shadow_bypass_guest_csm.store(
+      defaults.rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.rt_shadow_sun_radius.store(defaults.rt_shadow_sun_radius.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.rt_shadow_max_dist.store(defaults.rt_shadow_max_dist.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.rt_shadow_samples.store(defaults.rt_shadow_samples.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.rt_shadow_denoise_enabled.store(
+      defaults.rt_shadow_denoise_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.rt_shadow_temporal_alpha.store(
+      defaults.rt_shadow_temporal_alpha.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.rt_shadow_bias_normal.store(defaults.rt_shadow_bias_normal.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.rt_shadow_bias_dist_scale.store(
+      defaults.rt_shadow_bias_dist_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.rt_shadow_dynamic_actors.store(
+      defaults.rt_shadow_dynamic_actors.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.rt_shadow_volfog_enabled.store(
+      defaults.rt_shadow_volfog_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.rt_shadow_gi_seed_enabled.store(
+      defaults.rt_shadow_gi_seed_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.rt_shadow_flip_sun.store(defaults.rt_shadow_flip_sun.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.vsm_pcf_taps.store(defaults.vsm_pcf_taps.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.vsm_pcf_radius.store(defaults.vsm_pcf_radius.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.vsm_normal_bias.store(defaults.vsm_normal_bias.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.vsm_slope_bias.store(defaults.vsm_slope_bias.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.vsm_max_dirty_pages.store(defaults.vsm_max_dirty_pages.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.vsm_static_cache_enabled.store(
+      defaults.vsm_static_cache_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.vsm_debug_page_grid.store(defaults.vsm_debug_page_grid.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
   bridge.shadow_override_enabled.store(
       defaults.shadow_override_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
   bridge.shadow_filter_mode.store(
@@ -1424,6 +1711,57 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.synth_normal_neural_opengl_y.store(
       defaults.synth_normal_neural_opengl_y.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
+  // [neural_specular]
+  bridge.synth_spec_mode.store(defaults.synth_spec_mode.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.synth_spec_rough_blend.store(
+      defaults.synth_spec_rough_blend.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_spec_f0_blend.store(defaults.synth_spec_f0_blend.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.synth_spec_f0_gain.store(defaults.synth_spec_f0_gain.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.synth_spec_rough_scale.store(
+      defaults.synth_spec_rough_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_spec_rough_bias.store(
+      defaults.synth_spec_rough_bias.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_spec_metallic_sens.store(
+      defaults.synth_spec_metallic_sens.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_spec_cavity_strength.store(
+      defaults.synth_spec_cavity_strength.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_spec_tf1_fusion.store(
+      defaults.synth_spec_tf1_fusion.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.synth_spec_max_gens_per_frame.store(
+      defaults.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_spec_neural_enabled.store(
+      defaults.synth_spec_neural_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_spec_neural_overlap.store(
+      defaults.synth_spec_neural_overlap.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.synth_spec_neural_pacing.store(
+      defaults.synth_spec_neural_pacing.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [terrain_tess]
+  bridge.terrain_tess_enabled.store(defaults.terrain_tess_enabled.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.terrain_tess_max_factor.store(
+      defaults.terrain_tess_max_factor.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_target_px.store(
+      defaults.terrain_tess_target_px.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_phong_alpha.store(
+      defaults.terrain_tess_phong_alpha.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_disp_amp.store(
+      defaults.terrain_tess_disp_amp.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_tex_relief.store(
+      defaults.terrain_tess_tex_relief.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_min_extent.store(
+      defaults.terrain_tess_min_extent.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_wireframe.store(
+      defaults.terrain_tess_wireframe.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.terrain_tess_shadow_subdiv.store(
+      defaults.terrain_tess_shadow_subdiv.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
   // [debug]
   bridge.depth_reversed_mode.store(defaults.depth_reversed_mode.load(std::memory_order_relaxed),
                                    std::memory_order_relaxed);
@@ -1474,14 +1812,166 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
         ms_defaults.promote_shadow_receiver.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
   }
+  {
+    const SkySunAlignState sky_defaults{};
+    auto& sky = GetSkySunAlignState();
+    sky.align_skybox_to_sun.store(
+        sky_defaults.align_skybox_to_sun.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
+  }
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
+  static std::mutex s_load_mtx;
   static bool loaded = false;
+  std::lock_guard<std::mutex> lk(s_load_mtx);
   if (!loaded && bridge) {
     loaded = true;
     LoadF6Settings(*bridge);
   }
+}
+
+void ResetVisualSettingsToDefaults(AcfaFoundationBridge& bridge) {
+  // Preserve hardware / upscaler / low-latency / SSAA / performance / debug-view settings so
+  // switching missions never changes resolution, DLSS/FSR/XeSS, Reflex FPS cap, or debug views.
+  const uint32_t s_up_backend = bridge.upscaler_backend.load(std::memory_order_relaxed);
+  const uint32_t s_up_mode = bridge.upscaler_mode.load(std::memory_order_relaxed);
+  const uint32_t s_up_base = bridge.upscaler_base_res.load(std::memory_order_relaxed);
+  const uint32_t s_up_tw = bridge.upscaler_target_w.load(std::memory_order_relaxed);
+  const uint32_t s_up_th = bridge.upscaler_target_h.load(std::memory_order_relaxed);
+  const uint32_t s_dlss_pre = bridge.dlss_preset.load(std::memory_order_relaxed);
+  const uint32_t s_dlss_ae = bridge.dlss_auto_exposure.load(std::memory_order_relaxed);
+  const float s_dlss_mb = bridge.dlss_mip_bias_extra.load(std::memory_order_relaxed);
+  const uint32_t s_dlss_jf = bridge.dlss_jitter_sign_flip.load(std::memory_order_relaxed);
+  const uint32_t s_dlss_mf = bridge.dlss_mv_sign_flip.load(std::memory_order_relaxed);
+  const uint32_t s_fsr_ae = bridge.fsr_auto_exposure.load(std::memory_order_relaxed);
+  const float s_fsr_sh = bridge.fsr_sharpness.load(std::memory_order_relaxed);
+  const float s_fsr_mb = bridge.fsr_mip_bias_extra.load(std::memory_order_relaxed);
+  const uint32_t s_xess_ae = bridge.xess_auto_exposure.load(std::memory_order_relaxed);
+  const float s_xess_mb = bridge.xess_mip_bias_extra.load(std::memory_order_relaxed);
+  const uint32_t s_ll_mode = bridge.low_latency_mode.load(std::memory_order_relaxed);
+  const uint32_t s_ll_fps = bridge.low_latency_fps_limit.load(std::memory_order_relaxed);
+  const uint32_t s_ref_mk = bridge.reflex_markers_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_ssaa_f = bridge.ssaa_filter.load(std::memory_order_relaxed);
+  const float s_ssaa_s = bridge.ssaa_sharpness.load(std::memory_order_relaxed);
+  const uint32_t s_ssaa_m = bridge.ssaa_mode.load(std::memory_order_relaxed);
+  const uint32_t s_ssaa_b = bridge.ssaa_base_res.load(std::memory_order_relaxed);
+  const uint32_t s_ssaa_c = bridge.ssaa_calibrated_step.load(std::memory_order_relaxed);
+  const float s_ssaa_p = bridge.ssaa_calibrated_gpu_p95_ms.load(std::memory_order_relaxed);
+  const uint32_t s_single_tile = bridge.single_tile_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_no_msaa = bridge.xenos_disable_2x_msaa.load(std::memory_order_relaxed);
+  const uint32_t s_hrb = bridge.host_resolve_bypass_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_zpre = bridge.zprepass_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_smask = bridge.shadow_mask_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_frox = bridge.volfog_froxel_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_gicb = bridge.gi_checkerboard_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_rtxf = bridge.rt_xfer_skip_color_to_stencil.load(std::memory_order_relaxed);
+  const uint32_t s_mini = bridge.perf_show_mini_hud.load(std::memory_order_relaxed);
+  const uint32_t s_dr = bridge.depth_reversed_mode.load(std::memory_order_relaxed);
+  const uint32_t s_acp = bridge.auto_camera_planes.load(std::memory_order_relaxed);
+  const float s_dn = bridge.depth_near.load(std::memory_order_relaxed);
+  const float s_df = bridge.depth_far.load(std::memory_order_relaxed);
+  const float s_dv = bridge.depth_vis_scale.load(std::memory_order_relaxed);
+  const uint32_t s_7e3 = bridge.decode_scene_7e3.load(std::memory_order_relaxed);
+  const float s_sc = bridge.shadow_contrast.load(std::memory_order_relaxed);
+  const float s_gs = bridge.grid_scale.load(std::memory_order_relaxed);
+  const uint32_t s_mt = bridge.matrix_transpose.load(std::memory_order_relaxed);
+  const float s_sp = bridge.split_pos.load(std::memory_order_relaxed);
+
+  ResetF6SettingsToDefaults(bridge);
+
+  bridge.upscaler_backend.store(s_up_backend, std::memory_order_relaxed);
+  bridge.upscaler_mode.store(s_up_mode, std::memory_order_relaxed);
+  bridge.upscaler_base_res.store(s_up_base, std::memory_order_relaxed);
+  bridge.upscaler_target_w.store(s_up_tw, std::memory_order_relaxed);
+  bridge.upscaler_target_h.store(s_up_th, std::memory_order_relaxed);
+  bridge.dlss_preset.store(s_dlss_pre, std::memory_order_relaxed);
+  bridge.dlss_auto_exposure.store(s_dlss_ae, std::memory_order_relaxed);
+  bridge.dlss_mip_bias_extra.store(s_dlss_mb, std::memory_order_relaxed);
+  bridge.dlss_jitter_sign_flip.store(s_dlss_jf, std::memory_order_relaxed);
+  bridge.dlss_mv_sign_flip.store(s_dlss_mf, std::memory_order_relaxed);
+  bridge.fsr_auto_exposure.store(s_fsr_ae, std::memory_order_relaxed);
+  bridge.fsr_sharpness.store(s_fsr_sh, std::memory_order_relaxed);
+  bridge.fsr_mip_bias_extra.store(s_fsr_mb, std::memory_order_relaxed);
+  bridge.xess_auto_exposure.store(s_xess_ae, std::memory_order_relaxed);
+  bridge.xess_mip_bias_extra.store(s_xess_mb, std::memory_order_relaxed);
+  bridge.low_latency_mode.store(s_ll_mode, std::memory_order_relaxed);
+  bridge.low_latency_fps_limit.store(s_ll_fps, std::memory_order_relaxed);
+  bridge.reflex_markers_enabled.store(s_ref_mk, std::memory_order_relaxed);
+  bridge.ssaa_filter.store(s_ssaa_f, std::memory_order_relaxed);
+  bridge.ssaa_sharpness.store(s_ssaa_s, std::memory_order_relaxed);
+  bridge.ssaa_mode.store(s_ssaa_m, std::memory_order_relaxed);
+  bridge.ssaa_base_res.store(s_ssaa_b, std::memory_order_relaxed);
+  bridge.ssaa_calibrated_step.store(s_ssaa_c, std::memory_order_relaxed);
+  bridge.ssaa_calibrated_gpu_p95_ms.store(s_ssaa_p, std::memory_order_relaxed);
+  bridge.single_tile_enabled.store(s_single_tile, std::memory_order_relaxed);
+  bridge.xenos_disable_2x_msaa.store(s_no_msaa, std::memory_order_relaxed);
+  bridge.host_resolve_bypass_enabled.store(s_hrb, std::memory_order_relaxed);
+  bridge.zprepass_enabled.store(s_zpre, std::memory_order_relaxed);
+  bridge.shadow_mask_enabled.store(s_smask, std::memory_order_relaxed);
+  bridge.volfog_froxel_enabled.store(s_frox, std::memory_order_relaxed);
+  bridge.gi_checkerboard_enabled.store(s_gicb, std::memory_order_relaxed);
+  bridge.rt_xfer_skip_color_to_stencil.store(s_rtxf, std::memory_order_relaxed);
+  bridge.perf_show_mini_hud.store(s_mini, std::memory_order_relaxed);
+  bridge.depth_reversed_mode.store(s_dr, std::memory_order_relaxed);
+  bridge.auto_camera_planes.store(s_acp, std::memory_order_relaxed);
+  bridge.depth_near.store(s_dn, std::memory_order_relaxed);
+  bridge.depth_far.store(s_df, std::memory_order_relaxed);
+  bridge.depth_vis_scale.store(s_dv, std::memory_order_relaxed);
+  bridge.decode_scene_7e3.store(s_7e3, std::memory_order_relaxed);
+  bridge.shadow_contrast.store(s_sc, std::memory_order_relaxed);
+  bridge.grid_scale.store(s_gs, std::memory_order_relaxed);
+  bridge.matrix_transpose.store(s_mt, std::memory_order_relaxed);
+  bridge.split_pos.store(s_sp, std::memory_order_relaxed);
+}
+
+std::mutex g_preset_apply_mtx;
+
+PresetLoadTier ApplyVisualPresetFor(std::string_view mission_id, std::string_view map_id,
+                                    std::string* out_loaded_label) {
+  std::lock_guard<std::mutex> lk(g_preset_apply_mtx);
+  AcfaFoundationBridge* bridge = GetBridge();
+  if (!bridge) {
+    if (out_loaded_label) *out_loaded_label = "defaults (waiting for GPU bridge)";
+    return PresetLoadTier::kGlobalDefault;
+  }
+  EnsureF6SettingsLoaded(bridge);
+
+  // 1. Clean Global Default baseline (prevents previous mission's tweaks from bleeding over).
+  ResetVisualSettingsToDefaults(*bridge);
+  const auto global_path = GetF6SettingsPath();
+  LoadF6SettingsFromPath(*bridge, global_path, /*visual_only=*/true);
+  PresetLoadTier tier = PresetLoadTier::kGlobalDefault;
+  std::string label = "Global Default (" + global_path.filename().generic_string() + ")";
+
+  // 2. Map Default layer (shared across all missions reusing this physical map).
+  if (!map_id.empty()) {
+    const auto map_path = GetMapPresetPath(map_id);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(map_path, ec) && !ec) {
+      if (LoadF6SettingsFromPath(*bridge, map_path, /*visual_only=*/true)) {
+        tier = PresetLoadTier::kMapDefault;
+        label = "Map Default (maps/" + map_path.filename().generic_string() + ")";
+      }
+    }
+  }
+
+  // 3. Per-Mission Custom override (highest priority).
+  if (!mission_id.empty()) {
+    const auto mission_path = GetMissionPresetPath(mission_id);
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(mission_path, ec) && !ec) {
+      if (LoadF6SettingsFromPath(*bridge, mission_path, /*visual_only=*/true)) {
+        tier = PresetLoadTier::kMissionCustom;
+        label = "Mission Custom (missions/" + mission_path.filename().generic_string() + ")";
+      }
+    }
+  }
+
+  if (out_loaded_label) {
+    *out_loaded_label = std::move(label);
+  }
+  return tier;
 }
 
 const AcfaFoundationBridge& GetDefaults() {
@@ -1607,25 +2097,24 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Waiting for first frame...");
     }
 
-    if (ImGui::Button("Save Settings")) {
+    if (ImGui::Button("Save Global")) {
       std::filesystem::path saved_path;
       if (SaveF6Settings(*bridge, &saved_path)) {
         status_ok_ = true;
-        status_msg_ = "Saved settings to " + saved_path.filename().generic_string();
+        status_msg_ = "Saved Global Default to " + saved_path.filename().generic_string();
+        NotifyPresetFilesChanged("", "", PresetLoadTier::kGlobalDefault,
+                                 "Global Default (" + saved_path.filename().generic_string() + ")");
       } else {
         status_ok_ = false;
-        status_msg_ = "Failed to save settings";
+        status_msg_ = "Failed to save Global Default";
       }
     }
+    ImGui::SetItemTooltip("Save all settings (including upscaler/system) as Global Default");
     ImGui::SameLine();
     if (ImGui::Button("Reload")) {
-      if (LoadF6Settings(*bridge)) {
-        status_ok_ = true;
-        status_msg_ = "Reloaded settings";
-      } else {
-        status_ok_ = false;
-        status_msg_ = "No saved file yet";
-      }
+      const auto snap = ReapplyLiveMissionPreset();
+      status_ok_ = true;
+      status_msg_ = "Reloaded " + snap.loaded_file_label;
     }
     ImGui::SameLine();
     if (ImGui::Button("Reset Defaults")) {
@@ -1642,6 +2131,284 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       ImGui::SameLine();
       ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "[IPC: acfa]");
     }
+
+    // ==================== ALWAYS-VISIBLE MISSION (MAP) PRESET BAR ====================
+    {
+      const LiveMissionSnapshot live = GetLiveMissionSnapshot();
+      if (live.change_seq != last_seen_mission_seq_) {
+        last_seen_mission_seq_ = live.change_seq;
+        manual_preset_selection_ = false;
+        if (live.in_mission && !live.mission_id.empty()) {
+          selected_target_kind_ = 1;  // Mission
+          selected_mission_id_ = live.mission_id;
+          selected_map_id_ = live.map_id;
+        } else {
+          selected_target_kind_ = 0;  // Global Default
+          selected_mission_id_.clear();
+          selected_map_id_.clear();
+        }
+      }
+
+      auto format_mission_label = [](const std::string& mid, const std::string& mname,
+                                     const std::string& map_id, const std::string& map_name) {
+        const char* tag = HasMissionPresetFile(mid)
+                              ? " [Custom]"
+                              : (HasMapPresetFile(map_id) ? " [Map Default]" : "");
+        return mid + ": " + mname + " (" + map_name + ")" + tag;
+      };
+
+      std::string preview_label;
+      if (selected_target_kind_ == 1 && !selected_mission_id_.empty()) {
+        const auto* mi = FindMissionById(selected_mission_id_);
+        const std::string mname =
+            mi ? std::string(mi->mission_name)
+               : (live.mission_id == selected_mission_id_ ? live.mission_name : selected_mission_id_);
+        const std::string map_name =
+            mi ? std::string(mi->map_name)
+               : (live.mission_id == selected_mission_id_ ? live.map_name : selected_map_id_);
+        preview_label = format_mission_label(selected_mission_id_, mname, selected_map_id_, map_name);
+      } else if (selected_target_kind_ == 2 && !selected_map_id_.empty()) {
+        const auto* mpi = FindMapById(selected_map_id_);
+        const std::string map_name = mpi ? std::string(mpi->map_name) : selected_map_id_;
+        preview_label = "Map Default: " + map_name +
+                        (HasMapPresetFile(selected_map_id_) ? " [Saved]" : " [Global]");
+      } else {
+        preview_label = "Global Default (Garage / All Missions)";
+      }
+
+      const bool has_custom_override =
+          (selected_target_kind_ == 1 && HasMissionPresetFile(selected_mission_id_)) ||
+          (selected_target_kind_ == 2 && HasMapPresetFile(selected_map_id_));
+      const float save_btn_w = (selected_target_kind_ == 1 ? 128.0f : 56.0f) +
+                               (has_custom_override ? 52.0f : 0.0f);
+      const float combo_w = std::max(180.0f, ImGui::GetContentRegionAvail().x - save_btn_w);
+
+      ImGui::PushItemWidth(combo_w);
+      if (ImGui::BeginCombo("##MissionMapPresetCombo", preview_label.c_str(),
+                            ImGuiComboFlags_HeightLarge)) {
+        // 0. Global Default
+        if (ImGui::Selectable("Global Default (Garage / All Missions)",
+                              selected_target_kind_ == 0)) {
+          selected_target_kind_ = 0;
+          selected_mission_id_.clear();
+          selected_map_id_.clear();
+          manual_preset_selection_ = live.in_mission;
+          std::string lbl;
+          ApplyVisualPresetFor("", "", &lbl);
+          status_ok_ = true;
+          status_msg_ = "Loaded " + lbl;
+        }
+
+        // Live detected mission & map shortcuts at the very top
+        if (live.in_mission && !live.mission_id.empty()) {
+          ImGui::Separator();
+          const std::string live_m_lbl =
+              "LIVE: " + format_mission_label(live.mission_id, live.mission_name, live.map_id,
+                                              live.map_name);
+          const bool sel_live_m =
+              (selected_target_kind_ == 1 && selected_mission_id_ == live.mission_id);
+          if (ImGui::Selectable(live_m_lbl.c_str(), sel_live_m)) {
+            selected_target_kind_ = 1;
+            selected_mission_id_ = live.mission_id;
+            selected_map_id_ = live.map_id;
+            manual_preset_selection_ = false;
+            std::string lbl;
+            ApplyVisualPresetFor(selected_mission_id_, selected_map_id_, &lbl);
+            status_ok_ = true;
+            status_msg_ = "Loaded " + lbl;
+          }
+          const std::string live_map_lbl =
+              "LIVE MAP DEFAULT: " + live.map_name +
+              (HasMapPresetFile(live.map_id) ? " [Saved]" : " [Global]");
+          const bool sel_live_map =
+              (selected_target_kind_ == 2 && selected_map_id_ == live.map_id);
+          if (ImGui::Selectable(live_map_lbl.c_str(), sel_live_map)) {
+            selected_target_kind_ = 2;
+            selected_mission_id_.clear();
+            selected_map_id_ = live.map_id;
+            manual_preset_selection_ = true;
+            std::string lbl;
+            ApplyVisualPresetFor("", selected_map_id_, &lbl);
+            status_ok_ = true;
+            status_msg_ = "Loaded " + lbl;
+          }
+        }
+
+        // Story Missions (42)
+        ImGui::SeparatorText("Story Missions (42)");
+        for (const auto& m : GetAllMissions()) {
+          if (m.category != MissionCategory::kStory) continue;
+          const std::string item =
+              format_mission_label(m.mission_id, m.mission_name, m.map_id, m.map_name);
+          const bool is_sel = (selected_target_kind_ == 1 && selected_mission_id_ == m.mission_id);
+          if (ImGui::Selectable(item.c_str(), is_sel)) {
+            selected_target_kind_ = 1;
+            selected_mission_id_ = m.mission_id;
+            selected_map_id_ = m.map_id;
+            manual_preset_selection_ = !(live.in_mission && live.mission_id == m.mission_id);
+            std::string lbl;
+            ApplyVisualPresetFor(selected_mission_id_, selected_map_id_, &lbl);
+            status_ok_ = true;
+            status_msg_ = "Loaded " + lbl;
+          }
+        }
+
+        // Map Defaults (35)
+        ImGui::SeparatorText("Map Defaults (Shared Across Missions)");
+        for (const auto& mp : GetAllMaps()) {
+          const std::string item = std::string("Map Default: ") + mp.map_name +
+                                   (HasMapPresetFile(mp.map_id) ? " [Saved]" : "");
+          const bool is_sel = (selected_target_kind_ == 2 && selected_map_id_ == mp.map_id);
+          if (ImGui::Selectable(item.c_str(), is_sel)) {
+            selected_target_kind_ = 2;
+            selected_mission_id_.clear();
+            selected_map_id_ = mp.map_id;
+            manual_preset_selection_ = true;
+            std::string lbl;
+            ApplyVisualPresetFor("", selected_map_id_, &lbl);
+            status_ok_ = true;
+            status_msg_ = "Loaded " + lbl;
+          }
+        }
+
+        // Order Match / Arena / VS / AC Test
+        ImGui::SeparatorText("Order Match / VS / AC Test");
+        for (const auto& m : GetAllMissions()) {
+          if (m.category == MissionCategory::kStory) continue;
+          const std::string item =
+              format_mission_label(m.mission_id, m.mission_name, m.map_id, m.map_name);
+          const bool is_sel = (selected_target_kind_ == 1 && selected_mission_id_ == m.mission_id);
+          if (ImGui::Selectable(item.c_str(), is_sel)) {
+            selected_target_kind_ = 1;
+            selected_mission_id_ = m.mission_id;
+            selected_map_id_ = m.map_id;
+            manual_preset_selection_ = !(live.in_mission && live.mission_id == m.mission_id);
+            std::string lbl;
+            ApplyVisualPresetFor(selected_mission_id_, selected_map_id_, &lbl);
+            status_ok_ = true;
+            status_msg_ = "Loaded " + lbl;
+          }
+        }
+        ImGui::EndCombo();
+      }
+      ImGui::PopItemWidth();
+
+      // Primary Save button directly next to Mission (Map) dropdown
+      ImGui::SameLine();
+      if (ImGui::Button("Save##PresetSave")) {
+        if (selected_target_kind_ == 1 && !selected_mission_id_.empty()) {
+          const auto p = GetMissionPresetPath(selected_mission_id_);
+          if (SaveF6SettingsToPath(*bridge, p, /*visual_only=*/true)) {
+            const std::string lbl = "Mission Custom (missions/" + p.filename().generic_string() + ")";
+            NotifyPresetFilesChanged(selected_mission_id_, selected_map_id_,
+                                     PresetLoadTier::kMissionCustom, lbl);
+            status_ok_ = true;
+            status_msg_ = "Saved " + lbl;
+          } else {
+            status_ok_ = false;
+            status_msg_ = "Failed to save mission preset";
+          }
+        } else if (selected_target_kind_ == 2 && !selected_map_id_.empty()) {
+          const auto p = GetMapPresetPath(selected_map_id_);
+          if (SaveF6SettingsToPath(*bridge, p, /*visual_only=*/true)) {
+            const std::string lbl = "Map Default (maps/" + p.filename().generic_string() + ")";
+            NotifyPresetFilesChanged("", selected_map_id_, PresetLoadTier::kMapDefault, lbl);
+            status_ok_ = true;
+            status_msg_ = "Saved " + lbl;
+          } else {
+            status_ok_ = false;
+            status_msg_ = "Failed to save map preset";
+          }
+        } else {
+          std::filesystem::path saved_path;
+          if (SaveF6Settings(*bridge, &saved_path)) {
+            const std::string lbl =
+                "Global Default (" + saved_path.filename().generic_string() + ")";
+            NotifyPresetFilesChanged("", "", PresetLoadTier::kGlobalDefault, lbl);
+            status_ok_ = true;
+            status_msg_ = "Saved " + lbl;
+          } else {
+            status_ok_ = false;
+            status_msg_ = "Failed to save Global Default";
+          }
+        }
+      }
+      ImGui::SetItemTooltip(
+          "Save current visual settings to the selected Mission, Map Default, or Global Default");
+
+      // Quick 1-click Save Map Default when a Mission is selected
+      if (selected_target_kind_ == 1 && !selected_map_id_.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Save Map")) {
+          const auto p = GetMapPresetPath(selected_map_id_);
+          if (SaveF6SettingsToPath(*bridge, p, /*visual_only=*/true)) {
+            const std::string lbl = "Map Default (maps/" + p.filename().generic_string() + ")";
+            NotifyPresetFilesChanged("", selected_map_id_, PresetLoadTier::kMapDefault, lbl);
+            status_ok_ = true;
+            status_msg_ = "Saved " + lbl + " (applies to all missions on this map)";
+          } else {
+            status_ok_ = false;
+            status_msg_ = "Failed to save map preset";
+          }
+        }
+        ImGui::SetItemTooltip("Save as shared Map Default for ALL missions on '%s'",
+                              selected_map_id_.c_str());
+      }
+
+      // Clear custom override button (falls back to Map Default -> Global Default)
+      if (has_custom_override) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear##PresetClear")) {
+          const auto p = (selected_target_kind_ == 1) ? GetMissionPresetPath(selected_mission_id_)
+                                                      : GetMapPresetPath(selected_map_id_);
+          std::error_code ec;
+          std::filesystem::remove(p, ec);
+          std::string lbl;
+          const PresetLoadTier new_tier = ApplyVisualPresetFor(
+              selected_target_kind_ == 1 ? selected_mission_id_ : "", selected_map_id_, &lbl);
+          NotifyPresetFilesChanged(selected_target_kind_ == 1 ? selected_mission_id_ : "",
+                                   selected_map_id_, new_tier, lbl);
+          status_ok_ = true;
+          status_msg_ = "Cleared override -> fell back to " + lbl;
+        }
+        ImGui::SetItemTooltip("Delete saved override file and fall back to Map / Global Default");
+      }
+
+      // 1-line live detection readout
+      const ImVec4 tier_col =
+          (live.loaded_tier == PresetLoadTier::kMissionCustom)
+              ? ImVec4(0.35f, 0.90f, 1.0f, 1.0f)
+              : (live.loaded_tier == PresetLoadTier::kMapDefault
+                     ? ImVec4(1.0f, 0.85f, 0.35f, 1.0f)
+                     : ImVec4(0.70f, 0.72f, 0.75f, 1.0f));
+      if (live.in_mission) {
+        ImGui::TextColored(tier_col, "Detected: %s - %s (%s) | %s", live.mission_id.c_str(),
+                           live.mission_name.c_str(), live.map_name.c_str(),
+                           live.loaded_file_label.c_str());
+      } else {
+        ImGui::TextColored(tier_col, "Detected: Garage / Menu | %s",
+                           live.loaded_file_label.c_str());
+      }
+      if (manual_preset_selection_) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Sync Live")) {
+          const auto snap = ReapplyLiveMissionPreset();
+          manual_preset_selection_ = false;
+          if (snap.in_mission && !snap.mission_id.empty()) {
+            selected_target_kind_ = 1;
+            selected_mission_id_ = snap.mission_id;
+            selected_map_id_ = snap.map_id;
+          } else {
+            selected_target_kind_ = 0;
+            selected_mission_id_.clear();
+            selected_map_id_.clear();
+          }
+          status_ok_ = true;
+          status_msg_ = "Synced to live stage -> " + snap.loaded_file_label;
+        }
+      }
+    }
+
     if (!status_msg_.empty()) {
       const ImVec4 color =
           status_ok_ ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.55f, 0.3f, 1.0f);
@@ -2678,6 +3445,18 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           if (ImGui::Checkbox("Apply to Water", &ggx_water)) {
             bridge->ggx_water_enabled.store(ggx_water ? 1u : 0u, std::memory_order_relaxed);
           }
+          {
+            auto& sky = GetSkySunAlignState();
+            bool align_sky = sky.align_skybox_to_sun.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Align Skybox Sun & Lens Flare to Sun Light", &align_sky)) {
+              sky.align_skybox_to_sun.store(align_sky ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (sky.active.load(std::memory_order_relaxed) != 0u) {
+              ImGui::SameLine();
+              ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "(dYaw %+.1f deg)",
+                                 sky.delta_yaw_deg.load(std::memory_order_relaxed));
+            }
+          }
 
           ImGui::Separator();
           SliderFloatWithRevert("Env Split-Sum Strength", bridge->ggx_env_strength,
@@ -2862,6 +3641,158 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
               bridge->synth_normal_neural_last_ms.load(std::memory_order_relaxed);
           ImGui::TextDisabled("Neural: %u upgraded | %u queued | Tier2 Disk: %u | Last: %.1f ms",
                               n_done, n_queued, n_cached, n_last_ms);
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Neural Specular & Roughness Maps (GGX + Auto-BC3)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("synth_spec_section");
+          static constexpr const char* kSpecModes[] = {
+              "Off (Vanilla Specular Maps)",
+              "GGX Neural (World / Environment Only)",
+              "GGX Neural (All Surfaces incl. NEXTs)",
+          };
+          int spec_mode =
+              static_cast<int>(bridge->synth_spec_mode.load(std::memory_order_relaxed));
+          if (spec_mode < 0 || spec_mode > 2) spec_mode = 0;
+          if (ImGui::Combo("Specular Mode", &spec_mode, kSpecModes, 3)) {
+            bridge->synth_spec_mode.store(static_cast<uint32_t>(spec_mode),
+                                          std::memory_order_relaxed);
+            if (spec_mode != 0 && bridge->ggx_enabled.load(std::memory_order_relaxed) == 0u) {
+              bridge->ggx_enabled.store(1u, std::memory_order_relaxed);
+            }
+          }
+          ImGui::TextDisabled(
+              "Optional full-res (100%%) BC3 (RGB=GGX F0*Cavity, A=Per-Pixel GGX Roughness). Drives "
+              "Direct GGX, Karis EnvBRDF, and Hammon Rough Diffuse.");
+
+          SliderFloatWithRevert("GGX Roughness Blend", bridge->synth_spec_rough_blend,
+                                defs.synth_spec_rough_blend.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("GGX Specular F0 Blend", bridge->synth_spec_f0_blend,
+                                defs.synth_spec_f0_blend.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("Specular F0 Gain", bridge->synth_spec_f0_gain,
+                                defs.synth_spec_f0_gain.load(std::memory_order_relaxed), 0.25f,
+                                2.5f);
+          SliderFloatWithRevert("Roughness Scale", bridge->synth_spec_rough_scale,
+                                defs.synth_spec_rough_scale.load(std::memory_order_relaxed), 0.25f,
+                                2.0f);
+          SliderFloatWithRevert("Roughness Bias", bridge->synth_spec_rough_bias,
+                                defs.synth_spec_rough_bias.load(std::memory_order_relaxed), -0.40f,
+                                0.40f);
+
+          ImGui::TextDisabled("Generator params auto-regen cache (~0.35s):");
+          SliderFloatWithRevert("Metallic Sensitivity", bridge->synth_spec_metallic_sens,
+                                defs.synth_spec_metallic_sens.load(std::memory_order_relaxed), 0.0f,
+                                1.5f);
+          SliderFloatWithRevert("Micro-Cavity Strength", bridge->synth_spec_cavity_strength,
+                                defs.synth_spec_cavity_strength.load(std::memory_order_relaxed),
+                                0.0f, 2.0f);
+          SliderFloatWithRevert("Vanilla tf1 Mask Fusion", bridge->synth_spec_tf1_fusion,
+                                defs.synth_spec_tf1_fusion.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderIntWithRevert("Max GPU Gens / Frame", bridge->synth_spec_max_gens_per_frame,
+                              defs.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed), 1,
+                              32);
+
+          if (ImGui::SmallButton("GGX Roughness")) {
+            bridge->gbuf_enabled.store(1u, std::memory_order_relaxed);
+            bridge->debug_view.store(32u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("GGX Spec F0")) {
+            bridge->gbuf_enabled.store(1u, std::memory_order_relaxed);
+            bridge->debug_view.store(33u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Spec Tier")) {
+            bridge->gbuf_enabled.store(1u, std::memory_order_relaxed);
+            bridge->debug_view.store(34u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Off")) {
+            bridge->debug_view.store(0u, std::memory_order_relaxed);
+          }
+
+          if (ImGui::Button("Reload Spec Overrides")) {
+            bridge->request_synth_spec_reload_overrides.store(1u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Clear Spec Cache")) {
+            bridge->request_synth_spec_clear_cache.store(1u, std::memory_order_relaxed);
+          }
+
+          const uint32_t sc_entries =
+              bridge->synth_spec_cache_entries.load(std::memory_order_relaxed);
+          const double sc_disk_mb =
+              static_cast<double>(bridge->synth_spec_disk_bytes.load(std::memory_order_relaxed)) /
+              (1024.0 * 1024.0);
+          const uint32_t sc_hits = bridge->synth_spec_cache_hits.load(std::memory_order_relaxed);
+          const uint32_t sc_misses =
+              bridge->synth_spec_cache_misses.load(std::memory_order_relaxed);
+          const uint32_t sc_gpu = bridge->synth_spec_gpu_generated.load(std::memory_order_relaxed);
+          const uint32_t sc_ovr =
+              bridge->synth_spec_overrides_loaded.load(std::memory_order_relaxed);
+          const double sc_vram_mb =
+              static_cast<double>(bridge->synth_spec_vram_bytes.load(std::memory_order_relaxed)) /
+              (1024.0 * 1024.0);
+          ImGui::TextDisabled(
+              "Cache: %u entries (%.1f MB) | Hits/Miss: %u/%u | V1 GPU: %u | Overrides: %u | "
+              "VRAM: %.1f MB",
+              sc_entries, sc_disk_mb, sc_hits, sc_misses, sc_gpu, sc_ovr, sc_vram_mb);
+
+          ImGui::Separator();
+          ImGui::TextColored(ImVec4(0.45f, 0.90f, 1.0f, 1.0f),
+                             "Tier 2: Async DirectML ONNX (PBRify RoughnessV2 + Height)");
+          bool sn_en = bridge->synth_spec_neural_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Async Neural Upgrade (Tier 2)", &sn_en)) {
+            bridge->synth_spec_neural_enabled.store(sn_en ? 1u : 0u, std::memory_order_relaxed);
+          }
+          const uint32_t sn_st = bridge->synth_spec_neural_status.load(std::memory_order_relaxed);
+          const bool sn_h = bridge->synth_spec_neural_has_height.load(std::memory_order_relaxed) != 0;
+          static constexpr const char* kSpecNeuralLabels[] = {
+              "Idle / Off", "DirectML GPU Ready", "CPU Fallback Ready",
+              "Missing onnxruntime.dll", "Missing .onnx Model", "Init Error",
+          };
+          const char* sn_lbl = (sn_st < 6u) ? kSpecNeuralLabels[sn_st] : "Unknown";
+          const ImVec4 sn_col =
+              (sn_st == 1u) ? ImVec4(0.35f, 1.0f, 0.45f, 1.0f)
+                            : ((sn_st == 2u) ? ImVec4(1.0f, 0.85f, 0.30f, 1.0f)
+                                             : ImVec4(0.75f, 0.75f, 0.75f, 1.0f));
+          ImGui::SameLine();
+          ImGui::TextColored(sn_col, "[%s%s]", sn_lbl,
+                             (sn_st == 1u || sn_st == 2u) ? (sn_h ? " +Height" : " RoughOnly") : "");
+
+          static constexpr const char* kSpecOverlapModes[] = {"Small (32px)", "Medium (64px)",
+                                                              "Large (128px)"};
+          int sn_ov =
+              static_cast<int>(bridge->synth_spec_neural_overlap.load(std::memory_order_relaxed));
+          if (sn_ov < 0 || sn_ov > 2) sn_ov = 1;
+          if (ImGui::Combo("Tile Overlap", &sn_ov, kSpecOverlapModes, 3)) {
+            bridge->synth_spec_neural_overlap.store(static_cast<uint32_t>(sn_ov),
+                                                    std::memory_order_relaxed);
+          }
+          static constexpr const char* kSpecPacingModes[] = {"Background (12ms)", "Balanced (4ms)",
+                                                             "Fast (0ms)"};
+          int sn_pac =
+              static_cast<int>(bridge->synth_spec_neural_pacing.load(std::memory_order_relaxed));
+          if (sn_pac < 0 || sn_pac > 2) sn_pac = 1;
+          if (ImGui::Combo("GPU Pacing", &sn_pac, kSpecPacingModes, 3)) {
+            bridge->synth_spec_neural_pacing.store(static_cast<uint32_t>(sn_pac),
+                                                   std::memory_order_relaxed);
+          }
+          if (ImGui::Button("Re-Refine Neural Spec Cache")) {
+            bridge->request_synth_spec_neural_rerefine.store(1u, std::memory_order_relaxed);
+          }
+          const uint32_t sn_q = bridge->synth_spec_neural_queued.load(std::memory_order_relaxed);
+          const uint32_t sn_done =
+              bridge->synth_spec_neural_completed.load(std::memory_order_relaxed);
+          const uint32_t sn_cached =
+              bridge->synth_spec_neural_cached.load(std::memory_order_relaxed);
+          const float sn_ms = bridge->synth_spec_neural_last_ms.load(std::memory_order_relaxed);
+          ImGui::TextDisabled("Neural: %u upgraded | %u queued | Tier2 Disk: %u | Last: %.1f ms",
+                              sn_done, sn_q, sn_cached, sn_ms);
           ImGui::PopID();
         }
 
@@ -3065,6 +3996,186 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
       // ==================== SHADOWS ====================
       if (ImGui::BeginTabItem("Shadows")) {
+        if (ImGui::CollapsingHeader("Shadow Backend (Unified Mesh Cache: CSM / DXR 1.1 / VSM)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("shadow_backend");
+          const bool dxr_ok = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+          const bool vsm_ok = bridge->vsm_ready.load(std::memory_order_relaxed) != 0u;
+          const uint32_t rt_tier = bridge->dxr_raytracing_tier.load(std::memory_order_relaxed);
+          const uint32_t sm_hex = bridge->dxr_shader_model.load(std::memory_order_relaxed);
+          int backend_mode = static_cast<int>(
+              std::min(bridge->shadow_backend_mode.load(std::memory_order_relaxed), 2u));
+          const char* backend_items[] = {
+              "Original CSM (4-Cascade Atlas)",
+              vsm_ok ? "Virtual Shadow Maps (Raster Clipmap)"
+                     : "Virtual Shadow Maps (Unavailable)",
+              dxr_ok ? "Ray Traced Shadows (DXR 1.1 Inline)" : "Ray Traced Shadows (Unsupported GPU)",
+          };
+          if (ImGui::Combo("Shadow Backend", &backend_mode, backend_items,
+                           IM_ARRAYSIZE(backend_items))) {
+            if (backend_mode == 2 && !dxr_ok) {
+              backend_mode = 0;
+            } else if (backend_mode == 1 && !vsm_ok) {
+              backend_mode = 0;
+            }
+            bridge->shadow_backend_mode.store(static_cast<uint32_t>(backend_mode),
+                                              std::memory_order_relaxed);
+          }
+          ImGui::TextDisabled(
+              "DXR 1.1: %s (Tier %u, SM 0x%X) | VSM: %s | Active: %s | CSM Bypassed: %s",
+              dxr_ok ? "Ready" : "Off", rt_tier, sm_hex, vsm_ok ? "Ready (SM 5.1)" : "Off",
+              bridge->rt_shadows_active_this_frame.load(std::memory_order_relaxed)
+                  ? (bridge->vsm_active_this_frame.load(std::memory_order_relaxed) ? "VSM" : "DXR")
+                  : "NO",
+              bridge->rt_guest_csm_bypassed.load(std::memory_order_relaxed) ? "YES" : "NO");
+
+          if (backend_mode == 1 && vsm_ok) {
+            bool bypass_csm =
+                bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Skip Guest 4-Cascade CSM Pass (Option A Perf Win)", &bypass_csm)) {
+              bridge->rt_shadow_bypass_guest_csm.store(bypass_csm ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+            }
+            bool dyn_actors =
+                bridge->rt_shadow_dynamic_actors.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Include Dynamic Actors (NEXTs / MTs / Turrets)", &dyn_actors)) {
+              bridge->rt_shadow_dynamic_actors.store(dyn_actors ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            }
+            bool static_cache =
+                bridge->vsm_static_cache_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Cache Static Shadow Pages Across Frames", &static_cache)) {
+              bridge->vsm_static_cache_enabled.store(static_cache ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            }
+            const uint32_t cur_taps = bridge->vsm_pcf_taps.load(std::memory_order_relaxed);
+            int pcf_idx = (cur_taps <= 4u) ? 0 : ((cur_taps <= 8u) ? 1 : 2);
+            const char* pcf_items[] = {"4-Tap Vogel PCF (Fast)", "8-Tap Vogel PCF (Balanced)",
+                                       "12-Tap Vogel PCF (Smooth)"};
+            if (ImGui::Combo("VSM Filter Quality", &pcf_idx, pcf_items, IM_ARRAYSIZE(pcf_items))) {
+              const uint32_t tap_vals[3] = {4u, 8u, 12u};
+              bridge->vsm_pcf_taps.store(tap_vals[pcf_idx], std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("VSM PCF Radius (texels)", bridge->vsm_pcf_radius,
+                                  defs.vsm_pcf_radius.load(std::memory_order_relaxed), 0.0f, 4.0f,
+                                  "%.2f tx");
+            SliderFloatWithRevert("VSM Normal Bias (texels)", bridge->vsm_normal_bias,
+                                  defs.vsm_normal_bias.load(std::memory_order_relaxed), 0.10f, 4.0f,
+                                  "%.2f tx");
+            SliderFloatWithRevert("VSM Slope Bias (texels)", bridge->vsm_slope_bias,
+                                  defs.vsm_slope_bias.load(std::memory_order_relaxed), 0.0f, 4.0f,
+                                  "%.2f tx");
+            SliderFloatWithRevert("Max Shadow Distance (m)", bridge->rt_shadow_max_dist,
+                                  defs.rt_shadow_max_dist.load(std::memory_order_relaxed), 1000.0f,
+                                  25000.0f, "%.0f m");
+            int max_dirty = static_cast<int>(
+                std::clamp(bridge->vsm_max_dirty_pages.load(std::memory_order_relaxed), 16u, 256u));
+            if (ImGui::SliderInt("Max Dirty Pages / Frame", &max_dirty, 16, 256)) {
+              bridge->vsm_max_dirty_pages.store(static_cast<uint32_t>(max_dirty),
+                                                std::memory_order_relaxed);
+            }
+            bool vsm_vf = bridge->rt_shadow_volfog_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("VSM Froxel Volumetric Fog (Horizon Shafts)", &vsm_vf)) {
+              bridge->rt_shadow_volfog_enabled.store(vsm_vf ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool vsm_gi = bridge->rt_shadow_gi_seed_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("VSM RUBICON-GI World Seeding", &vsm_gi)) {
+              bridge->rt_shadow_gi_seed_enabled.store(vsm_gi ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool dbg_grid = bridge->vsm_debug_page_grid.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Show Page Borders in Debug View 35", &dbg_grid)) {
+              bridge->vsm_debug_page_grid.store(dbg_grid ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool flip_sun = bridge->rt_shadow_flip_sun.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Flip Sun Direction (Diagnostic)", &flip_sun)) {
+              bridge->rt_shadow_flip_sun.store(flip_sun ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::TextDisabled(
+                "VSM Atlas (4096^2): %u/1024 resident | Dirty: %u | Cached: %u | Binned: %u tris | "
+                "VSM VRAM: %.1f MiB",
+                bridge->vsm_resident_pages.load(std::memory_order_relaxed),
+                bridge->vsm_dirty_pages_last_frame.load(std::memory_order_relaxed),
+                bridge->vsm_cached_pages_last_frame.load(std::memory_order_relaxed),
+                bridge->vsm_binned_tris_last_frame.load(std::memory_order_relaxed),
+                static_cast<double>(bridge->vsm_vram_bytes.load(std::memory_order_relaxed)) /
+                    (1024.0 * 1024.0));
+          }
+
+          if (backend_mode == 2 && dxr_ok) {
+            bool bypass_csm =
+                bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Skip Guest 4-Cascade CSM Pass (Option A Perf Win)", &bypass_csm)) {
+              bridge->rt_shadow_bypass_guest_csm.store(bypass_csm ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+            }
+            bool dyn_actors =
+                bridge->rt_shadow_dynamic_actors.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Include Dynamic Actors (NEXTs / MTs / Turrets)", &dyn_actors)) {
+              bridge->rt_shadow_dynamic_actors.store(dyn_actors ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            }
+            bool denoise = bridge->rt_shadow_denoise_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Contact-Hardening Spatiotemporal Denoiser", &denoise)) {
+              bridge->rt_shadow_denoise_enabled.store(denoise ? 1u : 0u, std::memory_order_relaxed);
+            }
+            int spp = static_cast<int>(
+                std::clamp(bridge->rt_shadow_samples.load(std::memory_order_relaxed), 1u, 2u));
+            const char* spp_items[] = {"1 Ray/px (Fast)", "2 Rays/px (Ultra)"};
+            int spp_idx = spp - 1;
+            if (ImGui::Combo("Ray Samples", &spp_idx, spp_items, IM_ARRAYSIZE(spp_items))) {
+              bridge->rt_shadow_samples.store(static_cast<uint32_t>(spp_idx + 1),
+                                              std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Sun Disk Radius (rad)", bridge->rt_shadow_sun_radius,
+                                  defs.rt_shadow_sun_radius.load(std::memory_order_relaxed), 0.0f,
+                                  0.05f, "%.4f");
+            SliderFloatWithRevert("Max Shadow Distance (m)", bridge->rt_shadow_max_dist,
+                                  defs.rt_shadow_max_dist.load(std::memory_order_relaxed), 1000.0f,
+                                  25000.0f, "%.0f m");
+            SliderFloatWithRevert("Temporal Alpha", bridge->rt_shadow_temporal_alpha,
+                                  defs.rt_shadow_temporal_alpha.load(std::memory_order_relaxed),
+                                  0.04f, 0.50f, "%.2f");
+            SliderFloatWithRevert("Normal Bias (m)", bridge->rt_shadow_bias_normal,
+                                  defs.rt_shadow_bias_normal.load(std::memory_order_relaxed),
+                                  0.002f, 0.25f, "%.3f m");
+            SliderFloatWithRevert("Distance Bias Scale", bridge->rt_shadow_bias_dist_scale,
+                                  defs.rt_shadow_bias_dist_scale.load(std::memory_order_relaxed),
+                                  0.0f, 0.01f, "%.4f");
+            bool rt_vf = bridge->rt_shadow_volfog_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("RT Froxel Volumetric Fog (Horizon Shafts)", &rt_vf)) {
+              bridge->rt_shadow_volfog_enabled.store(rt_vf ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool rt_gi = bridge->rt_shadow_gi_seed_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("RT RUBICON-GI World Seeding", &rt_gi)) {
+              bridge->rt_shadow_gi_seed_enabled.store(rt_gi ? 1u : 0u, std::memory_order_relaxed);
+            }
+            bool flip_sun = bridge->rt_shadow_flip_sun.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Flip Sun Ray Direction (Diagnostic)", &flip_sun)) {
+              bridge->rt_shadow_flip_sun.store(flip_sun ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+          ImGui::TextDisabled(
+              "Unified Cache: %u meshes | BLAS: %u built (%u pending) | Insts: %u static + %u dyn",
+              bridge->rt_static_meshes_cached.load(std::memory_order_relaxed),
+              bridge->rt_static_blas_built.load(std::memory_order_relaxed),
+              bridge->rt_static_blas_pending.load(std::memory_order_relaxed),
+              bridge->rt_static_instances.load(std::memory_order_relaxed),
+              bridge->rt_dynamic_instances.load(std::memory_order_relaxed));
+          ImGui::TextDisabled(
+              "Scene Geometry: %u tris | RT VRAM: %.1f MiB | t33 Receivers: %u hit / %u miss",
+              bridge->rt_total_triangles.load(std::memory_order_relaxed),
+              static_cast<double>(bridge->rt_vram_bytes.load(std::memory_order_relaxed)) /
+                  (1024.0 * 1024.0),
+              bridge->rt_t33_hit_draws.load(std::memory_order_relaxed),
+              bridge->rt_t33_miss_draws.load(std::memory_order_relaxed));
+          ImGui::TextDisabled(
+              "RT CamLock: c%u (dist %.2fm) | DynRej: mvp=%u static=%u",
+              bridge->rt_cam_lock_reg.load(std::memory_order_relaxed),
+              bridge->rt_cam_lock_dist.load(std::memory_order_relaxed),
+              bridge->rt_dyn_rej_mvp.load(std::memory_order_relaxed),
+              bridge->rt_dyn_rej_static.load(std::memory_order_relaxed));
+          ImGui::PopID();
+        }
         if (ImGui::CollapsingHeader("Shadow Cascade Upgrade", ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("shadow_cascade");
           bool shadow_override =
@@ -3332,6 +4443,73 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       // ==================== MISC EFFECTS ====================
       if (ImGui::BeginTabItem("Misc Effects")) {
         ImGui::PushID("motion_blur");
+        if (ImGui::CollapsingHeader("Landscape Tessellation (Terrain Only)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          bool tess_on = bridge->terrain_tess_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Enable Hardware Landscape Tessellation", &tess_on)) {
+            bridge->terrain_tess_enabled.store(tess_on ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Distance-adaptive D3D12 hardware VS->HS->DS tessellation + Phong silhouette "
+                "smoothing + crack-free relief targeted strictly at mountains, dunes, cliffs, and "
+                "terrain (excludes buildings, bridges, skyboxes, water, and mechs).");
+          }
+          if (tess_on) {
+            ImGui::Indent();
+            float max_tf = bridge->terrain_tess_max_factor.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Max Tessellation Factor", &max_tf, 2.0f, 32.0f, "%.0fx")) {
+              bridge->terrain_tess_max_factor.store(max_tf, std::memory_order_relaxed);
+            }
+            float target_px = bridge->terrain_tess_target_px.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Target Triangle Size (px)", &target_px, 6.0f, 32.0f,
+                                   "%.0f px")) {
+              bridge->terrain_tess_target_px.store(target_px, std::memory_order_relaxed);
+            }
+            float phong = bridge->terrain_tess_phong_alpha.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Silhouette Curvature (Phong)", &phong, 0.0f, 1.0f, "%.2f")) {
+              bridge->terrain_tess_phong_alpha.store(phong, std::memory_order_relaxed);
+            }
+            float disp_amp = bridge->terrain_tess_disp_amp.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Surface Relief Amplitude (m)", &disp_amp, 0.0f, 3.0f,
+                                   "%.2f m")) {
+              bridge->terrain_tess_disp_amp.store(disp_amp, std::memory_order_relaxed);
+            }
+            float tex_rel = bridge->terrain_tess_tex_relief.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Texture Micro-Relief", &tex_rel, 0.0f, 1.0f, "%.2f")) {
+              bridge->terrain_tess_tex_relief.store(tex_rel, std::memory_order_relaxed);
+            }
+            float min_ext = bridge->terrain_tess_min_extent.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Terrain Tile Min Extent (m)", &min_ext, 100.0f, 1000.0f,
+                                   "%.0f m")) {
+              bridge->terrain_tess_min_extent.store(min_ext, std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Minimum horizontal extent for generic Default/Bumpmap meshes to qualify as "
+                  "terrain. Raise if any large sloped structure gets tessellated; lower to catch "
+                  "smaller hills. Explicit terrain materials (MultiGround/snow/desert) always "
+                  "qualify.");
+            }
+            bool shadow_sub =
+                bridge->terrain_tess_shadow_subdiv.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Align VSM/DXR Terrain Shadow Silhouettes (2x Phong)",
+                                &shadow_sub)) {
+              bridge->terrain_tess_shadow_subdiv.store(shadow_sub ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+            }
+            bool wire = bridge->terrain_tess_wireframe.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Terrain Wireframe Overlay (Diagnostic)", &wire)) {
+              bridge->terrain_tess_wireframe.store(wire ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::Text("Terrain Cache: %u submeshes | Active/Frame: %u draws, %u patches | IBs: %u",
+                        bridge->terrain_tess_registered_meshes.load(std::memory_order_relaxed),
+                        bridge->terrain_tess_draws_last_frame.load(std::memory_order_relaxed),
+                        bridge->terrain_tess_patches_last_frame.load(std::memory_order_relaxed),
+                        bridge->terrain_tess_cached_ibs.load(std::memory_order_relaxed));
+            ImGui::Unindent();
+          }
+        }
         if (ImGui::CollapsingHeader("Mesh LOD & Pop-In", ImGuiTreeNodeFlags_DefaultOpen)) {
           auto& lod_state = GetMeshLodState();
           bool disable_mesh_lod = lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u;
@@ -3867,6 +5045,11 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
   std::string status_msg_;
   bool status_ok_ = true;
   bool show_inactive_passes_ = false;
+  uint64_t last_seen_mission_seq_ = ~0ull;
+  int selected_target_kind_ = 0;  // 0=Global, 1=Mission, 2=Map Default
+  std::string selected_mission_id_;
+  std::string selected_map_id_;
+  bool manual_preset_selection_ = false;
 };
 
 class AcfaMiniPerfHudOverlay final : public rex::ui::DialogBase {
@@ -4187,6 +5370,12 @@ std::unique_ptr<rex::ui::IDialog> CreateAcfaPinArtifactOverlay(rex::ui::IUISyste
 }
 
 }  // namespace
+
+void InitializeVisualSettingsAndPresets() {
+  EnsureF6SettingsLoaded(GetBridge());
+  RegisterVisualPresetApplier(&ApplyVisualPresetFor);
+  InstallMissionFileObserver();
+}
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
   EnsureF6SettingsLoaded(GetBridge());

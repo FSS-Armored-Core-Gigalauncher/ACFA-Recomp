@@ -1,6 +1,7 @@
 #include "launcher_window.h"
 
 #include "acfa_save_paths.h"
+#include "shader_progress_dialog.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -28,9 +29,9 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"AcfaPcPortLauncherWindow";
 constexpr wchar_t kWindowTitle[] = L"AC: For Answer PC Remaster Launcher";
 
-// Slightly taller than 16:10 to comfortably fit Upscaling, Mode, and Low Latency rows.
+// Taller than 16:10 to cleanly fit Upscaling, Mode, Low Latency, and Shader Cache rows.
 constexpr int kClientLogicalW = 920;
-constexpr int kClientLogicalH = 626;
+constexpr int kClientLogicalH = 678;
 
 constexpr UINT kMsgExtractProgress = WM_APP + 1;
 constexpr UINT kMsgExtractComplete = WM_APP + 2;
@@ -70,6 +71,7 @@ enum ControlId : WORD {
   kIdBtnReportBug = 1205,
   kIdBtnPatreon = 1206,
   kIdBtnKofi = 1207,
+  kIdBtnCompileShaders = 1208,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -83,6 +85,15 @@ constexpr COLORREF kColorMuted = RGB(0x98, 0xA6, 0xB6);
 constexpr COLORREF kColorAccent = RGB(0xE0, 0x8A, 0x2E);
 constexpr COLORREF kColorAccentHover = RGB(0xF0, 0x9C, 0x3E);
 constexpr COLORREF kColorAccentPressed = RGB(0xC6, 0x74, 0x1E);
+constexpr COLORREF kColorAmberSubtleBg = RGB(0x2A, 0x20, 0x15);
+constexpr COLORREF kColorAmberSubtleHover = RGB(0x38, 0x2A, 0x1B);
+constexpr COLORREF kColorAmberSubtlePressed = RGB(0x20, 0x18, 0x10);
+constexpr COLORREF kColorAmberText = RGB(0xF6, 0xBA, 0x6F);
+constexpr COLORREF kColorCompiledBg = RGB(0x14, 0x27, 0x1E);
+constexpr COLORREF kColorCompiledHover = RGB(0x1B, 0x34, 0x28);
+constexpr COLORREF kColorCompiledPressed = RGB(0x10, 0x1F, 0x18);
+constexpr COLORREF kColorCompiledGreen = RGB(0x38, 0xC1, 0x72);
+constexpr COLORREF kColorCompiledText = RGB(0x9E, 0xE6, 0xBC);
 constexpr COLORREF kColorSecondary = RGB(0x25, 0x2D, 0x38);
 constexpr COLORREF kColorSecondaryHover = RGB(0x32, 0x3C, 0x4B);
 constexpr COLORREF kColorSecondaryPressed = RGB(0x1C, 0x22, 0x2B);
@@ -107,7 +118,7 @@ constexpr int kCreditsW = 398;
 constexpr int kCreditsH = 135;
 
 constexpr int kFooterPillX = 16;
-constexpr int kFooterPillY = 566;
+constexpr int kFooterPillY = 622;
 constexpr int kFooterPillW = 398;
 constexpr int kFooterPillH = 44;
 
@@ -125,11 +136,14 @@ constexpr int kCard1H = 136;
 constexpr int kCard2Y = 156;
 constexpr int kCard2H = 344;
 
-constexpr int kActionRowY = 520;
+constexpr int kShaderCardY = 508;
+constexpr int kShaderCardH = 46;
+
+constexpr int kActionRowY = 576;
 constexpr int kActionRowH = 38;
 
 constexpr int kUpdateBannerX = 420;
-constexpr int kUpdateBannerY = 502;
+constexpr int kUpdateBannerY = 558;
 constexpr int kUpdateBannerW = 154;
 constexpr int kUpdateBannerH = 16;
 
@@ -226,6 +240,82 @@ void DrawFilledCircle(HDC hdc, int cx, int cy, int r, COLORREF color) {
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
   Gdiplus::SolidBrush brush(ToGdipColor(color, 255));
   g.FillEllipse(&brush, cx - r, cy - r, r * 2, r * 2);
+}
+
+std::wstring FormatWithCommas(uint32_t value) {
+  const std::wstring raw = std::to_wstring(value);
+  std::wstring out;
+  const size_t len = raw.size();
+  for (size_t i = 0; i < len; ++i) {
+    if (i > 0 && ((len - i) % 3) == 0) {
+      out.push_back(L',');
+    }
+    out.push_back(raw[i]);
+  }
+  return out;
+}
+
+std::wstring FormatMegabytes(uint64_t bytes) {
+  const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+  wchar_t buf[64]{};
+  swprintf_s(buf, L"%.1f MB", mb);
+  return buf;
+}
+
+void DrawGreenCheckmarkBadge(Gdiplus::Graphics& g,
+                             Gdiplus::REAL x,
+                             Gdiplus::REAL y,
+                             Gdiplus::REAL size,
+                             bool disabled) {
+  const Gdiplus::Color ring_fill =
+      disabled ? Gdiplus::Color(40, 0x62, 0x6E, 0x7E) : Gdiplus::Color(46, 0x38, 0xC1, 0x72);
+  const Gdiplus::Color check_col =
+      disabled ? ToGdipColor(kColorDisabledText, 255) : ToGdipColor(kColorCompiledGreen, 255);
+
+  Gdiplus::SolidBrush bg(ring_fill);
+  g.FillEllipse(&bg, x, y, size, size);
+
+  Gdiplus::Pen ring_pen(disabled ? ToGdipColor(kColorDisabledBorder, 200)
+                                 : Gdiplus::Color(170, 0x38, 0xC1, 0x72),
+                        1.15f);
+  g.DrawEllipse(&ring_pen, x + 0.5f, y + 0.5f, size - 1.0f, size - 1.0f);
+
+  Gdiplus::Pen check_pen(check_col, (std::max)(1.8f, size * 0.145f));
+  check_pen.SetStartCap(Gdiplus::LineCapRound);
+  check_pen.SetEndCap(Gdiplus::LineCapRound);
+  check_pen.SetLineJoin(Gdiplus::LineJoinRound);
+
+  Gdiplus::PointF pts[3] = {
+      {x + size * 0.25f, y + size * 0.52f},
+      {x + size * 0.43f, y + size * 0.70f},
+      {x + size * 0.76f, y + size * 0.33f},
+  };
+  g.DrawLines(&check_pen, pts, 3);
+}
+
+void DrawAmberSparkIcon(Gdiplus::Graphics& g,
+                        Gdiplus::REAL x,
+                        Gdiplus::REAL y,
+                        Gdiplus::REAL size,
+                        const Gdiplus::Color& color) {
+  const Gdiplus::REAL cx = x + size * 0.5f;
+  const Gdiplus::REAL cy = y + size * 0.5f;
+  const Gdiplus::REAL r = size * 0.46f;
+  const Gdiplus::REAL m = size * 0.16f;
+
+  Gdiplus::GraphicsPath path;
+  path.StartFigure();
+  path.AddLine(cx, cy - r, cx + m, cy - m);
+  path.AddLine(cx + m, cy - m, cx + r, cy);
+  path.AddLine(cx + r, cy, cx + m, cy + m);
+  path.AddLine(cx + m, cy + m, cx, cy + r);
+  path.AddLine(cx, cy + r, cx - m, cy + m);
+  path.AddLine(cx - m, cy + m, cx - r, cy);
+  path.AddLine(cx - r, cy, cx - m, cy - m);
+  path.CloseFigure();
+
+  Gdiplus::SolidBrush brush(color);
+  g.FillPath(&brush, &path);
 }
 
 void DrawPatreonLogo(Gdiplus::Graphics& g,
@@ -407,6 +497,19 @@ void LauncherWindow::AddControlTooltip(HWND ctrl, const wchar_t* text) {
   ti.uId = reinterpret_cast<UINT_PTR>(ctrl);
   ti.lpszText = const_cast<LPWSTR>(text);
   SendMessageW(tooltip_hwnd_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+void LauncherWindow::UpdateControlTooltip(HWND ctrl, const wchar_t* text) {
+  if (!tooltip_hwnd_ || !ctrl || !text) {
+    return;
+  }
+  TTTOOLINFOW ti{};
+  ti.cbSize = sizeof(ti);
+  ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+  ti.hwnd = hwnd_;
+  ti.uId = reinterpret_cast<UINT_PTR>(ctrl);
+  ti.lpszText = const_cast<LPWSTR>(text);
+  SendMessageW(tooltip_hwnd_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
 void LauncherWindow::AddRectTooltip(UINT_PTR id, const RECT& rect, const wchar_t* text) {
@@ -693,6 +796,15 @@ void LauncherWindow::CreateCompositedBackground() {
                          static_cast<Gdiplus::REAL>(Scale(kCard2Y)),
                          static_cast<Gdiplus::REAL>(Scale(kRightColW)),
                          static_cast<Gdiplus::REAL>(Scale(kCard2H)),
+                         static_cast<Gdiplus::REAL>(Scale(10)),
+                         Gdiplus::Color(218, 15, 19, 26),
+                         Gdiplus::Color(165, 62, 74, 92), 1.0f);
+
+  // --- Card 3: SHADER CACHE ---
+  FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(kRightColX)),
+                         static_cast<Gdiplus::REAL>(Scale(kShaderCardY)),
+                         static_cast<Gdiplus::REAL>(Scale(kRightColW)),
+                         static_cast<Gdiplus::REAL>(Scale(kShaderCardH)),
                          static_cast<Gdiplus::REAL>(Scale(10)),
                          Gdiplus::Color(218, 15, 19, 26),
                          Gdiplus::Color(165, 62, 74, 92), 1.0f);
@@ -1106,7 +1218,35 @@ void LauncherWindow::OnCreate() {
   RefreshInteractiveControlStates();
   UpdateFooterSummary();
   RefreshValidation();
+  RefreshShaderCacheStatus();
   central_user_root_ = acfa::GetCentralUserRoot();
+  // Gently offer to precompile shaders when cache isn't ready yet.
+  RefreshShaderCacheStatus();
+  if (shader_status_.state == ShaderCacheState::kNeedsCompile) {
+    std::wstring prompt =
+        L"Shaders have not been compiled yet for your current GPU and settings.\n";
+    if (!shader_status_.reason.empty()) {
+      prompt += L"(" + Utf8ToWide(shader_status_.reason) + L")\n";
+    }
+    prompt +=
+        L"\nCompiling shaders (including landscape tessellation) now takes ~10-15 seconds "
+        L"and eliminates gameplay stutter.\n\n"
+        L"  \u2022 Yes: Compile Shaders now, then launch AC: For Answer\n"
+        L"  \u2022 No: Launch AC: For Answer anyway\n"
+        L"  \u2022 Cancel: Return to launcher";
+
+    const int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Compile Shaders Before Playing?",
+                                   MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDCANCEL) {
+      return;
+    }
+    if (choice == IDYES) {
+      if (!OnCompileShaders(/*from_play_prompt=*/true)) {
+        return;
+      }
+    }
+  }
+
   RefreshSaveStatus(/*attempt_auto_migrate=*/true);
   if (!updated_to_version_.empty()) {
     SetUpdateFooterStatus(L"Updated to v" + Utf8ToWide(updated_to_version_) + L" successfully!",
@@ -1362,6 +1502,10 @@ void LauncherWindow::BuildControls() {
     AddControlTooltip(check_volfog_, kTipVolfog);
   }
 
+  // --- Card 3: Shader Cache Button ---
+  btn_compile_shaders_ = make_btn(kIdBtnCompileShaders, L"Compile Shaders",
+                                  kRightColX + kRightColW - 188, kShaderCardY + 7, 178, 32);
+
   // --- Action Row ---
   btn_report_bug_ = make_btn(kIdBtnReportBug, L"Report a Bug",
                              kFooterPillX, kActionRowY, 132, kActionRowH);
@@ -1378,6 +1522,10 @@ void LauncherWindow::BuildControls() {
                               kSavePillX + kSavePillW - 134, kSavePillY + 7, 126, 30);
 
   if (tooltip_hwnd_) {
+    AddControlTooltip(
+        btn_compile_shaders_,
+        L"Precompiles all AC:FA Xbox 360 shaders, G-Buffer MRT, Z-Prepass, and Landscape "
+        L"Hardware Tessellation PSOs into your local D3D12 pipeline library.");
     AddControlTooltip(
         btn_report_bug_,
         L"Opens the GitHub Issues page (fromsoftserve/ACFA-Recomp) in your browser to report a bug.");
@@ -1905,6 +2053,7 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(check_vsync_, !any_busy);
   set_enabled(check_pcss_, !any_busy);
   set_enabled(check_volfog_, !any_busy);
+  set_enabled(btn_compile_shaders_, !any_busy);
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
   set_enabled(btn_play_, !any_busy);
@@ -1956,6 +2105,45 @@ void LauncherWindow::InvalidateCard1Status() {
   InvalidateRectLogical(440, 34, 454, 40);
 }
 
+void LauncherWindow::InvalidateShaderCard() {
+  InvalidateRectLogical(kRightColX, kShaderCardY, kRightColW, kShaderCardH);
+}
+
+void LauncherWindow::RefreshShaderCacheStatus() {
+  const LauncherSettings cur = GatherSettingsFromControls();
+  shader_status_ = EvaluateShaderCacheStatus(paths_, cur, gpu_info_);
+
+  if (btn_compile_shaders_) {
+    if (shader_status_.state == ShaderCacheState::kCompiled) {
+      SetWindowTextW(btn_compile_shaders_, L"Shaders Compiled");
+      std::wstring tip = L"Shaders are compiled and up to date for this GPU & configuration.\n";
+      if (gpu_info_.valid && !gpu_info_.name.empty()) {
+        tip += L"\u2022 GPU: " + Utf8ToWide(gpu_info_.name) + L"\n";
+        if (!gpu_info_.driver_version_str.empty()) {
+          tip += L"\u2022 Driver: " + Utf8ToWide(gpu_info_.driver_version_str) + L"\n";
+        }
+      }
+      tip += L"\u2022 Cached: " + FormatWithCommas(shader_status_.compiled_shaders) +
+             L" shaders, " + FormatWithCommas(shader_status_.compiled_psos) + L" PSOs (" +
+             FormatMegabytes(shader_status_.plib_size_bytes) + L")\n";
+      tip += L"Click to force recompile all shaders.";
+      compile_tooltip_text_ = tip;
+    } else {
+      SetWindowTextW(btn_compile_shaders_, L"Compile Shaders");
+      std::wstring tip =
+          L"Precompiles all AC:FA shaders & terrain tessellation PSOs into your D3D12 cache.\n";
+      if (!shader_status_.reason.empty()) {
+        tip += L"\u2022 Status: " + Utf8ToWide(shader_status_.reason);
+      }
+      compile_tooltip_text_ = tip;
+    }
+    UpdateControlTooltip(btn_compile_shaders_, compile_tooltip_text_.c_str());
+    InvalidateRect(btn_compile_shaders_, nullptr, FALSE);
+  }
+
+  InvalidateShaderCard();
+}
+
 void LauncherWindow::InvalidateUpdateBanner() {
   InvalidateRectLogical(kUpdateBannerX, kUpdateBannerY, kUpdateBannerW, kUpdateBannerH);
 }
@@ -2002,6 +2190,62 @@ void LauncherWindow::OnPaint() {
   RECT st_detail_rc = ScaleRect(460, 55, 430, 16);
   DrawTextW(mem_dc, status_detail_.c_str(), -1, &st_detail_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+  // --- Dynamic Card 3: Shader Cache Status ---
+  {
+    COLORREF cache_dot = kColorAccent;
+    std::wstring cache_title;
+    std::wstring cache_detail;
+    switch (shader_status_.state) {
+      case ShaderCacheState::kCompiled:
+        cache_dot = kColorCompiledGreen;
+        cache_title = L"Shader Cache: Ready (" + FormatWithCommas(shader_status_.compiled_psos) +
+                      L" PSOs)";
+        cache_detail = Utf8ToWide(shader_status_.gpu_summary);
+        if (shader_status_.plib_size_bytes > 0) {
+          if (!cache_detail.empty()) {
+            cache_detail += L"  \u2022  ";
+          }
+          cache_detail += FormatMegabytes(shader_status_.plib_size_bytes);
+        }
+        break;
+      case ShaderCacheState::kNeedsCompile:
+        cache_dot = kColorAccent;
+        cache_title = L"Shader Cache: Compilation Needed";
+        cache_detail = shader_status_.reason.empty()
+                           ? L"Click Compile Shaders to precompile."
+                           : Utf8ToWide(shader_status_.reason);
+        break;
+      case ShaderCacheState::kMissingCompiler:
+        cache_dot = kColorStatusInvalid;
+        cache_title = L"Shader Cache: Compiler Missing";
+        cache_detail = shader_status_.reason.empty()
+                           ? L"acfa_shader_compiler.exe not found."
+                           : Utf8ToWide(shader_status_.reason);
+        break;
+      case ShaderCacheState::kMissingGameData:
+        cache_dot = kColorStatusWarn;
+        cache_title = L"Shader Cache: Waiting for Game Data";
+        cache_detail = shader_status_.reason.empty()
+                           ? L"Select extracted AC:FA game folder."
+                           : Utf8ToWide(shader_status_.reason);
+        break;
+    }
+
+    DrawFilledCircle(mem_dc, Scale(kRightColX + 18), Scale(kShaderCardY + 23), Scale(5), cache_dot);
+    SelectObject(mem_dc, font_body_bold_);
+    SetTextColor(mem_dc, shader_status_.state == ShaderCacheState::kCompiled ? kColorCompiledGreen
+                                                                             : kColorText);
+    RECT sc_t_rc = ScaleRect(kRightColX + 30, kShaderCardY + 6, kRightColW - 226, 17);
+    DrawTextW(mem_dc, cache_title.c_str(), -1, &sc_t_rc,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+    SelectObject(mem_dc, font_small_);
+    SetTextColor(mem_dc, kColorMuted);
+    RECT sc_d_rc = ScaleRect(kRightColX + 30, kShaderCardY + 23, kRightColW - 226, 16);
+    DrawTextW(mem_dc, cache_detail.c_str(), -1, &sc_d_rc,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+  }
 
   // --- Dynamic Bottom-Left Engine / Config Pill Text ---
   SelectObject(mem_dc, font_small_);
@@ -2217,6 +2461,84 @@ void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
     return;
   }
 
+  // --- Owner-Drawn Compile Shaders / Shaders Compiled Button ---
+  if (dis->CtlID == kIdBtnCompileShaders) {
+    const bool is_compiled = (shader_status_.state == ShaderCacheState::kCompiled);
+    Gdiplus::Color fill;
+    Gdiplus::Color border;
+    COLORREF text_color = kColorText;
+
+    if (is_disabled) {
+      fill = ToGdipColor(kColorDisabledBg, 185);
+      border = ToGdipColor(kColorDisabledBorder, 175);
+      text_color = kColorDisabledText;
+    } else if (is_compiled) {
+      const COLORREF c = is_pressed ? kColorCompiledPressed
+                                    : (is_hovered ? kColorCompiledHover : kColorCompiledBg);
+      fill = ToGdipColor(c, 240);
+      border = is_hovered ? ToGdipColor(kColorCompiledGreen, 255)
+                          : Gdiplus::Color(215, 0x2E, 0xA8, 0x62);
+      text_color = kColorCompiledText;
+    } else {
+      const COLORREF c = is_pressed ? kColorAmberSubtlePressed
+                                    : (is_hovered ? kColorAmberSubtleHover : kColorAmberSubtleBg);
+      fill = ToGdipColor(c, 245);
+      border = is_hovered ? ToGdipColor(kColorAccentHover, 255) : ToGdipColor(kColorAccent, 235);
+      text_color = kColorAmberText;
+    }
+
+    FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(rc.left),
+                           static_cast<Gdiplus::REAL>(rc.top), static_cast<Gdiplus::REAL>(w),
+                           static_cast<Gdiplus::REAL>(h), static_cast<Gdiplus::REAL>(Scale(7)),
+                           fill, border, is_compiled || !is_disabled ? 1.25f : 1.0f);
+
+    const std::wstring label = GetControlText(dis->hwndItem);
+    SIZE text_sz{};
+    HGDIOBJ old_font = SelectObject(hdc, font_button_);
+    GetTextExtentPoint32W(hdc, label.c_str(), static_cast<int>(label.size()), &text_sz);
+
+    if (is_compiled) {
+      const int icon_sz = Scale(16);
+      const int gap = Scale(7);
+      const int total_w = text_sz.cx + gap + icon_sz;
+      const int start_x = rc.left + (std::max)(Scale(8), (w - total_w) / 2);
+
+      RECT text_rc{start_x, rc.top, start_x + text_sz.cx + Scale(2), rc.bottom};
+      SetBkMode(hdc, TRANSPARENT);
+      SetTextColor(hdc, text_color);
+      DrawTextW(hdc, label.c_str(), -1, &text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+      const Gdiplus::REAL icon_x = static_cast<Gdiplus::REAL>(start_x + text_sz.cx + gap);
+      const Gdiplus::REAL icon_y =
+          static_cast<Gdiplus::REAL>(rc.top) + static_cast<Gdiplus::REAL>(h - icon_sz) * 0.5f;
+      DrawGreenCheckmarkBadge(g, icon_x, icon_y, static_cast<Gdiplus::REAL>(icon_sz), is_disabled);
+    } else {
+      const int icon_sz = Scale(13);
+      const int gap = Scale(7);
+      const int total_w = icon_sz + gap + text_sz.cx;
+      const int start_x = rc.left + (std::max)(Scale(8), (w - total_w) / 2);
+
+      const Gdiplus::REAL icon_x = static_cast<Gdiplus::REAL>(start_x);
+      const Gdiplus::REAL icon_y =
+          static_cast<Gdiplus::REAL>(rc.top) + static_cast<Gdiplus::REAL>(h - icon_sz) * 0.5f;
+      const Gdiplus::Color spark_col =
+          is_disabled ? ToGdipColor(kColorDisabledText, 255)
+                      : (is_hovered ? ToGdipColor(kColorAccentHover, 255)
+                                    : ToGdipColor(kColorAccent, 255));
+      DrawAmberSparkIcon(g, icon_x, icon_y, static_cast<Gdiplus::REAL>(icon_sz), spark_col);
+
+      RECT text_rc{start_x + icon_sz + gap, rc.top, rc.right - Scale(6), rc.bottom};
+      SetBkMode(hdc, TRANSPARENT);
+      SetTextColor(hdc, text_color);
+      DrawTextW(hdc, label.c_str(), -1, &text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    SelectObject(hdc, old_font);
+    return;
+  }
+
   const bool is_play = (dis->CtlID == kIdBtnPlay);
 
   Gdiplus::Color fill = ToGdipColor(kColorSecondary, 215);
@@ -2316,12 +2638,14 @@ HBRUSH LauncherWindow::OnCtlColor(HDC hdc, HWND ctrl, UINT msg) {
 void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
   if (control_id == kIdEditGamePath && notify_code == EN_CHANGE && !updating_path_text_) {
     RefreshValidation();
+    RefreshShaderCacheStatus();
     return;
   }
   if (control_id == kIdComboUpscaling && notify_code == CBN_SELCHANGE) {
     SyncUpscalingModeLabels();
     RefreshInteractiveControlStates();
     UpdateFooterSummary();
+    RefreshShaderCacheStatus();
     return;
   }
   if (control_id == kIdComboLowLatency && notify_code == CBN_SELCHANGE) {
@@ -2350,6 +2674,7 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
        control_id == kIdComboAa) &&
       notify_code == CBN_SELCHANGE) {
     UpdateFooterSummary();
+    RefreshShaderCacheStatus();
     return;
   }
   if (notify_code != BN_CLICKED) {
@@ -2377,6 +2702,9 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
     case kIdCheckVolfog:
       volfog_checked_ = !volfog_checked_;
       InvalidateRect(check_volfog_, nullptr, FALSE);
+      break;
+    case kIdBtnCompileShaders:
+      OnCompileShaders(/*from_play_prompt=*/false);
       break;
     case kIdBtnUpdate:
       OnCheckOrCancelUpdate();
@@ -2492,6 +2820,7 @@ void LauncherWindow::OnBrowseIso() {
   SetWindowTextW(edit_game_path_, Utf8ToWide(normalized).c_str());
   updating_path_text_ = false;
   RefreshValidation();
+  RefreshShaderCacheStatus();
 }
 
 void LauncherWindow::OnBrowseFolder() {
@@ -2515,6 +2844,7 @@ void LauncherWindow::OnBrowseFolder() {
   SetWindowTextW(edit_game_path_, Utf8ToWide(normalized).c_str());
   updating_path_text_ = false;
   RefreshValidation();
+  RefreshShaderCacheStatus();
 }
 
 void LauncherWindow::OnExtractOrCancel() {
@@ -2592,16 +2922,71 @@ void LauncherWindow::OnExtractComplete(const ExtractResult& result) {
     SetWindowTextW(edit_game_path_, Utf8ToWide(dest_utf8).c_str());
     updating_path_text_ = false;
     RefreshValidation();
+    RefreshShaderCacheStatus();
     MessageBoxW(hwnd_, L"Disc image extracted successfully. Game path updated.",
                 L"Extraction Complete", MB_OK | MB_ICONINFORMATION);
   } else {
     RefreshValidation();
+    RefreshShaderCacheStatus();
     const std::wstring msg = result.message.empty()
                                  ? (L"Extraction failed (exit code " +
                                     std::to_wstring(result.exit_code) + L").")
                                  : Utf8ToWide(result.message);
     MessageBoxW(hwnd_, msg.c_str(), L"Extraction Failed", MB_OK | MB_ICONERROR);
   }
+}
+
+bool LauncherWindow::OnCompileShaders(bool from_play_prompt) {
+  RefreshValidation();
+  RefreshShaderCacheStatus();
+
+  if (shader_status_.state == ShaderCacheState::kMissingCompiler) {
+    MessageBoxW(hwnd_,
+                L"acfa_shader_compiler.exe was not found next to acfa.exe.\n\n"
+                L"Please build the project first so the offline shader compiler is available.",
+                L"Shader Compiler Not Found", MB_OK | MB_ICONERROR);
+    return false;
+  }
+
+  if (!validation_.valid || shader_status_.state == ShaderCacheState::kMissingGameData) {
+    const std::wstring reason =
+        shader_status_.reason.empty()
+            ? L"Select a valid extracted AC:FA game folder (with default.xex and bind/boot_2nd.bnd) "
+              L"before compiling shaders."
+            : Utf8ToWide(shader_status_.reason);
+    MessageBoxW(hwnd_, reason.c_str(), L"Game Files Required", MB_OK | MB_ICONWARNING);
+    return false;
+  }
+
+  bool force = false;
+  if (!from_play_prompt && shader_status_.state == ShaderCacheState::kCompiled) {
+    const int choice = MessageBoxW(
+        hwnd_,
+        L"Shaders are already compiled for this GPU and configuration.\n\n"
+        L"Recompile all shaders and terrain tessellation pipelines anyway?",
+        L"Shaders Already Compiled", MB_YESNO | MB_ICONQUESTION);
+    if (choice != IDYES) {
+      return true;
+    }
+    force = true;
+  }
+
+  // Persist current UI settings into acfa.toml so the compiler reads the exact active config.
+  std::string save_err;
+  if (!SaveCurrentSettings(&save_err)) {
+    const std::wstring msg =
+        save_err.empty() ? L"Failed to save acfa.toml before compiling shaders."
+                         : Utf8ToWide(save_err);
+    MessageBoxW(hwnd_, msg.c_str(), L"Save Failed", MB_OK | MB_ICONERROR);
+    return false;
+  }
+
+  const ShaderProgressDialogResult dlg_res =
+      ShaderProgressDialog::Run(hwnd_, instance_, dpi_, paths_, settings_, gpu_info_, force);
+
+  RefreshShaderCacheStatus();
+  UpdateFooterSummary();
+  return dlg_res.compiled_ok;
 }
 
 void LauncherWindow::StartBackgroundUpdateCheck() {
@@ -3221,6 +3606,7 @@ void LauncherWindow::OnSaveConfig() {
     return;
   }
   RefreshValidation();
+  RefreshShaderCacheStatus();
   update_status_override_.clear();
   update_progress_fraction_ = -1.0;
   footer_config_text_ =
@@ -3376,6 +3762,33 @@ void LauncherWindow::OnPlay() {
     MessageBoxW(hwnd_, L"acfa.exe was not found. Please build the project first.",
                 L"Executable Not Found", MB_OK | MB_ICONERROR);
     return;
+  }
+
+  // Gently offer to precompile shaders when cache isn't ready yet.
+  RefreshShaderCacheStatus();
+  if (shader_status_.state == ShaderCacheState::kNeedsCompile) {
+    std::wstring prompt =
+        L"Shaders have not been compiled yet for your current GPU and settings.\n";
+    if (!shader_status_.reason.empty()) {
+      prompt += L"(" + Utf8ToWide(shader_status_.reason) + L")\n";
+    }
+    prompt +=
+        L"\nCompiling shaders (including landscape tessellation) now takes ~10-15 seconds "
+        L"and eliminates gameplay stutter.\n\n"
+        L"  \u2022 Yes: Compile Shaders now, then launch AC: For Answer\n"
+        L"  \u2022 No: Launch AC: For Answer anyway\n"
+        L"  \u2022 Cancel: Return to launcher";
+
+    const int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Compile Shaders Before Playing?",
+                                   MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDCANCEL) {
+      return;
+    }
+    if (choice == IDYES) {
+      if (!OnCompileShaders(/*from_play_prompt=*/true)) {
+        return;
+      }
+    }
   }
 
   RefreshSaveStatus(/*attempt_auto_migrate=*/true);

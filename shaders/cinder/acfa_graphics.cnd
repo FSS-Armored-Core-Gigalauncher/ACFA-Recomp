@@ -1,0 +1,568 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Graphics Pipeline Stages (VS / PS / HS / DS)
+// Single-source Cinder (.cnd) cartridge:
+//   Passes:
+//     - VelocityVS (vs_5_1) + VelocityPS (ps_5_1) -> Motion Vector Pass
+//     - VsmClearVS (vs_5_1) + VsmDrawVS (vs_5_1)  -> VSM Depth Atlas Rasterizer
+//     - TerrainTessHS (hs_5_1, variants INTERP_COUNT 0..10) -> 11 Hull Shaders
+//     - TerrainTessDS (ds_5_1, variants INTERP_COUNT 0..10) -> 11 Domain Shaders
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_graphics.gen.hpp
+//       (AcfaVelocityDrawCB 256B + static_asserts + PassBindingSpecs)
+//     - 26 SM 5.1 bytecode headers in shaders/bytecode/d3d12_5_1/
+//   Completes 100% Cinder coverage across ALL 67 AC:FA custom shaders!
+// ============================================================================
+
+effect AcfaGraphics
+    targets(dx12_sm51)
+    profile("acfa")
+
+cbuffer AcfaVelocityDrawCB layout(cbuffer16) {
+    line_loop_closing_index   : u32;
+    vertex_index_endian       : u32;
+    vertex_index_offset       : u32;
+    vertex_index_min          : u32;
+
+    vertex_index_max          : u32;
+    vf0_base_bytes            : u32;
+    vf0_size_bytes            : u32;
+    vf0_endian                : u32;
+
+    stride_bytes              : u32;
+    pos_offset_bytes          : u32;
+    bone_offset_bytes         : u32;
+    bone_bit_shift            : u32;
+
+    bone_mode                 : u32;
+    bone_signed               : u32;
+    max_bones                 : u32;
+    flags                     : u32;
+
+    bone_scale                : f32;
+    bone_bias                 : f32;
+    pad0                      : f32x2;
+
+    cur_ndc_scale             : f32x4;
+    cur_ndc_offset            : f32x4;
+    unjit_screen_scale_offset : f32x4;
+
+    cur_mvp                   : f32x4x4;
+    prev_mvp                  : f32x4x4;
+}
+
+resources {
+    import g_SharedMem   : RawBuffer<R32U>       state(SRV, restore: SRV);
+    import g_DirtyPages  : Buffer<VsmDirtyPage>  state(SRV, restore: SRV);
+    import g_Instances   : Buffer<VsmInstance>   state(SRV, restore: SRV);
+    import g_BinnedItems : Buffer<VsmDrawItem>   state(SRV, restore: SRV);
+    import g_StaticVB    : Buffer<RGB32F>        state(SRV, restore: SRV);
+    import g_StaticIB    : Buffer<R32U>          state(SRV, restore: SRV);
+    import g_DynVB       : RawBuffer<R32U>       state(SRV, restore: SRV);
+}
+
+// ============================================================================
+// Pass 1: Dynamic Object Velocity Vertex Shader (VS 5.1)
+// ============================================================================
+pass VelocityVS : vertex {
+    cbuf(AcfaVelocityDrawCB);
+    reads(g_SharedMem);
+    bytecode_sym("kAcfaVelocityVS");
+    bytecode_file("acfa_velocity_vs.h");
+
+    preamble_hlsl {
+cbuffer CurBones : register(b1) {
+  float4 g_CurBones[168];
+};
+
+cbuffer PrevBones : register(b2) {
+  float4 g_PrevBones[168];
+};
+
+struct VSOut {
+  float4 sv_pos : SV_Position;
+  float4 cur_clip : TEXCOORD0;
+  float4 prev_clip : TEXCOORD1;
+};
+
+uint SwapEndianU32(uint v, uint endian) {
+  uint r = v;
+  if (endian == 1u || endian == 2u) {
+    uint b0 = r & 0x00FF00FFu;
+    uint b1 = (r >> 8u) & 0x00FF00FFu;
+    r = b0 * 256u + b1;
+  }
+  if (endian == 2u || endian == 3u) {
+    r = (r >> 16u) | (r << 16u);
+  }
+  return r;
+}
+
+uint LoadSharedMemDword(uint addrBytes, uint baseBytes, uint sizeBytes, uint endian) {
+  uint raw = g_SharedMem.Load(addrBytes);
+  uint rel = addrBytes - baseBytes;
+  uint valid = (rel < sizeBytes) ? 0xFFFFFFFFu : 0u;
+  return SwapEndianU32(raw & valid, endian);
+}
+    }
+
+    raw_hlsl {
+VSOut main(uint vertexId : SV_VertexID) {
+  uint vid = (vertexId != line_loop_closing_index) ? vertexId : 0u;
+  vid = SwapEndianU32(vid, vertex_index_endian);
+  vid = (vid + vertex_index_offset) & 0x00FFFFFFu;
+  vid = clamp(vid, vertex_index_min, vertex_index_max);
+
+  uint vAddr = vf0_base_bytes + vid * stride_bytes;
+  uint p0 = LoadSharedMemDword(vAddr + pos_offset_bytes + 0u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  uint p1 = LoadSharedMemDword(vAddr + pos_offset_bytes + 4u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  uint p2 = LoadSharedMemDword(vAddr + pos_offset_bytes + 8u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  float4 localPos = float4(asfloat(p0), asfloat(p1), asfloat(p2), 1.0);
+
+  float4 curClipRaw = float4(0.0, 0.0, 0.0, 1.0);
+  float4 prevClipRaw = float4(0.0, 0.0, 0.0, 1.0);
+
+  if (bone_mode == 1u) {
+    uint rawBone = LoadSharedMemDword(vAddr + bone_offset_bytes, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+    int bIdx = 0;
+    if (bone_signed != 0u) {
+      bIdx = asint(rawBone << (24u - bone_bit_shift)) >> 24;
+    } else {
+      bIdx = (int)((rawBone >> bone_bit_shift) & 0xFFu);
+    }
+    int maxBase = max(0, (int)max_bones * 3 - 3);
+    int a0 = clamp((int)floor((float)bIdx * bone_scale + bone_bias + 0.5), 0, maxBase);
+
+    float4 curBonePos = float4(
+        dot(g_CurBones[a0 + 0], localPos),
+        dot(g_CurBones[a0 + 1], localPos),
+        dot(g_CurBones[a0 + 2], localPos),
+        1.0);
+    float4 prevBonePos = float4(
+        dot(g_PrevBones[a0 + 0], localPos),
+        dot(g_PrevBones[a0 + 1], localPos),
+        dot(g_PrevBones[a0 + 2], localPos),
+        1.0);
+    curClipRaw = mul(cur_mvp, curBonePos);
+    prevClipRaw = mul(prev_mvp, prevBonePos);
+  } else if (bone_mode == 2u) {
+    uint rawBone = LoadSharedMemDword(vAddr + bone_offset_bytes, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+    int bIdx = 0;
+    if (bone_signed != 0u) {
+      bIdx = asint(rawBone << (24u - bone_bit_shift)) >> 24;
+    } else {
+      bIdx = (int)((rawBone >> bone_bit_shift) & 0xFFu);
+    }
+    int maxBase = max(0, (int)max_bones * 4 - 4);
+    int a0 = clamp((int)floor((float)bIdx * bone_scale + bone_bias + 0.5), 0, maxBase);
+
+    float4 curBonePos = localPos.x * g_CurBones[a0 + 0] +
+                        localPos.y * g_CurBones[a0 + 1] +
+                        localPos.z * g_CurBones[a0 + 2] +
+                        g_CurBones[a0 + 3];
+    float4 prevBonePos = localPos.x * g_PrevBones[a0 + 0] +
+                         localPos.y * g_PrevBones[a0 + 1] +
+                         localPos.z * g_PrevBones[a0 + 2] +
+                         g_PrevBones[a0 + 3];
+    curClipRaw = mul(cur_mvp, curBonePos);
+    prevClipRaw = mul(prev_mvp, prevBonePos);
+  } else {
+    curClipRaw = mul(cur_mvp, localPos);
+    prevClipRaw = mul(prev_mvp, localPos);
+  }
+
+  float4 svPos = curClipRaw;
+  svPos.xyz = svPos.xyz * cur_ndc_scale.xyz + cur_ndc_offset.xyz * svPos.w;
+
+  VSOut o;
+  o.sv_pos = svPos;
+  o.cur_clip = float4(curClipRaw.xy, curClipRaw.w, 1.0);
+  o.prev_clip = float4(prevClipRaw.xy, prevClipRaw.w, 1.0);
+  return o;
+}
+    }
+}
+
+// ============================================================================
+// Pass 2: Dynamic Object Velocity Pixel Shader (PS 5.1)
+// ============================================================================
+pass VelocityPS : pixel {
+    cbuf(AcfaVelocityDrawCB);
+    bytecode_sym("kAcfaVelocityPS");
+    bytecode_file("acfa_velocity_ps.h");
+
+    preamble_hlsl {
+struct PSIn {
+  float4 sv_pos : SV_Position;
+  float4 cur_clip : TEXCOORD0;
+  float4 prev_clip : TEXCOORD1;
+};
+    }
+
+    raw_hlsl {
+float2 main(PSIn input) : SV_Target0 {
+  float2 outMv = float2(65000.0, 65000.0);
+  if ((flags & 2u) != 0u && abs(input.cur_clip.z) > 1e-6 && abs(input.prev_clip.z) > 1e-6) {
+    float2 curNdc = input.cur_clip.xy / input.cur_clip.z;
+    float2 prevNdc = input.prev_clip.xy / input.prev_clip.z;
+    float2 curUv = curNdc * unjit_screen_scale_offset.xy + unjit_screen_scale_offset.zw;
+    float2 prevUv = prevNdc * unjit_screen_scale_offset.xy + unjit_screen_scale_offset.zw;
+    outMv = curUv - prevUv;
+  }
+  return outMv;
+}
+    }
+}
+
+// ============================================================================
+// Pass 3: VSM Selective Dirty-Tile Depth Clear (VS 5.1)
+// ============================================================================
+pass VsmClearVS : vertex {
+    include_hlsl("acfa_vsm_common.hlsli");
+    reads(g_DirtyPages);
+    bytecode_sym("kAcfaVsmClearVS");
+    bytecode_file("acfa_vsm_clear_vs.h");
+
+    raw_hlsl {
+float4 main(uint vid : SV_VertexID) : SV_Position {
+  uint dirtyIdx = vid / 6u;
+  uint corner = vid - dirtyIdx * 6u;
+
+  float2 uv = float2(0.0, 0.0);
+  if (corner == 1u || corner == 3u || corner == 4u) {
+    uv.x = 1.0;
+  }
+  if (corner == 2u || corner == 4u || corner == 5u) {
+    uv.y = 1.0;
+  }
+
+  VsmDirtyPage dp = g_DirtyPages[dirtyIdx];
+  uint px = dp.phys_idx & 31u;
+  uint py = dp.phys_idx >> 5u;
+
+  float atlasU = (float(px) + uv.x) * (1.0 / 32.0);
+  float atlasV = (float(py) + uv.y) * (1.0 / 32.0);
+  float ndcX = atlasU * 2.0 - 1.0;
+  float ndcY = 1.0 - atlasV * 2.0;
+
+  return float4(ndcX, ndcY, 1.0, 1.0);
+}
+    }
+}
+
+// ============================================================================
+// Pass 4: VSM 1-Draw ExecuteIndirect Depth-Only Atlas Rasterizer (VS 5.1)
+// ============================================================================
+pass VsmDrawVS : vertex {
+    include_hlsl("acfa_vsm_common.hlsli");
+    reads(g_Instances, g_DirtyPages, g_BinnedItems, g_StaticVB, g_StaticIB, g_DynVB);
+    bytecode_sym("kAcfaVsmDrawVS");
+    bytecode_file("acfa_vsm_draw_vs.h");
+
+    preamble_hlsl {
+struct VsOut {
+  float4 pos : SV_Position;
+  float4 clipDist : SV_ClipDistance0;
+};
+    }
+
+    raw_hlsl {
+VsOut main(uint vid : SV_VertexID) {
+  uint itemIdx = vid / 3u;
+  uint corner = vid - itemIdx * 3u;
+
+  VsmDrawItem item = g_BinnedItems[itemIdx];
+  uint instIdx = item.inst_and_dirty & 0xFFFFFu;
+  uint dirtyIdx = item.inst_and_dirty >> 20u;
+
+  VsmInstance inst = g_Instances[instIdx];
+  VsmDirtyPage dp = g_DirtyPages[dirtyIdx];
+
+  float3 worldPos;
+  if ((inst.flags & VSM_INST_DYNAMIC) != 0u) {
+    uint byteOff = (inst.vb_offset + item.tri_idx * 3u + corner) * 12u;
+    worldPos = asfloat(g_DynVB.Load3(byteOff));
+  } else {
+    uint idx = g_StaticIB[inst.ib_offset + item.tri_idx * 3u + corner];
+    float3 lp = g_StaticVB[inst.vb_offset + idx];
+    float4 lp4 = float4(lp, 1.0);
+    worldPos = float3(dot(inst.row0, lp4), dot(inst.row1, lp4), dot(inst.row2, lp4));
+  }
+
+  float3 ls = VsmWorldToLight(worldPos);
+  uint clip = dp.vpage_idx >> 8u;
+  float invPageSize = exp2(-float(clip));
+
+  float2 localUv = ls.xy * invPageSize - float2(float(dp.world_x), float(dp.world_y));
+  uint px = dp.phys_idx & 31u;
+  uint py = dp.phys_idx >> 5u;
+
+  float atlasU = (float(px) + localUv.x) * (1.0 / 32.0);
+  float atlasV = (float(py) + localUv.y) * (1.0 / 32.0);
+  float ndcX = atlasU * 2.0 - 1.0;
+  float ndcY = 1.0 - atlasV * 2.0;
+  float ndcZ = VsmDepthFromLightZ(ls.z);
+
+  VsOut o;
+  o.pos = float4(ndcX, ndcY, ndcZ, 1.0);
+  o.clipDist = float4(localUv.x, 1.0 - localUv.x, localUv.y, 1.0 - localUv.y);
+  return o;
+}
+    }
+}
+
+// ============================================================================
+// Pass 5: Terrain Phong/Relief Tessellation Hull Shader (HS 5.1, n0..n10)
+// ============================================================================
+pass TerrainTessHS : hull {
+    include_hlsl("acfa_terrain_tess_common.hlsli");
+    variants(INTERP_COUNT, 0..10);
+    bytecode_sym("kAcfaTerrainTessN{v}HS");
+    bytecode_file("acfa_terrain_tess_n{v}_hs.h");
+
+    preamble_hlsl {
+ByteAddressBuffer g_SharedMemory : register(t0, space0);
+ByteAddressBuffer g_TerrainPinBits : register(t0, space5);
+
+float AcfaFetchPinWeight(uint vid) {
+  uint word_cnt = (g_Flags >> 16u);
+  uint word_idx = vid >> 5u;
+  float w = 1.0;
+  if (word_idx < word_cnt) {
+    uint word = g_TerrainPinBits.Load(word_idx << 2u);
+    w = ((word & (1u << (vid & 31u))) != 0u) ? 0.0 : 1.0;
+  }
+  return w;
+}
+
+float ComputeSymmetricEdgeTess(float3 pa, float3 pb) {
+  float edge_len = length(pb - pa);
+  float3 mid = 0.5 * (pa + pb);
+  float dist = max(length(mid - g_CamPosAndFocal.xyz), 2.0);
+
+  float screen_px = (edge_len / dist) * g_CamPosAndFocal.w;
+  float raw_tf = screen_px / max(g_TargetTriPx, 4.0);
+
+  float far_blend = saturate((dist - 500.0) / 3000.0);
+  float max_cap = lerp(g_MaxTessFactor, min(g_MaxTessFactor, 4.0), far_blend);
+
+  float size_gate = saturate((edge_len - 2.0) * 0.25);
+  float tf = lerp(1.0, clamp(raw_tf, 1.0, max_cap), size_gate);
+  return clamp(tf, 1.0, max(max_cap, 1.0));
+}
+
+AcfaTessPatchConst PatchConstMain(InputPatch<AcfaTessVsOut, 3> patch) {
+  AcfaTessPatchConst o = (AcfaTessPatchConst)0;
+
+  float3 wp0, wn0, wp1, wn1, wp2, wn2;
+  float2 uv0, uv1, uv2;
+  AcfaFetchVertexWorld(g_SharedMemory, patch[0].acfa_vid, wp0, wn0, uv0);
+  AcfaFetchVertexWorld(g_SharedMemory, patch[1].acfa_vid, wp1, wn1, uv1);
+  AcfaFetchVertexWorld(g_SharedMemory, patch[2].acfa_vid, wp2, wn2, uv2);
+
+  bool culled = false;
+  if ((g_Flags & 1u) != 0u) {
+    float margin = g_MaxDispMargin;
+    [unroll]
+    for (uint pi = 0u; pi < 6u; ++pi) {
+      float4 pl = g_FrustumPlanes[pi];
+      float d0 = dot(wp0, pl.xyz) + pl.w;
+      float d1 = dot(wp1, pl.xyz) + pl.w;
+      float d2 = dot(wp2, pl.xyz) + pl.w;
+      if (d0 < -margin && d1 < -margin && d2 < -margin) {
+        culled = true;
+      }
+    }
+  }
+  if (culled) {
+    return o;
+  }
+
+  float pin0 = AcfaFetchPinWeight(patch[0].acfa_vid);
+  float pin1 = AcfaFetchPinWeight(patch[1].acfa_vid);
+  float pin2 = AcfaFetchPinWeight(patch[2].acfa_vid);
+
+  float e0 = (pin1 < 0.5 && pin2 < 0.5) ? 1.0 : ComputeSymmetricEdgeTess(wp1, wp2);
+  float e1 = (pin2 < 0.5 && pin0 < 0.5) ? 1.0 : ComputeSymmetricEdgeTess(wp2, wp0);
+  float e2 = (pin0 < 0.5 && pin1 < 0.5) ? 1.0 : ComputeSymmetricEdgeTess(wp0, wp1);
+
+  o.edges[0] = e0;
+  o.edges[1] = e1;
+  o.edges[2] = e2;
+  o.inside = (pin0 < 0.5 && pin1 < 0.5 && pin2 < 0.5) ? 1.0 : ((e0 + e1 + e2) * (1.0 / 3.0));
+  return o;
+}
+    }
+
+    raw_hlsl {
+[domain("tri")]
+[partitioning("fractional_even")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("PatchConstMain")]
+[maxtessfactor(32.0)]
+AcfaTessHsOut main(InputPatch<AcfaTessVsOut, 3> patch, uint cp_id : SV_OutputControlPointID) {
+  AcfaTessHsOut o;
+#if INTERP_COUNT > 0
+  [unroll]
+  for (uint i = 0u; i < (uint)INTERP_COUNT; ++i) {
+    o.interp[i] = patch[cp_id].interp[i];
+  }
+#endif
+  o.orig_clip = patch[cp_id].pos;
+
+  float3 wp, wn;
+  float2 uv;
+  AcfaFetchVertexWorld(g_SharedMemory, patch[cp_id].acfa_vid, wp, wn, uv);
+  o.world_pos = wp;
+  o.world_nrm = wn;
+  o.uv0_pin = float3(uv, AcfaFetchPinWeight(patch[cp_id].acfa_vid));
+  return o;
+}
+    }
+}
+
+// ============================================================================
+// Pass 6: Terrain Phong/Relief Tessellation Domain Shader (DS 5.1, n0..n10)
+// ============================================================================
+pass TerrainTessDS : domain {
+    include_hlsl("acfa_terrain_tess_common.hlsli");
+    variants(INTERP_COUNT, 0..10);
+    bytecode_sym("kAcfaTerrainTessN{v}DS");
+    bytecode_file("acfa_terrain_tess_n{v}_ds.h");
+
+    preamble_hlsl {
+Texture2DArray<float4> g_BindlessTex2D[] : register(t0, space1);
+SamplerState g_LinearWrapSampler : register(s1, space1);
+
+float AcfaHash21(float2 p) {
+  float3 p3 = frac(float3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return frac((p3.x + p3.y) * p3.z);
+}
+
+float AcfaNoise2D(float2 p) {
+  float2 i = floor(p);
+  float2 f = frac(p);
+  float2 u = f * f * (3.0 - 2.0 * f);
+  float a = AcfaHash21(i);
+  float b = AcfaHash21(i + float2(1.0, 0.0));
+  float c = AcfaHash21(i + float2(0.0, 1.0));
+  float d = AcfaHash21(i + float2(1.0, 1.0));
+  return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+float EvalWorldTerrainRelief(float3 wp, float3 wn) {
+  float up = saturate(abs(wn.y));
+  float steep = 1.0 - up;
+  float2 p_xz = wp.xz;
+  float h = 0.0;
+
+  if (g_BiomeHint == 1u) {
+    float2 warp = float2(AcfaNoise2D(p_xz * 0.012), AcfaNoise2D(p_xz * 0.012 + float2(19.7, 7.3)));
+    float n0 = AcfaNoise2D(p_xz * 0.025 + warp * 1.35);
+    float ridge = 1.0 - abs(2.0 * AcfaNoise2D(p_xz * 0.075 + warp * 0.65) - 1.0);
+    h = n0 * 0.60 + ridge * ridge * 0.40;
+  } else if (g_BiomeHint == 2u) {
+    float n0 = AcfaNoise2D(p_xz * 0.018);
+    float n1 = AcfaNoise2D(p_xz * 0.055 + float2(4.1, 11.3));
+    h = n0 * 0.68 + n1 * 0.32;
+  } else {
+    float n0 = AcfaNoise2D(p_xz * 0.022);
+    float r0 = 1.0 - abs(2.0 * AcfaNoise2D(p_xz * 0.068 + float2(3.7, 9.2)) - 1.0);
+    float strata = 0.5 + 0.5 * sin(wp.y * 0.42 + n0 * 3.2);
+    float gentle_h = n0 * 0.65 + r0 * 0.35;
+    float cliff_h = r0 * r0 * 0.65 + strata * 0.35;
+    h = lerp(gentle_h, cliff_h, steep);
+  }
+
+  return h - 0.15;
+}
+    }
+
+    raw_hlsl {
+[domain("tri")]
+AcfaTessDsOut main(AcfaTessPatchConst patch_const,
+                   float3 bary : SV_DomainLocation,
+                   const OutputPatch<AcfaTessHsOut, 3> cp) {
+  AcfaTessDsOut o;
+
+#if INTERP_COUNT > 0
+  [unroll]
+  for (uint i = 0u; i < (uint)INTERP_COUNT; ++i) {
+    o.interp[i] = bary.x * cp[0].interp[i] +
+                  bary.y * cp[1].interp[i] +
+                  bary.z * cp[2].interp[i];
+  }
+#endif
+
+  float4 clip_lin = bary.x * cp[0].orig_clip +
+                    bary.y * cp[1].orig_clip +
+                    bary.z * cp[2].orig_clip;
+
+  float3 p0 = cp[0].world_pos;
+  float3 p1 = cp[1].world_pos;
+  float3 p2 = cp[2].world_pos;
+  float3 n0 = cp[0].world_nrm;
+  float3 n1 = cp[1].world_nrm;
+  float3 n2 = cp[2].world_nrm;
+
+  float3 p_lin = bary.x * p0 + bary.y * p1 + bary.z * p2;
+  float3 n_lin = bary.x * n0 + bary.y * n1 + bary.z * n2;
+  float nlen2 = dot(n_lin, n_lin);
+  float3 n_unit = (nlen2 > 1e-6) ? (n_lin * rsqrt(nlen2)) : float3(0.0, 1.0, 0.0);
+
+  float3 q0 = p_lin - dot(p_lin - p0, n0) * n0;
+  float3 q1 = p_lin - dot(p_lin - p1, n1) * n1;
+  float3 q2 = p_lin - dot(p_lin - p2, n2) * n2;
+  float3 p_phong = bary.x * q0 + bary.y * q1 + bary.z * q2;
+
+  float c01 = smoothstep(0.35, 0.65, dot(n0, n1));
+  float c12 = smoothstep(0.35, 0.65, dot(n1, n2));
+  float c20 = smoothstep(0.35, 0.65, dot(n2, n0));
+  float w01 = bary.x * bary.y;
+  float w12 = bary.y * bary.z;
+  float w20 = bary.z * bary.x;
+  float wsum = w01 + w12 + w20;
+  float crease_fade = (wsum > 1e-5) ? ((w01 * c01 + w12 * c12 + w20 * c20) / wsum) : 1.0;
+
+  float pin_w = bary.x * cp[0].uv0_pin.z + bary.y * cp[1].uv0_pin.z + bary.z * cp[2].uv0_pin.z;
+  float smooth_w = crease_fade * pin_w;
+  float3 p_smooth = lerp(p_lin, p_phong, g_PhongAlpha * smooth_w);
+
+  float cam_dist = length(p_smooth - g_CamPosAndFocal.xyz);
+  float disp_fade = 1.0 - smoothstep(g_DispFadeNear, g_DispFadeFar, cam_dist);
+
+  float disp_m = 0.0;
+  if (g_DispAmp > 1e-4 && disp_fade > 1e-4 && smooth_w > 1e-4) {
+    float h_world = EvalWorldTerrainRelief(p_smooth, n_unit);
+
+    float h_tex = 0.0;
+    float tex_fade = 1.0 - smoothstep(140.0, 420.0, cam_dist);
+    if (g_TexReliefWeight > 1e-4 && tex_fade > 1e-4 &&
+        g_AlbedoBindlessIdx != 0xFFFFFFFFu && g_UvOffsetBytes != 0xFFFFu) {
+      float2 uv = bary.x * cp[0].uv0_pin.xy + bary.y * cp[1].uv0_pin.xy + bary.z * cp[2].uv0_pin.xy;
+      float mip = clamp(log2(max(cam_dist * 0.025, 1.0)), 0.0, 4.0);
+      float3 alb = g_BindlessTex2D[g_AlbedoBindlessIdx]
+                       .SampleLevel(g_LinearWrapSampler, float3(uv, 0.0), mip)
+                       .rgb;
+      float luma = dot(alb, float3(0.299, 0.587, 0.114));
+      float interior_w = saturate(27.0 * bary.x * bary.y * bary.z);
+      h_tex = (luma - 0.42) * g_TexReliefWeight * tex_fade * lerp(0.35, 1.0, interior_w);
+    }
+
+    disp_m = (h_world + h_tex * 0.55) * g_DispAmp * disp_fade * smooth_w;
+  }
+
+  float3 p_final = p_smooth + n_unit * disp_m;
+
+  float3 dp = p_final - p_lin;
+  float4 dclip = float4(
+      dot(dp, g_ViewProjScaledRow0.xyz),
+      dot(dp, g_ViewProjScaledRow1.xyz),
+      dot(dp, g_ViewProjScaledRow2.xyz),
+      dot(dp, g_ViewProjScaledRow3.xyz));
+  o.pos = clip_lin + dclip;
+  return o;
+}
+    }
+}

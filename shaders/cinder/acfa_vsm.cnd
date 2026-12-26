@@ -1,0 +1,1603 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Raster Clipmap Virtual Shadow Maps (VSM)
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: VsmDynBounds -> VsmMark -> VsmAlloc -> VsmCullInst -> VsmBinTris
+//           -> VsmSample -> FroxelInjectVsm -> GiVsmSeed
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_vsm.gen.hpp
+//       (VsmInstanceGpu 96B, VsmFrameConstantsGpu 320B, VsmQueryConstantsGpu 160B,
+//        AcfaFroxelInjectConstants 656B, AcfaGiVsmSeedConstants 224B)
+//     - shaders/bytecode/d3d12_5_1/acfa_{vsm_dyn_bounds,vsm_mark,vsm_alloc,
+//       vsm_cull_inst,vsm_bin_tris,vsm_sample,froxel_inject_vsm,gi_vsm_seed}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaVsm
+    targets(dx12_sm51)
+    profile("acfa")
+
+import_cnd("acfa_common.cnd");
+
+shared_hlsl {
+static const uint VSM_NUM_CLIPS = 12u;
+static const uint VSM_PAGES_PER_SIDE = 16u;
+static const uint VSM_PAGES_PER_CLIP = 256u;
+static const uint VSM_TOTAL_VPAGES = 3072u;
+static const uint VSM_PAGE_RES = 128u;
+static const uint VSM_ATLAS_TILES_X = 32u;
+static const uint VSM_ATLAS_TILES_Y = 32u;
+static const uint VSM_MAX_PHYS_PAGES = 1024u;
+static const uint VSM_ATLAS_RES = 4096u;
+static const uint VSM_MAX_DIRTY_PAGES = 256u;
+static const uint VSM_MAX_WORK_CHUNKS = 65535u;
+static const uint VSM_TRIS_PER_CHUNK = 256u;
+static const uint VSM_MAX_BINNED_TRIS = 6291456u;
+static const float VSM_Z_HALF_RANGE = 8000.0;
+static const float VSM_Z_INV_SPAN = 1.0 / 16000.0;
+static const float VSM_PAGE_PER_DIST = 0.045;
+
+static const uint VSM_PAGE_RESIDENT = (1u << 0);
+static const uint VSM_PAGE_DIRTY = (1u << 1);
+static const uint VSM_PAGE_REQUESTED = (1u << 2);
+static const uint VSM_INST_DYNAMIC = (1u << 0);
+
+static const uint VSM_FLAG_REVERSED_Z = (1u << 0);
+static const uint VSM_FLAG_DEPTH_HALF_D24FS8 = (1u << 1);
+static const uint VSM_FLAG_FORCE_INVALIDATE = (1u << 2);
+static const uint VSM_FLAG_STATIC_CACHE = (1u << 3);
+static const uint VSM_FLAG_WATER_OVERLAY = (1u << 4);
+static const uint VSM_FLAG_WRITE_DEBUG = (1u << 5);
+static const uint VSM_FLAG_DEBUG_GRID = (1u << 6);
+
+struct VsmPageEntry {
+  uint flags;
+  int world_x;
+  int world_y;
+  uint phys_idx;
+};
+
+struct VsmPhysPageMeta {
+  uint vpage_idx;
+  uint last_frame;
+  uint flags;
+  uint pad0;
+};
+
+struct VsmDirtyPage {
+  uint vpage_idx;
+  uint phys_idx;
+  int world_x;
+  int world_y;
+};
+
+struct VsmInstance {
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  float3 aabb_min;
+  uint vb_offset;
+  float3 aabb_max;
+  uint ib_offset;
+  uint tri_count;
+  uint flags;
+  uint pad0;
+  uint pad1;
+};
+
+struct VsmWorkChunk {
+  uint inst_idx;
+  uint dirty_idx;
+  uint first_tri;
+  uint tri_count;
+};
+
+struct VsmDrawItem {
+  uint inst_and_dirty;
+  uint tri_idx;
+};
+
+float VsmPageSize(uint clip) {
+  return exp2(float(clip));
+}
+
+float VsmIgnNoise(float2 px) {
+  return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))));
+}
+
+float2 VsmAtlasUvFromPhys(uint physIdx, float2 localUv) {
+  uint px = physIdx & 31u;
+  uint py = physIdx >> 5u;
+  float2 clamped = clamp(localUv, float2(0.5 / 128.0, 0.5 / 128.0),
+                         float2(127.5 / 128.0, 127.5 / 128.0));
+  return (float2(float(px), float(py)) + clamped) * (1.0 / 32.0);
+}
+}
+
+tunables {
+    pcf_radius  : f32 = 2.50 range(0.0..8.0) ini("ACFA_VSM", "PcfRadius")  ui("VSM PCF Radius");
+    normal_bias : f32 = 1.00 range(0.0..4.0) ini("ACFA_VSM", "NormalBias") ui("VSM Normal Bias");
+    slope_bias  : f32 = 1.00 range(0.0..4.0) ini("ACFA_VSM", "SlopeBias")  ui("VSM Slope Bias");
+}
+
+struct VsmInstanceGpu layout(scalar) {
+    row0      : f32x4;
+    row1      : f32x4;
+    row2      : f32x4;
+    aabb_min  : f32x3;
+    vb_offset : u32;
+    aabb_max  : f32x3;
+    ib_offset : u32;
+    tri_count : u32;
+    flags     : u32;
+    pad0      : u32;
+    pad1      : u32;
+}
+
+cbuffer VsmFrameConstantsGpu layout(cbuffer16) {
+    output_size           : u32x2;
+    depth_size            : u32x2;
+    frame_index           : u32;
+    flags                 : u32;
+    total_instances       : u32;
+    static_instance_count : u32;
+    cur_dyn_count         : u32;
+    prev_dyn_count        : u32;
+    cpu_dirty_box_count   : u32;
+    max_dirty_pages       : u32;
+    pcf_taps              : u32;
+    pcf_radius            : f32 = tunables.pcf_radius;
+    normal_bias           : f32 = tunables.normal_bias;
+    slope_bias            : f32 = tunables.slope_bias;
+    depth_near            : f32;
+    depth_far             : f32;
+    max_shadow_dist       : f32;
+    z_anchor              : f32;
+    cam_pos_world         : f32x4;
+    sun_dir_world         : f32x4;
+    light_right           : f32x4;
+    light_up              : f32x4;
+    cam_ls_xy             : f32x4;
+    clip_origin_xy        : i32x4[6];
+    inv_view_proj         : f32x4x4;
+}
+
+cbuffer VsmQueryConstantsGpu layout(cbuffer16) {
+    light_right    : f32x4;
+    light_up       : f32x4;
+    sun_dir        : f32x4;
+    cam_ls_zanchor : f32x4;
+    clip_origin_xy : i32x4[6];
+}
+
+cbuffer AcfaGiVsmSeedConstants layout(cbuffer16) {
+    frame_index     : u32;
+    seed_strength   : f32;
+    seed_radius     : f32;
+    z_anchor        : f32;
+    cam_pos_world   : f32x4;
+    sun_dir_world   : f32x4;
+    sun_color_rgb   : f32x4;
+    ground_tint_rgb : f32x4;
+    light_right     : f32x4;
+    light_up        : f32x4;
+    cam_ls_xy       : f32x4;
+    clip_origin_xy  : i32x4[6];
+}
+
+resources {
+    import g_Depth         : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_OpaqueDepth   : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_DynVB         : RawBuffer<R32U>               state(SRV, restore: SRV);
+    import g_StaticVB      : Buffer<RGB32F>                state(SRV, restore: SRV);
+    import g_StaticIB      : Buffer<R32U>                  state(SRV, restore: SRV);
+    import g_PrevDynBoxes  : Buffer<RGBA32F>               state(SRV, restore: SRV);
+    import g_CpuDirtyBoxes : Buffer<RGBA32F>               state(SRV, restore: SRV);
+    import g_PhysicalAtlas : Tex2D<R32F>                   state(SRV, restore: SRV);
+    import g_ShadowMask    : Tex2D<R8_UNORM>               state(UAV, restore: SRV, allow_uav);
+    import g_VsmDebug      : Tex2D<R8G8B8A8_UNORM>         state(UAV, restore: SRV, allow_uav);
+    import g_InjectPrev    : Tex3D<RGBA16F>                state(SRV, restore: SRV);
+    import g_InjectCur     : Tex3D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
+    import g_HashBuf       : RawBuffer<R32U>               state(UAV, restore: SRV, allow_uav);
+
+    persistent(key: Fixed, retire: 3, banks: 8) g_Instances    : Buffer<VsmInstance>     size(4096);
+    persistent(key: Fixed, retire: 3, banks: 8) g_CurDynBoxes  : Buffer<RGBA32F>         size(512);
+    persistent(key: Fixed, retire: 3, banks: 8) g_PageRequests : Buffer<R32U>            size(3072);
+    persistent(key: Fixed, retire: 3, banks: 8) g_PageTable    : Buffer<VsmPageEntry>    size(3072);
+    persistent(key: Fixed, retire: 3, banks: 8) g_PhysMeta     : Buffer<VsmPhysPageMeta> size(1024);
+    persistent(key: Fixed, retire: 3, banks: 8) g_DirtyPages   : Buffer<VsmDirtyPage>    size(256);
+    persistent(key: Fixed, retire: 3, banks: 8) g_WorkChunks   : Buffer<VsmWorkChunk>    size(65535);
+    persistent(key: Fixed, retire: 3, banks: 8) g_BinnedItems  : Buffer<VsmDrawItem>     size(6291456);
+    persistent(key: Fixed, retire: 3, banks: 8) g_IndirectArgs : RawBuffer<R32U>         size(64);
+}
+
+// ============================================================================
+// Pass 0: Dynamic Skinned Actor Tight AABB & Light-Space Dirty Box Extraction
+// ============================================================================
+pass VsmDynBounds : compute(64, 1, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_DynVB);
+    writes(g_Instances, g_CurDynBoxes);
+    dispatch(cur_dyn_count, 1, 1);
+    ipc_slot("acfa_vsm_dyn_bounds_cs");
+    bytecode_sym("kAcfaVsmDynBoundsCS");
+    bytecode_file("acfa_vsm_dyn_bounds_cs.h");
+
+    preamble_hlsl {
+groupshared float3 gs_Min[64];
+groupshared float3 gs_Max[64];
+    }
+
+    raw_hlsl {
+  uint dynIdx = group_id.x;
+  if (dynIdx >= cur_dyn_count) {
+    return;
+  }
+  uint instIdx = static_instance_count + dynIdx;
+  VsmInstance inst = g_Instances[instIdx];
+  uint vertCount = inst.tri_count * 3u;
+  uint baseVert = inst.vb_offset;
+
+  float3 bMin = float3(1e20, 1e20, 1e20);
+  float3 bMax = float3(-1e20, -1e20, -1e20);
+
+  for (uint v = group_thread_id.x; v < vertCount; v += 64u) {
+    uint byteOff = (baseVert + v) * 12u;
+    float3 p = asfloat(g_DynVB.Load3(byteOff));
+    if (all(isfinite(p)) && abs(p.x) < 1e6 && abs(p.y) < 1e6 && abs(p.z) < 1e6) {
+      bMin = min(bMin, p);
+      bMax = max(bMax, p);
+    }
+  }
+
+  gs_Min[group_thread_id.x] = bMin;
+  gs_Max[group_thread_id.x] = bMax;
+  GroupMemoryBarrierWithGroupSync();
+
+  [unroll]
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (group_thread_id.x < stride) {
+      gs_Min[group_thread_id.x] = min(gs_Min[group_thread_id.x], gs_Min[group_thread_id.x + stride]);
+      gs_Max[group_thread_id.x] = max(gs_Max[group_thread_id.x], gs_Max[group_thread_id.x + stride]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (group_thread_id.x == 0u) {
+    float3 fMin = gs_Min[0];
+    float3 fMax = gs_Max[0];
+    if (fMin.x > fMax.x) {
+      g_Instances[instIdx].aabb_min = float3(0.0, 0.0, 0.0);
+      g_Instances[instIdx].aabb_max = float3(-1.0, -1.0, -1.0);
+      g_CurDynBoxes[dynIdx] = float4(1e20, 1e20, -1e20, -1e20);
+      return;
+    }
+
+    fMin -= float3(0.25, 0.25, 0.25);
+    fMax += float3(0.25, 0.25, 0.25);
+    g_Instances[instIdx].aabb_min = fMin;
+    g_Instances[instIdx].aabb_max = fMax;
+
+    float2 lsMin = float2(1e20, 1e20);
+    float2 lsMax = float2(-1e20, -1e20);
+    [unroll]
+    for (uint corner = 0u; corner < 8u; ++corner) {
+      float3 cPos = float3(((corner & 1u) != 0u) ? fMax.x : fMin.x,
+                           ((corner & 2u) != 0u) ? fMax.y : fMin.y,
+                           ((corner & 4u) != 0u) ? fMax.z : fMin.z);
+      float2 ls = float2(dot(cPos, light_right.xyz), dot(cPos, light_up.xyz));
+      lsMin = min(lsMin, ls);
+      lsMax = max(lsMax, ls);
+    }
+    g_CurDynBoxes[dynIdx] = float4(lsMin.x, lsMin.y, lsMax.x, lsMax.y);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 1: Analyze Z-Prepass Depth & Mark Visible Virtual Shadow Pages
+// ============================================================================
+pass VsmMark : compute(8, 8, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_Depth);
+    writes(g_PageRequests);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_vsm_mark_cs");
+    bytecode_sym("kAcfaVsmMarkCS");
+    bytecode_file("acfa_vsm_mark_cs.h");
+
+    preamble_hlsl {
+int2 VsmClipOrigin(uint clip) {
+  int4 v = clip_origin_xy[clip >> 1u];
+  return ((clip & 1u) == 0u) ? v.xy : v.zw;
+}
+
+float3 VsmWorldToLight(float3 pWorld) {
+  return float3(dot(pWorld, light_right.xyz),
+                dot(pWorld, light_up.xyz),
+                dot(pWorld, sun_dir_world.xyz));
+}
+
+uint VsmSelectClipLevelDithered(float2 lsXY, float camDist, float dither) {
+  float needSize = max(camDist * VSM_PAGE_PER_DIST, 0.5);
+  int lvl = 0;
+  if (needSize > 1.0) {
+    lvl = (int)floor(log2(needSize) + 0.5 + dither);
+  }
+  uint clip = (uint)clamp(lvl, 0, (int)(VSM_NUM_CLIPS - 1u));
+  float margin = 0.5 + dither * 1.1;
+  [unroll]
+  for (uint k = 0u; k < VSM_NUM_CLIPS; ++k) {
+    if (clip >= VSM_NUM_CLIPS - 1u) break;
+    float pSize = VsmPageSize(clip);
+    int2 orig = VsmClipOrigin(clip);
+    float2 rel = (lsXY / pSize) - float2(orig);
+    if (rel.x >= margin && rel.x <= (16.0 - margin) &&
+        rel.y >= margin && rel.y <= (16.0 - margin)) {
+      break;
+    }
+    ++clip;
+  }
+  return clip;
+}
+
+bool VsmTryGetPageAddr(uint clip, float2 lsXY, out uint outVpageIdx, out int2 outWorldPage,
+                       out float2 outLocalUv) {
+  outVpageIdx = 0u;
+  outWorldPage = int2(0, 0);
+  outLocalUv = float2(0.0, 0.0);
+  float pSize = VsmPageSize(clip);
+  float2 fPage = lsXY / pSize;
+  int2 wPage = int2(floor(fPage));
+  int2 orig = VsmClipOrigin(clip);
+  int2 rel = wPage - orig;
+  bool inside = (rel.x >= 0 && rel.x < (int)VSM_PAGES_PER_SIDE &&
+                 rel.y >= 0 && rel.y < (int)VSM_PAGES_PER_SIDE);
+  if (inside) {
+    uint tx = asuint(wPage.x) & 15u;
+    uint ty = asuint(wPage.y) & 15u;
+    outVpageIdx = clip * VSM_PAGES_PER_CLIP + ty * VSM_PAGES_PER_SIDE + tx;
+    outWorldPage = wPage;
+    outLocalUv = fPage - float2(wPage);
+  }
+  return inside;
+}
+
+int2 ClampPx(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float LoadRawDepth(int2 px) {
+  uint2 validDepthSize = min(output_size, depth_size);
+  float d = g_Depth.Load(int3(ClampPx(px, validDepthSize), 0));
+  if ((flags & VSM_FLAG_DEPTH_HALF_D24FS8) != 0u) {
+    d = min(d * 2.0, 1.0);
+  }
+  return d;
+}
+
+float LinearizeDepth(float rawD, bool isRev) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float denom = isRev ? (depth_near + rawD * span) : (depth_far - rawD * span);
+  return (depth_near * depth_far) / max(denom, 1e-4);
+}
+
+void MarkPageIfInWindow(uint clip, int2 wPage) {
+  int2 orig = VsmClipOrigin(clip);
+  int2 rel = wPage - orig;
+  if (rel.x < 0 || rel.x >= (int)VSM_PAGES_PER_SIDE ||
+      rel.y < 0 || rel.y >= (int)VSM_PAGES_PER_SIDE) {
+    return;
+  }
+  uint tx = asuint(wPage.x) & 15u;
+  uint ty = asuint(wPage.y) & 15u;
+  uint vpageIdx = clip * VSM_PAGES_PER_CLIP + ty * VSM_PAGES_PER_SIDE + tx;
+  g_PageRequests[vpageIdx] = 1u;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  bool isRev = (flags & VSM_FLAG_REVERSED_Z) != 0u;
+  int2 dpx = ClampPx(int2(dispatch_id.xy), depth_size);
+  float rawD = LoadRawDepth(dpx);
+  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+  if (isSky) {
+    return;
+  }
+
+  float linZ = LinearizeDepth(rawD, isRev);
+  if (linZ >= max_shadow_dist) {
+    return;
+  }
+
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invOut;
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  if (abs(worldH.w) <= 1e-6) {
+    return;
+  }
+  float3 worldPos = worldH.xyz / worldH.w;
+  float3 ls = VsmWorldToLight(worldPos);
+  float camDist = length(worldPos - cam_pos_world.xyz);
+  float clipDither = (VsmIgnNoise(float2(dispatch_id.xy)) - 0.5) * 0.45;
+
+  uint clip = VsmSelectClipLevelDithered(ls.xy, camDist, clipDither);
+  uint vpageIdx = 0u;
+  int2 wPage = int2(0, 0);
+  float2 localUv = float2(0.0, 0.0);
+  if (!VsmTryGetPageAddr(clip, ls.xy, vpageIdx, wPage, localUv)) {
+    return;
+  }
+  g_PageRequests[vpageIdx] = 1u;
+
+  int dx = (localUv.x < 0.045) ? -1 : ((localUv.x > 0.955) ? 1 : 0);
+  int dy = (localUv.y < 0.045) ? -1 : ((localUv.y > 0.955) ? 1 : 0);
+  if (dx != 0) {
+    MarkPageIfInWindow(clip, wPage + int2(dx, 0));
+  }
+  if (dy != 0) {
+    MarkPageIfInWindow(clip, wPage + int2(0, dy));
+  }
+  if (dx != 0 && dy != 0) {
+    MarkPageIfInWindow(clip, wPage + int2(dx, dy));
+  }
+    }
+}
+
+// ============================================================================
+// Pass 2: Single-Threadgroup Virtual Page Allocator & Dirty List Builder
+// ============================================================================
+pass VsmAlloc : compute(256, 1, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_PageRequests, g_CurDynBoxes, g_PrevDynBoxes, g_CpuDirtyBoxes);
+    writes(g_PageTable, g_PhysMeta, g_DirtyPages, g_IndirectArgs);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_vsm_alloc_cs");
+    bytecode_sym("kAcfaVsmAllocCS");
+    bytecode_file("acfa_vsm_alloc_cs.h");
+
+    preamble_hlsl {
+groupshared uint gs_VpageAction[VSM_TOTAL_VPAGES];
+groupshared uint gs_CachedHits;
+groupshared uint gs_ResidentCount;
+
+int2 VsmClipOrigin(uint clip) {
+  int4 v = clip_origin_xy[clip >> 1u];
+  return ((clip & 1u) == 0u) ? v.xy : v.zw;
+}
+
+int2 ComputeVpageWorldXY(uint vIdx) {
+  uint clip = vIdx >> 8u;
+  uint localIdx = vIdx & 255u;
+  uint tx = localIdx & 15u;
+  uint ty = localIdx >> 4u;
+  int2 orig = VsmClipOrigin(clip);
+  int wx = orig.x + (int)((tx + 16u - (asuint(orig.x) & 15u)) & 15u);
+  int wy = orig.y + (int)((ty + 16u - (asuint(orig.y) & 15u)) & 15u);
+  return int2(wx, wy);
+}
+
+bool BoxOverlapsPage(float4 boxLs, float2 pMin, float2 pMax) {
+  return (boxLs.x <= pMax.x) && (boxLs.z >= pMin.x) &&
+         (boxLs.y <= pMax.y) && (boxLs.w >= pMin.y);
+}
+    }
+
+    raw_hlsl {
+  uint tid = group_thread_id.x;
+  bool isWaterOverlay = (flags & VSM_FLAG_WATER_OVERLAY) != 0u;
+  bool forceInv = !isWaterOverlay && ((flags & VSM_FLAG_FORCE_INVALIDATE) != 0u);
+  bool staticCache = (flags & VSM_FLAG_STATIC_CACHE) != 0u;
+
+  if (tid == 0u) {
+    gs_CachedHits = 0u;
+    gs_ResidentCount = 0u;
+  }
+
+  if (!isWaterOverlay) {
+    for (uint pInit = tid; pInit < VSM_MAX_PHYS_PAGES; pInit += 256u) {
+      if (forceInv) {
+        VsmPhysPageMeta pm;
+        pm.vpage_idx = 0xFFFFFFFFu;
+        pm.last_frame = 0u;
+        pm.flags = 0u;
+        pm.pad0 = 0u;
+        g_PhysMeta[pInit] = pm;
+      } else {
+        g_PhysMeta[pInit].flags &= ~2u;
+      }
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  for (uint vIdx = tid; vIdx < VSM_TOTAL_VPAGES; vIdx += 256u) {
+    uint clip = vIdx >> 8u;
+    int2 wxy = ComputeVpageWorldXY(vIdx);
+    int wx = wxy.x;
+    int wy = wxy.y;
+
+    VsmPageEntry pe;
+    if (forceInv) {
+      pe.flags = 0u;
+      pe.world_x = wx;
+      pe.world_y = wy;
+      pe.phys_idx = 0xFFFFFFFFu;
+    } else {
+      pe = g_PageTable[vIdx];
+      if (!isWaterOverlay) {
+        pe.flags &= ~(VSM_PAGE_DIRTY | VSM_PAGE_REQUESTED);
+      }
+    }
+
+    bool isResident = ((pe.flags & VSM_PAGE_RESIDENT) != 0u) && (pe.phys_idx < VSM_MAX_PHYS_PAGES);
+    if (!isWaterOverlay && isResident && (pe.world_x != wx || pe.world_y != wy)) {
+      VsmPhysPageMeta pmFree;
+      pmFree.vpage_idx = 0xFFFFFFFFu;
+      pmFree.last_frame = 0u;
+      pmFree.flags = 0u;
+      pmFree.pad0 = 0u;
+      g_PhysMeta[pe.phys_idx] = pmFree;
+      pe.flags = 0u;
+      pe.phys_idx = 0xFFFFFFFFu;
+      pe.world_x = wx;
+      pe.world_y = wy;
+      isResident = false;
+    }
+
+    bool requested = (g_PageRequests[vIdx] != 0u);
+    if (requested) {
+      pe.flags |= VSM_PAGE_REQUESTED;
+    }
+
+    bool dirtyOverlap = false;
+    if (isResident && !isWaterOverlay) {
+      float pSize = VsmPageSize(clip);
+      float2 pMin = float2(float(wx), float(wy)) * pSize;
+      float2 pMax = pMin + float2(pSize, pSize);
+
+      if (clip <= 9u) {
+        for (uint cd = 0u; cd < cur_dyn_count && !dirtyOverlap; ++cd) {
+          if (BoxOverlapsPage(g_CurDynBoxes[cd], pMin, pMax)) {
+            dirtyOverlap = true;
+          }
+        }
+        for (uint pd = 0u; pd < prev_dyn_count && !dirtyOverlap; ++pd) {
+          if (BoxOverlapsPage(g_PrevDynBoxes[pd], pMin, pMax)) {
+            dirtyOverlap = true;
+          }
+        }
+      }
+      for (uint sb = 0u; sb < cpu_dirty_box_count && !dirtyOverlap; ++sb) {
+        if (BoxOverlapsPage(g_CpuDirtyBoxes[sb], pMin, pMax)) {
+          dirtyOverlap = true;
+        }
+      }
+    }
+
+    uint action = 0u;
+    if (isResident) {
+      if (requested) {
+        g_PhysMeta[pe.phys_idx].last_frame = frame_index;
+        g_PhysMeta[pe.phys_idx].flags |= 2u;
+        if (!isWaterOverlay && (dirtyOverlap || !staticCache)) {
+          action = 1u;
+        } else {
+          uint oldC = 0u;
+          InterlockedAdd(gs_CachedHits, 1u, oldC);
+        }
+      } else if (!isWaterOverlay && dirtyOverlap) {
+        VsmPhysPageMeta pmEvict;
+        pmEvict.vpage_idx = 0xFFFFFFFFu;
+        pmEvict.last_frame = 0u;
+        pmEvict.flags = 0u;
+        pmEvict.pad0 = 0u;
+        g_PhysMeta[pe.phys_idx] = pmEvict;
+        pe.flags = 0u;
+        pe.phys_idx = 0xFFFFFFFFu;
+        isResident = false;
+      }
+      if (isResident) {
+        uint oldR = 0u;
+        InterlockedAdd(gs_ResidentCount, 1u, oldR);
+      }
+    } else if (requested) {
+      action = 2u;
+    }
+
+    g_PageTable[vIdx] = pe;
+    gs_VpageAction[vIdx] = action;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (tid == 0u) {
+    uint dirtyCap = min(max(max_dirty_pages, 1u), VSM_MAX_DIRTY_PAGES);
+    uint dirtyCount = 0u;
+    uint residentTotal = gs_ResidentCount;
+
+    for (uint vIdx1 = 0u; vIdx1 < VSM_TOTAL_VPAGES && dirtyCount < dirtyCap; ++vIdx1) {
+      if (gs_VpageAction[vIdx1] == 1u) {
+        VsmPageEntry pe1 = g_PageTable[vIdx1];
+        pe1.flags |= VSM_PAGE_DIRTY;
+        g_PageTable[vIdx1] = pe1;
+
+        VsmDirtyPage dp1;
+        dp1.vpage_idx = vIdx1;
+        dp1.phys_idx = pe1.phys_idx;
+        int2 wxy1 = ComputeVpageWorldXY(vIdx1);
+        dp1.world_x = wxy1.x;
+        dp1.world_y = wxy1.y;
+        g_DirtyPages[dirtyCount] = dp1;
+        ++dirtyCount;
+      }
+    }
+
+    uint searchStart = 0u;
+    for (uint passOrder = 0u; passOrder < 2u && dirtyCount < dirtyCap; ++passOrder) {
+      uint startIdx = (passOrder == 0u) ? (6u * VSM_PAGES_PER_CLIP) : 0u;
+      uint endIdx = (passOrder == 0u) ? VSM_TOTAL_VPAGES : (6u * VSM_PAGES_PER_CLIP);
+      for (uint vIdx2 = startIdx; vIdx2 < endIdx && dirtyCount < dirtyCap; ++vIdx2) {
+        if (gs_VpageAction[vIdx2] != 2u) {
+          continue;
+        }
+
+        uint chosenPhys = 0xFFFFFFFFu;
+        uint lruPhys = 0xFFFFFFFFu;
+        uint lruFrame = 0xFFFFFFFFu;
+        for (uint k = 0u; k < VSM_MAX_PHYS_PAGES; ++k) {
+          uint p = (searchStart + k) & (VSM_MAX_PHYS_PAGES - 1u);
+          VsmPhysPageMeta pm = g_PhysMeta[p];
+          if (pm.vpage_idx == 0xFFFFFFFFu) {
+            chosenPhys = p;
+            searchStart = (p + 1u) & (VSM_MAX_PHYS_PAGES - 1u);
+            break;
+          }
+          if ((pm.flags & 2u) == 0u && pm.last_frame < lruFrame) {
+            lruFrame = pm.last_frame;
+            lruPhys = p;
+          }
+        }
+
+        if (chosenPhys == 0xFFFFFFFFu) {
+          if (lruPhys == 0xFFFFFFFFu) {
+            break;
+          }
+          chosenPhys = lruPhys;
+          uint oldVpage = g_PhysMeta[chosenPhys].vpage_idx;
+          if (oldVpage < VSM_TOTAL_VPAGES) {
+            VsmPageEntry oldPe = g_PageTable[oldVpage];
+            oldPe.flags &= ~(VSM_PAGE_RESIDENT | VSM_PAGE_DIRTY);
+            oldPe.phys_idx = 0xFFFFFFFFu;
+            g_PageTable[oldVpage] = oldPe;
+            if (residentTotal > 0u) {
+              --residentTotal;
+            }
+          }
+        }
+
+        VsmPhysPageMeta newPm;
+        newPm.vpage_idx = vIdx2;
+        newPm.last_frame = frame_index;
+        newPm.flags = 3u;
+        newPm.pad0 = 0u;
+        g_PhysMeta[chosenPhys] = newPm;
+
+        VsmPageEntry newPe;
+        int2 wxy2 = ComputeVpageWorldXY(vIdx2);
+        newPe.flags = VSM_PAGE_RESIDENT | VSM_PAGE_DIRTY | VSM_PAGE_REQUESTED;
+        newPe.world_x = wxy2.x;
+        newPe.world_y = wxy2.y;
+        newPe.phys_idx = chosenPhys;
+        g_PageTable[vIdx2] = newPe;
+        ++residentTotal;
+
+        VsmDirtyPage dp2;
+        dp2.vpage_idx = vIdx2;
+        dp2.phys_idx = chosenPhys;
+        dp2.world_x = newPe.world_x;
+        dp2.world_y = newPe.world_y;
+        g_DirtyPages[dirtyCount] = dp2;
+        ++dirtyCount;
+      }
+    }
+
+    g_IndirectArgs.Store4(0u, uint4(dirtyCount * 6u, 1u, 0u, 0u));
+    g_IndirectArgs.Store3(16u, uint3(0u, 1u, 1u));
+    g_IndirectArgs.Store(28u, 0u);
+    g_IndirectArgs.Store4(32u, uint4(0u, 1u, 0u, 0u));
+    g_IndirectArgs.Store4(48u, uint4(dirtyCount, residentTotal, gs_CachedHits, 0u));
+  }
+    }
+}
+
+// ============================================================================
+// Pass 3: Level-1 Instance-vs-Dirty-Page Cull
+// ============================================================================
+pass VsmCullInst : compute(64, 1, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_Instances, g_DirtyPages);
+    writes(g_WorkChunks, g_IndirectArgs);
+    dispatch(ceil_div(total_instances, 64), 1, 1);
+    ipc_slot("acfa_vsm_cull_inst_cs");
+    bytecode_sym("kAcfaVsmCullInstCS");
+    bytecode_file("acfa_vsm_cull_inst_cs.h");
+
+    raw_hlsl {
+  uint instIdx = dispatch_id.x;
+  if (instIdx >= total_instances) {
+    return;
+  }
+
+  uint dirtyCount = g_IndirectArgs.Load(48u);
+  if (dirtyCount == 0u) {
+    return;
+  }
+
+  VsmInstance inst = g_Instances[instIdx];
+  if (inst.tri_count == 0u || inst.aabb_min.x > inst.aabb_max.x) {
+    return;
+  }
+
+  bool isDyn = (inst.flags & VSM_INST_DYNAMIC) != 0u;
+  float2 lsMin = float2(1e20, 1e20);
+  float2 lsMax = float2(-1e20, -1e20);
+
+  [unroll]
+  for (uint corner = 0u; corner < 8u; ++corner) {
+    float3 lp = float3(((corner & 1u) != 0u) ? inst.aabb_max.x : inst.aabb_min.x,
+                       ((corner & 2u) != 0u) ? inst.aabb_max.y : inst.aabb_min.y,
+                       ((corner & 4u) != 0u) ? inst.aabb_max.z : inst.aabb_min.z);
+    float3 wp;
+    if (isDyn) {
+      wp = lp;
+    } else {
+      float4 lp4 = float4(lp, 1.0);
+      wp = float3(dot(inst.row0, lp4), dot(inst.row1, lp4), dot(inst.row2, lp4));
+    }
+    float2 ls = float2(dot(wp, light_right.xyz), dot(wp, light_up.xyz));
+    lsMin = min(lsMin, ls);
+    lsMax = max(lsMax, ls);
+  }
+
+  float2 instExtent = lsMax - lsMin;
+  float maxDim = max(instExtent.x, instExtent.y);
+  uint numChunks = (inst.tri_count + VSM_TRIS_PER_CHUNK - 1u) / VSM_TRIS_PER_CHUNK;
+
+  for (uint d = 0u; d < dirtyCount; ++d) {
+    VsmDirtyPage dp = g_DirtyPages[d];
+    uint clip = dp.vpage_idx >> 8u;
+    float pSize = VsmPageSize(clip);
+    float2 pMin = float2(float(dp.world_x), float(dp.world_y)) * pSize;
+    float2 pMax = pMin + float2(pSize, pSize);
+
+    if (lsMax.x < pMin.x || lsMin.x > pMax.x || lsMax.y < pMin.y || lsMin.y > pMax.y) {
+      continue;
+    }
+
+    if (clip >= 6u && !isDyn) {
+      float texelSize = pSize * (1.0 / 128.0);
+      if (maxDim < texelSize * 0.6) {
+        continue;
+      }
+    }
+
+    uint baseChunk = 0u;
+    g_IndirectArgs.InterlockedAdd(16u, numChunks, baseChunk);
+    if (baseChunk + numChunks > VSM_MAX_WORK_CHUNKS) {
+      uint dummyMin = 0u;
+      g_IndirectArgs.InterlockedMin(16u, VSM_MAX_WORK_CHUNKS, dummyMin);
+    }
+    if (baseChunk >= VSM_MAX_WORK_CHUNKS) {
+      break;
+    }
+
+    uint emitCount = min(numChunks, VSM_MAX_WORK_CHUNKS - baseChunk);
+    for (uint c = 0u; c < emitCount; ++c) {
+      uint firstTri = c * VSM_TRIS_PER_CHUNK;
+      VsmWorkChunk wc;
+      wc.inst_idx = instIdx;
+      wc.dirty_idx = d;
+      wc.first_tri = firstTri;
+      wc.tri_count = min(VSM_TRIS_PER_CHUNK, inst.tri_count - firstTri);
+      g_WorkChunks[baseChunk + c] = wc;
+    }
+  }
+    }
+}
+
+// ============================================================================
+// Pass 4: Level-2 Per-Triangle Cull & Compact 8B Binning (ExecuteIndirect)
+// ============================================================================
+pass VsmBinTris : compute(256, 1, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_Instances, g_DirtyPages, g_WorkChunks, g_StaticVB, g_StaticIB, g_DynVB);
+    writes(g_BinnedItems, g_IndirectArgs);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_vsm_bin_tris_cs");
+    bytecode_sym("kAcfaVsmBinTrisCS");
+    bytecode_file("acfa_vsm_bin_tris_cs.h");
+
+    preamble_hlsl {
+float3 FetchVertexWorld(VsmInstance inst, uint triIdx, uint corner) {
+  float3 worldPos = float3(0.0, 0.0, 0.0);
+  if ((inst.flags & VSM_INST_DYNAMIC) != 0u) {
+    uint byteOff = (inst.vb_offset + triIdx * 3u + corner) * 12u;
+    worldPos = asfloat(g_DynVB.Load3(byteOff));
+  } else {
+    uint idx = g_StaticIB[inst.ib_offset + triIdx * 3u + corner];
+    float3 lp = g_StaticVB[inst.vb_offset + idx];
+    float4 lp4 = float4(lp, 1.0);
+    worldPos = float3(dot(inst.row0, lp4), dot(inst.row1, lp4), dot(inst.row2, lp4));
+  }
+  return worldPos;
+}
+    }
+
+    raw_hlsl {
+  if (group_id.x >= VSM_MAX_WORK_CHUNKS) {
+    return;
+  }
+  VsmWorkChunk wc = g_WorkChunks[group_id.x];
+  if (group_thread_id.x >= wc.tri_count) {
+    return;
+  }
+
+  VsmInstance inst = g_Instances[wc.inst_idx];
+  VsmDirtyPage dp = g_DirtyPages[wc.dirty_idx];
+  uint triIdx = wc.first_tri + group_thread_id.x;
+
+  float3 w0 = FetchVertexWorld(inst, triIdx, 0u);
+  float3 w1 = FetchVertexWorld(inst, triIdx, 1u);
+  float3 w2 = FetchVertexWorld(inst, triIdx, 2u);
+
+  float2 p0 = float2(dot(w0, light_right.xyz), dot(w0, light_up.xyz));
+  float2 p1 = float2(dot(w1, light_right.xyz), dot(w1, light_up.xyz));
+  float2 p2 = float2(dot(w2, light_right.xyz), dot(w2, light_up.xyz));
+
+  float2 triMin = min(p0, min(p1, p2));
+  float2 triMax = max(p0, max(p1, p2));
+
+  uint clip = dp.vpage_idx >> 8u;
+  float pSize = VsmPageSize(clip);
+  float2 pageMin = float2(float(dp.world_x), float(dp.world_y)) * pSize;
+  float2 pageMax = pageMin + float2(pSize, pSize);
+
+  if (triMax.x < pageMin.x || triMin.x > pageMax.x ||
+      triMax.y < pageMin.y || triMin.y > pageMax.y) {
+    return;
+  }
+
+  float2 e1 = p1 - p0;
+  float2 e2 = p2 - p0;
+  float area2 = abs(e1.x * e2.y - e1.y * e2.x);
+  if (area2 <= 1e-8) {
+    return;
+  }
+
+  if (clip >= 5u && (inst.flags & VSM_INST_DYNAMIC) == 0u) {
+    float texelSize = pSize * (1.0 / 128.0);
+    float2 triSpan = triMax - triMin;
+    if (max(triSpan.x, triSpan.y) < texelSize * 0.30) {
+      return;
+    }
+  }
+
+  uint itemSlot = 0u;
+  g_IndirectArgs.InterlockedAdd(60u, 1u, itemSlot);
+  if (itemSlot >= VSM_MAX_BINNED_TRIS) {
+    uint dummyCap = 0u;
+    g_IndirectArgs.InterlockedMin(60u, VSM_MAX_BINNED_TRIS, dummyCap);
+    return;
+  }
+
+  uint oldVerts = 0u;
+  g_IndirectArgs.InterlockedAdd(32u, 3u, oldVerts);
+  if (oldVerts + 3u > VSM_MAX_BINNED_TRIS * 3u) {
+    uint dummyVerts = 0u;
+    g_IndirectArgs.InterlockedMin(32u, VSM_MAX_BINNED_TRIS * 3u, dummyVerts);
+  }
+
+  VsmDrawItem item;
+  item.inst_and_dirty = (wc.dirty_idx << 20u) | (wc.inst_idx & 0xFFFFFu);
+  item.tri_idx = triIdx;
+  g_BinnedItems[itemSlot] = item;
+    }
+}
+
+// ============================================================================
+// Pass 6: Screen-Space VSM Shadow Mask Sampling + Clipmap Debug Overlay
+// ============================================================================
+pass VsmSample : compute(8, 8, 1) {
+    cbuf(VsmFrameConstantsGpu);
+    reads(g_Depth, g_OpaqueDepth, g_PageTable, g_PhysicalAtlas);
+    writes(g_ShadowMask, g_VsmDebug);
+    cmp_samplers(sShadowCmp @s0);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_vsm_sample_cs");
+    bytecode_sym("kAcfaVsmSampleCS");
+    bytecode_file("acfa_vsm_sample_cs.h");
+
+    preamble_hlsl {
+int2 VsmClipOrigin(uint clip) {
+  int4 v = clip_origin_xy[clip >> 1u];
+  return ((clip & 1u) == 0u) ? v.xy : v.zw;
+}
+
+float3 VsmWorldToLight(float3 pWorld) {
+  return float3(dot(pWorld, light_right.xyz),
+                dot(pWorld, light_up.xyz),
+                dot(pWorld, sun_dir_world.xyz));
+}
+
+float VsmDepthFromLightZ(float lsZ) {
+  return 0.5 - (lsZ - z_anchor) * VSM_Z_INV_SPAN;
+}
+
+uint VsmSelectClipLevelDithered(float2 lsXY, float camDist, float dither) {
+  float needSize = max(camDist * VSM_PAGE_PER_DIST, 0.5);
+  int lvl = 0;
+  if (needSize > 1.0) {
+    lvl = (int)floor(log2(needSize) + 0.5 + dither);
+  }
+  uint clip = (uint)clamp(lvl, 0, (int)(VSM_NUM_CLIPS - 1u));
+  float margin = 0.5 + dither * 1.1;
+  [unroll]
+  for (uint k = 0u; k < VSM_NUM_CLIPS; ++k) {
+    if (clip >= VSM_NUM_CLIPS - 1u) break;
+    float pSize = VsmPageSize(clip);
+    int2 orig = VsmClipOrigin(clip);
+    float2 rel = (lsXY / pSize) - float2(orig);
+    if (rel.x >= margin && rel.x <= (16.0 - margin) &&
+        rel.y >= margin && rel.y <= (16.0 - margin)) {
+      break;
+    }
+    ++clip;
+  }
+  return clip;
+}
+
+bool VsmTryGetPageAddr(uint clip, float2 lsXY, out uint outVpageIdx, out int2 outWorldPage,
+                       out float2 outLocalUv) {
+  outVpageIdx = 0u;
+  outWorldPage = int2(0, 0);
+  outLocalUv = float2(0.0, 0.0);
+  float pSize = VsmPageSize(clip);
+  float2 fPage = lsXY / pSize;
+  int2 wPage = int2(floor(fPage));
+  int2 orig = VsmClipOrigin(clip);
+  int2 rel = wPage - orig;
+  bool inside = (rel.x >= 0 && rel.x < (int)VSM_PAGES_PER_SIDE &&
+                 rel.y >= 0 && rel.y < (int)VSM_PAGES_PER_SIDE);
+  if (inside) {
+    uint tx = asuint(wPage.x) & 15u;
+    uint ty = asuint(wPage.y) & 15u;
+    outVpageIdx = clip * VSM_PAGES_PER_CLIP + ty * VSM_PAGES_PER_SIDE + tx;
+    outWorldPage = wPage;
+    outLocalUv = fPage - float2(wPage);
+  }
+  return inside;
+}
+
+int2 ClampPx(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float LoadRawDepth(int2 px) {
+  uint2 validDepthSize = min(output_size, depth_size);
+  float d = g_Depth.Load(int3(ClampPx(px, validDepthSize), 0));
+  if ((flags & VSM_FLAG_DEPTH_HALF_D24FS8) != 0u) {
+    d = min(d * 2.0, 1.0);
+  }
+  return d;
+}
+
+float LinearizeDepth(float rawD, bool isRev) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float denom = isRev ? (depth_near + rawD * span) : (depth_far - rawD * span);
+  return (depth_near * depth_far) / max(denom, 1e-4);
+}
+
+float3 ReconstructWorldPos(float2 uv, float rawD, out bool ok) {
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  ok = (abs(worldH.w) > 1e-6);
+  return ok ? (worldH.xyz / worldH.w) : float3(0.0, 0.0, 0.0);
+}
+
+float3 ClipPalette(uint c) {
+  float3 col = float3(0.68, 0.92, 1.00);
+  if (c == 0u) col = float3(1.00, 0.15, 0.15);
+  else if (c == 1u) col = float3(1.00, 0.50, 0.10);
+  else if (c == 2u) col = float3(1.00, 0.88, 0.12);
+  else if (c == 3u) col = float3(0.55, 0.95, 0.18);
+  else if (c == 4u) col = float3(0.12, 0.90, 0.42);
+  else if (c == 5u) col = float3(0.10, 0.85, 0.85);
+  else if (c == 6u) col = float3(0.18, 0.55, 1.00);
+  else if (c == 7u) col = float3(0.45, 0.30, 1.00);
+  else if (c == 8u) col = float3(0.82, 0.25, 0.98);
+  else if (c == 9u) col = float3(1.00, 0.35, 0.70);
+  else if (c == 10u) col = float3(0.88, 0.72, 0.55);
+  return col;
+}
+
+bool TryFindResidentPage(uint clip, float2 lsXY, out VsmPageEntry outEntry,
+                         out float2 outLocalUv) {
+  outEntry.flags = 0u;
+  outEntry.world_x = 0;
+  outEntry.world_y = 0;
+  outEntry.phys_idx = 0xFFFFFFFFu;
+  outLocalUv = float2(0.0, 0.0);
+
+  uint vpageIdx = 0u;
+  int2 wPage = int2(0, 0);
+  bool found = false;
+  if (VsmTryGetPageAddr(clip, lsXY, vpageIdx, wPage, outLocalUv)) {
+    VsmPageEntry pe = g_PageTable[vpageIdx];
+    if ((pe.flags & VSM_PAGE_RESIDENT) != 0u && pe.phys_idx < VSM_MAX_PHYS_PAGES &&
+        pe.world_x == wPage.x && pe.world_y == wPage.y) {
+      outEntry = pe;
+      found = true;
+    }
+  }
+  return found;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  bool isRev = (flags & VSM_FLAG_REVERSED_Z) != 0u;
+  bool writeDebug = (flags & VSM_FLAG_WRITE_DEBUG) != 0u;
+  bool debugGrid = (flags & VSM_FLAG_DEBUG_GRID) != 0u;
+
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  float2 uvC = (float2(dispatch_id.xy) + 0.5) * invOut;
+
+  int2 dpx = ClampPx(int2(dispatch_id.xy), depth_size);
+  float rawD = LoadRawDepth(dpx);
+  if ((flags & VSM_FLAG_WATER_OVERLAY) != 0u) {
+    float opaqueD = g_OpaqueDepth.Load(int3(int2(dispatch_id.xy), 0));
+    if (abs(rawD - opaqueD) <= 1e-6) {
+      return;
+    }
+  }
+
+  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+  if (isSky) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    if (writeDebug) {
+      g_VsmDebug[dispatch_id.xy] = float4(0.04, 0.06, 0.12, 1.0);
+    }
+    return;
+  }
+
+  bool wOk = false;
+  float3 worldPos = ReconstructWorldPos(uvC, rawD, wOk);
+  if (!wOk) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    if (writeDebug) {
+      g_VsmDebug[dispatch_id.xy] = float4(0.04, 0.04, 0.04, 1.0);
+    }
+    return;
+  }
+
+  float linZ = LinearizeDepth(rawD, isRev);
+  if (linZ >= max_shadow_dist) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    if (writeDebug) {
+      g_VsmDebug[dispatch_id.xy] = float4(0.08, 0.08, 0.10, 1.0);
+    }
+    return;
+  }
+
+  float dL = LoadRawDepth(dpx + int2(-1, 0));
+  float dR = LoadRawDepth(dpx + int2(1, 0));
+  float dU = LoadRawDepth(dpx + int2(0, -1));
+  float dD = LoadRawDepth(dpx + int2(0, 1));
+  bool skyL = isRev ? (dL <= 1e-6) : (dL >= 1.0 - 1e-6);
+  bool skyR = isRev ? (dR <= 1e-6) : (dR >= 1.0 - 1e-6);
+  bool skyU = isRev ? (dU <= 1e-6) : (dU >= 1.0 - 1e-6);
+  bool skyD = isRev ? (dD <= 1e-6) : (dD >= 1.0 - 1e-6);
+  bool useR = skyL ? !skyR : (skyR ? false : (abs(dR - rawD) < abs(rawD - dL)));
+  bool useD = skyU ? !skyD : (skyD ? false : (abs(dD - rawD) < abs(rawD - dU)));
+  bool validX = useR ? !skyR : !skyL;
+  bool validY = useD ? !skyD : !skyU;
+
+  bool okX = false;
+  bool okY = false;
+  float3 wpX = validX
+      ? ReconstructWorldPos(uvC + float2(useR ? invOut.x : -invOut.x, 0.0), useR ? dR : dL, okX)
+      : worldPos;
+  float3 wpY = validY
+      ? ReconstructWorldPos(uvC + float2(0.0, useD ? invOut.y : -invOut.y), useD ? dD : dU, okY)
+      : worldPos;
+
+  float3 viewDir = normalize(cam_pos_world.xyz - worldPos);
+  float3 nGeo = viewDir;
+  if (okX && okY) {
+    float3 dPdx = useR ? (wpX - worldPos) : (worldPos - wpX);
+    float3 dPdy = useD ? (wpY - worldPos) : (worldPos - wpY);
+    float3 nCand = cross(dPdx, dPdy);
+    float nLen2 = dot(nCand, nCand);
+    if (nLen2 > 1e-12) {
+      nGeo = nCand * rsqrt(nLen2);
+      if (dot(nGeo, viewDir) < 0.0) {
+        nGeo = -nGeo;
+      }
+    }
+  }
+
+  float3 sunDir = normalize(sun_dir_world.xyz);
+  float ndotl = dot(nGeo, sunDir);
+  if (ndotl <= -0.02) {
+    g_ShadowMask[dispatch_id.xy] = 1.0;
+    if (writeDebug) {
+      g_VsmDebug[dispatch_id.xy] = float4(0.06, 0.06, 0.12, 1.0);
+    }
+    return;
+  }
+
+  float3 lsRaw = VsmWorldToLight(worldPos);
+  float camDist = length(worldPos - cam_pos_world.xyz);
+  float ign = VsmIgnNoise(float2(dispatch_id.xy));
+  float clipDither = (ign - 0.5) * 0.45;
+  uint baseClip = VsmSelectClipLevelDithered(lsRaw.xy, camDist, clipDither);
+
+  uint activeClip = VSM_NUM_CLIPS;
+  VsmPageEntry centerEntry;
+  centerEntry.flags = 0u;
+  centerEntry.world_x = 0;
+  centerEntry.world_y = 0;
+  centerEntry.phys_idx = 0xFFFFFFFFu;
+  float2 centerLocalUv = float2(0.5, 0.5);
+
+  for (uint cTry = baseClip; cTry < VSM_NUM_CLIPS; ++cTry) {
+    if (TryFindResidentPage(cTry, lsRaw.xy, centerEntry, centerLocalUv)) {
+      activeClip = cTry;
+      break;
+    }
+  }
+
+  if (activeClip >= VSM_NUM_CLIPS) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    if (writeDebug) {
+      g_VsmDebug[dispatch_id.xy] = float4(0.95, 0.05, 0.85, 1.0);
+    }
+    return;
+  }
+
+  float pSize = VsmPageSize(activeClip);
+  float texelWorld = pSize * (1.0 / 128.0);
+  float smoothTexel = max(camDist * (VSM_PAGE_PER_DIST / 128.0), 1.0 / 128.0);
+  float contTexel = clamp(smoothTexel, texelWorld * 0.55, texelWorld * 1.45);
+  float radiusWorld = max(pcf_radius, 0.0) * contTexel;
+
+  float tanTheta = min(sqrt(max(0.0, 1.0 - ndotl * ndotl)) / max(ndotl, 0.15), 4.0);
+  float nOffWorld = contTexel * (0.35 * normal_bias);
+  float zOffWorld = texelWorld * (0.95 + 1.15 * slope_bias * tanTheta) +
+                    radiusWorld * (1.15 * tanTheta);
+  float3 pBiased = worldPos + nGeo * nOffWorld + sunDir * zOffWorld;
+  float3 lsBiased = VsmWorldToLight(pBiased);
+  float sampleZ = saturate(VsmDepthFromLightZ(lsBiased.z));
+
+  VsmPageEntry biasedEntry = centerEntry;
+  float2 biasedLocalUv = centerLocalUv;
+  if (TryFindResidentPage(activeClip, lsBiased.xy, biasedEntry, biasedLocalUv)) {
+    centerEntry = biasedEntry;
+    centerLocalUv = biasedLocalUv;
+  }
+
+  uint taps = clamp(pcf_taps, 1u, 12u);
+  float baseAngle = ign * 6.2831853;
+  float invTaps = 1.0 / float(taps);
+
+  float litSum = 0.0;
+  for (uint t = 0u; t < 12u; ++t) {
+    if (t >= taps) {
+      break;
+    }
+    float r = sqrt((float(t) + 0.5) * invTaps) * radiusWorld;
+    float theta = baseAngle + float(t) * 2.39996323;
+    float sT = 0.0;
+    float cT = 1.0;
+    sincos(theta, sT, cT);
+    float2 tapLs = lsBiased.xy + float2(cT, sT) * r;
+
+    VsmPageEntry tapEntry;
+    float2 tapLocalUv;
+    float2 atlasUv;
+    if (TryFindResidentPage(activeClip, tapLs, tapEntry, tapLocalUv)) {
+      atlasUv = VsmAtlasUvFromPhys(tapEntry.phys_idx, tapLocalUv);
+    } else {
+      float2 fallbackUv = (tapLs / pSize) - float2(float(centerEntry.world_x), float(centerEntry.world_y));
+      atlasUv = VsmAtlasUvFromPhys(centerEntry.phys_idx, fallbackUv);
+    }
+    litSum += g_PhysicalAtlas.SampleCmpLevelZero(sShadowCmp, atlasUv, sampleZ);
+  }
+
+  float litAvg = litSum * invTaps;
+  float occ = saturate(1.0 - litAvg);
+  g_ShadowMask[dispatch_id.xy] = occ;
+
+  if (writeDebug) {
+    float3 clipCol = ClipPalette(activeClip);
+    float shade = lerp(0.32, 1.0, litAvg);
+    float3 dbg = clipCol * shade;
+    if ((centerEntry.flags & VSM_PAGE_DIRTY) != 0u) {
+      dbg = lerp(dbg, float3(1.0, 1.0, 0.85), 0.38);
+    }
+    if (debugGrid) {
+      float edgeDist = min(min(centerLocalUv.x, 1.0 - centerLocalUv.x),
+                           min(centerLocalUv.y, 1.0 - centerLocalUv.y));
+      if (edgeDist < (1.5 / 128.0)) {
+        dbg = ((centerEntry.flags & VSM_PAGE_DIRTY) != 0u)
+                  ? float3(1.0, 0.95, 0.15)
+                  : float3(0.05, 0.05, 0.08);
+      }
+    }
+    g_VsmDebug[dispatch_id.xy] = float4(saturate(dbg), 1.0);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 7: VSM Froxel Volumetric Fog Inject (Option A — 16 km VSM Visibility)
+// ============================================================================
+pass FroxelInjectVsm : compute(8, 8, 1) {
+    cbuf(AcfaFroxelInjectConstants);
+    reads(g_InjectPrev, g_PageTable, g_PhysicalAtlas);
+    writes(g_InjectCur);
+    samplers(sLinearClamp @s0);
+    cmp_samplers(sShadowCmp @s1);
+    dispatch(20, 12, 64);
+    ipc_slot("acfa_froxel_inject_vsm_cs");
+    bytecode_sym("kAcfaFroxelInjectVsmCS");
+    bytecode_file("acfa_froxel_inject_vsm_cs.h");
+
+    preamble_hlsl {
+cbuffer AcfaVsmQueryConstants : register(b1) {
+  float4 vsm_light_right;
+  float4 vsm_light_up;
+  float4 vsm_sun_dir;
+  float4 vsm_cam_ls_zanchor;
+  int4 vsm_clip_origin_xy[6];
+};
+
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasVsm = (1u << 1);
+static const uint kFlagHasHistory = (1u << 2);
+static const uint kFlagCheckerboard = (1u << 3);
+static const float kLog2E = 1.44269504;
+
+float Ign(float2 px, uint frameIdx) {
+  float f = float(frameIdx & 15u);
+  return frac(52.9829189 * frac(dot(px + 5.588238 * f, float2(0.06711056, 0.00583715))));
+}
+
+float RawDepthFromLinear(float linZ, bool isReversed) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float invZ = (depth_near * depth_far) / max(linZ, 1e-4);
+  return saturate(isReversed ? ((invZ - depth_near) / span) : ((depth_far - invZ) / span));
+}
+
+float HgNorm(float cosTheta, float g) {
+  float g2 = g * g;
+  float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+  return (1.0 - g2) / (denom * sqrt(denom));
+}
+
+float ShaftPhase(float cosTheta, float aniso) {
+  float g1 = clamp(aniso, 0.0, 0.88);
+  float g2 = g1 * 0.35;
+  return 0.35 * min(HgNorm(cosTheta, g1), 6.0) +
+         0.40 * HgNorm(cosTheta, g2) +
+         0.25;
+}
+
+float Hash31(float3 p) {
+  float3 q = frac(p * float3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yxz + 33.33);
+  return frac((q.x + q.y) * q.z);
+}
+
+float ValueNoise3D(float3 p) {
+  float3 i = floor(p);
+  float3 f = p - i;
+  float3 u = f * f * (3.0 - 2.0 * f);
+  float n000 = Hash31(i + float3(0.0, 0.0, 0.0));
+  float n100 = Hash31(i + float3(1.0, 0.0, 0.0));
+  float n010 = Hash31(i + float3(0.0, 1.0, 0.0));
+  float n110 = Hash31(i + float3(1.0, 1.0, 0.0));
+  float n001 = Hash31(i + float3(0.0, 0.0, 1.0));
+  float n101 = Hash31(i + float3(1.0, 0.0, 1.0));
+  float n011 = Hash31(i + float3(0.0, 1.0, 1.0));
+  float n111 = Hash31(i + float3(1.0, 1.0, 1.0));
+  float nx00 = lerp(n000, n100, u.x);
+  float nx10 = lerp(n010, n110, u.x);
+  float nx01 = lerp(n001, n101, u.x);
+  float nx11 = lerp(n011, n111, u.x);
+  return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z);
+}
+
+int2 GetVsmOrigin(uint clip) {
+  int4 v = vsm_clip_origin_xy[clip >> 1u];
+  return ((clip & 1u) == 0u) ? v.xy : v.zw;
+}
+
+float SampleVsmVisibility(float3 worldPos, float camDist) {
+  float3 ls = float3(dot(worldPos, vsm_light_right.xyz),
+                     dot(worldPos, vsm_light_up.xyz),
+                     dot(worldPos, vsm_sun_dir.xyz));
+  float rLs = max(abs(ls.x - vsm_cam_ls_zanchor.x), abs(ls.y - vsm_cam_ls_zanchor.y));
+  float needSize = max(rLs * (1.0 / 6.5), camDist * 0.14);
+  uint startClip = (needSize <= 1.0) ? 0u : (uint)clamp((int)ceil(log2(needSize)), 0, 11);
+
+  float sampleZ = saturate(0.5 - (ls.z + 0.5 - vsm_cam_ls_zanchor.z) * (1.0 / 16000.0));
+  float vis = 1.0;
+  bool found = false;
+  for (uint c = startClip; c < 12u; ++c) {
+    if (!found) {
+      float pSize = exp2(float(c));
+      float2 fPage = ls.xy / pSize;
+      int2 wPage = int2(floor(fPage));
+      int2 orig = GetVsmOrigin(c);
+      int2 rel = wPage - orig;
+      if (rel.x >= 0 && rel.x < 16 && rel.y >= 0 && rel.y < 16) {
+        uint tx = asuint(wPage.x) & 15u;
+        uint ty = asuint(wPage.y) & 15u;
+        VsmPageEntry pe = g_PageTable[c * 256u + ty * 16u + tx];
+        if ((pe.flags & 1u) != 0u && pe.phys_idx < 1024u &&
+            pe.world_x == wPage.x && pe.world_y == wPage.y) {
+          float2 localUv = clamp(fPage - float2(wPage), float2(0.5 / 128.0, 0.5 / 128.0),
+                                 float2(127.5 / 128.0, 127.5 / 128.0));
+          uint px = pe.phys_idx & 31u;
+          uint py = pe.phys_idx >> 5u;
+          float2 atlasUv = (float2(float(px), float(py)) + localUv) * (1.0 / 32.0);
+          vis = g_PhysicalAtlas.SampleCmpLevelZero(sShadowCmp, atlasUv, sampleZ);
+          found = true;
+        }
+      }
+    }
+  }
+  return vis;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= grid_size.x || dispatch_id.y >= grid_size.y || dispatch_id.z >= grid_size.z) {
+    return;
+  }
+
+  bool isRev = (flags & kFlagIsReversedZ) != 0u;
+  bool hasVsm = (flags & kFlagHasVsm) != 0u;
+  bool hasHistory = (flags & kFlagHasHistory) != 0u;
+  bool checkerHalf = (flags & kFlagCheckerboard) != 0u;
+
+  float3 invGrid = 1.0 / max(float3(1.0, 1.0, 1.0), float3(grid_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invGrid.xy;
+
+  float jz = (Ign(float2(dispatch_id.xy) + float2(float(dispatch_id.z * 7u), float(dispatch_id.z * 13u)), frame_index) - 0.5) * 0.85;
+  float sliceF = clamp((float(dispatch_id.z) + 0.5 + jz) * invGrid.z, 0.0, 1.0);
+  float sliceCenterUnjit = (float(dispatch_id.z) + 0.5) * invGrid.z;
+  float ratio = max(vol_far / max(vol_near, 0.1), 1.01);
+  float linZ = vol_near * pow(ratio, sliceF);
+  float linZUnjit = vol_near * pow(ratio, sliceCenterUnjit);
+
+  float rawDUnjit = RawDepthFromLinear(linZUnjit, isRev);
+  float4 clipUnjit = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawDUnjit, 1.0);
+  float4 wUnjitH = mul(inv_view_proj, clipUnjit);
+  float3 worldPosUnjit = (abs(wUnjitH.w) > 1e-6) ? (wUnjitH.xyz / wUnjitH.w) : cam_pos_world.xyz;
+
+  bool prevValid = false;
+  float4 prevVal = float4(0.0, 0.0, 0.0, 0.0);
+  float reprojDist2 = 100.0;
+  if (hasHistory) {
+    float4 prevClip = mul(prev_view_proj, float4(worldPosUnjit, 1.0));
+    if (prevClip.w > 1e-4) {
+      float2 prevNdc = prevClip.xy / prevClip.w;
+      float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      float prevW = log2(max(prevClip.w, vol_near) / max(vol_near, 0.1)) * inv_log_ratio;
+      if (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
+          prevUv.y >= 0.001 && prevUv.y <= 0.999 &&
+          prevW >= 0.001 && prevW <= 0.999) {
+        prevVal = g_InjectPrev.SampleLevel(sLinearClamp, float3(prevUv, prevW), 0.0);
+        float2 dCell = (prevUv - uv) * float2(grid_size.xy);
+        float dSlice = (prevW - sliceCenterUnjit) * float(grid_size.z);
+        reprojDist2 = dot(dCell, dCell) + dSlice * dSlice;
+        prevValid = true;
+      }
+    }
+  }
+
+  bool isParityEval = (((dispatch_id.x ^ dispatch_id.y ^ dispatch_id.z ^ frame_index) & 1u) == 0u);
+  if (checkerHalf && !isParityEval && prevValid && reprojDist2 < 2.25) {
+    g_InjectCur[dispatch_id] = prevVal;
+    return;
+  }
+
+  float rawD = RawDepthFromLinear(linZ, isRev);
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  if (abs(worldH.w) <= 1e-6) {
+    g_InjectCur[dispatch_id] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+  float3 worldPos = worldH.xyz / worldH.w;
+  float3 toPos = worldPos - cam_pos_world.xyz;
+  float camDist = length(toPos);
+  float3 rayDirWorld = toPos / max(camDist, 1e-4);
+  float3 sunDir = sun_dir_world.xyz / max(length(sun_dir_world.xyz), 1e-6);
+
+  float vis = hasVsm ? SampleVsmVisibility(worldPos, camDist) : 1.0;
+
+  float phase = ShaftPhase(dot(rayDirWorld, sunDir), anisotropy);
+  float hemiT = saturate(rayDirWorld.y * 0.5 + 0.5);
+  float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, hemiT);
+  float3 sunTerm = sun_color_rgb.rgb * (phase * max(sun_intensity, 0.0));
+  float3 ambTerm = hemiAmb * max(ambient_intensity, 0.0);
+
+  float nearMask = smoothstep(vol_near, vol_near + max(3.0, vol_near * 0.25), linZ);
+  float relH = worldPos.y - (cam_pos_world.y + height_offset);
+  float hFall = max(height_falloff, 0.0);
+  float heightFactor = (relH >= 0.0)
+                           ? exp2(-relH * hFall * kLog2E)
+                           : min(1.0 + saturate(-relH * 0.004) * 0.35, 1.35);
+
+  float noiseMod = 1.0;
+  float nStr = saturate(noise_strength);
+  if (nStr > 0.001) {
+    float3 np = worldPos * 0.025;
+    float3 nWrap = np - floor(np / 256.0) * 256.0;
+    noiseMod = lerp(1.0, lerp(0.55, 1.45, ValueNoise3D(nWrap)), nStr);
+  }
+
+  float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
+  float3 scatter = localDensity * (sunTerm * vis + ambTerm);
+  float sigmaT = localDensity * max(extinction_scale, 0.0);
+  float4 curVal = float4(clamp(scatter, 0.0, 100.0), clamp(sigmaT, 0.0, 100.0));
+
+  if (prevValid) {
+    float motionDecay = exp2(-reprojDist2 * 0.20);
+    float w = clamp(temporal_weight, 0.0, 0.94) * motionDecay;
+    curVal = lerp(curVal, prevVal, w);
+  }
+
+  g_InjectCur[dispatch_id] = curVal;
+    }
+}
+
+// ============================================================================
+// Pass 8: 360-Degree VSM World Hash-Grid Sun Seeding for RUBICON-GI
+// ============================================================================
+pass GiVsmSeed : compute(8, 8, 1) {
+    cbuf(AcfaGiVsmSeedConstants);
+    reads(g_PageTable, g_PhysicalAtlas);
+    writes(g_HashBuf);
+    samplers(sClampPoint @s0);
+    dispatch(8, 8, 1);
+    ipc_slot("acfa_gi_vsm_seed_cs");
+    bytecode_sym("kAcfaGiVsmSeedCS");
+    bytecode_file("acfa_gi_vsm_seed_cs.h");
+
+    preamble_hlsl {
+#include "acfa_gi_common.hlsli"
+
+int2 GetClipOrigin(uint clip) {
+  int4 v = clip_origin_xy[clip >> 1u];
+  return ((clip & 1u) == 0u) ? v.xy : v.zw;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= 64u || dispatch_id.y >= 64u || seed_strength <= 1e-4) {
+    return;
+  }
+
+  float jx = GiIgn(float2(dispatch_id.xy) + 11.3, frame_index);
+  float jy = GiIgn(float2(dispatch_id.xy) + 47.9, frame_index + 5u);
+  float u = (float(dispatch_id.x) + jx) * (1.0 / 64.0);
+  float v = (float(dispatch_id.y) + jy) * (1.0 / 64.0);
+
+  float r = (u * u) * max(seed_radius, 50.0);
+  float phi = v * 6.2831853;
+  float sPhi = 0.0;
+  float cPhi = 1.0;
+  sincos(phi, sPhi, cPhi);
+
+  float2 lsXY = cam_ls_xy.xy + float2(cPhi, sPhi) * r;
+  float needSize = max(r * (1.0 / 6.5), 1.0);
+  uint startClip = (uint)clamp((int)ceil(log2(needSize)), 2, 9);
+
+  bool found = false;
+  float rawD = 1.0;
+  for (uint c = startClip; c < 10u; ++c) {
+    float pSize = exp2(float(c));
+    float2 fPage = lsXY / pSize;
+    int2 wPage = int2(floor(fPage));
+    int2 orig = GetClipOrigin(c);
+    int2 rel = wPage - orig;
+    if (rel.x < 0 || rel.x >= 16 || rel.y < 0 || rel.y >= 16) {
+      continue;
+    }
+    uint tx = asuint(wPage.x) & 15u;
+    uint ty = asuint(wPage.y) & 15u;
+    VsmPageEntry pe = g_PageTable[c * 256u + ty * 16u + tx];
+    if ((pe.flags & 1u) != 0u && pe.phys_idx < 1024u &&
+        pe.world_x == wPage.x && pe.world_y == wPage.y) {
+      float2 localUv = clamp(fPage - float2(wPage), float2(0.5 / 128.0, 0.5 / 128.0),
+                             float2(127.5 / 128.0, 127.5 / 128.0));
+      uint px = pe.phys_idx & 31u;
+      uint py = pe.phys_idx >> 5u;
+      float2 atlasUv = (float2(float(px), float(py)) + localUv) * (1.0 / 32.0);
+      rawD = g_PhysicalAtlas.SampleLevel(sClampPoint, atlasUv, 0.0);
+      found = true;
+      break;
+    }
+  }
+
+  if (!found || rawD <= 1e-5 || rawD >= 0.9999) {
+    return;
+  }
+
+  float lsZ = z_anchor + (0.5 - rawD) * 16000.0;
+  float3 sunDir = normalize(sun_dir_world.xyz);
+  float3 pHit = light_right.xyz * lsXY.x + light_up.xyz * lsXY.y + sunDir * lsZ;
+
+  float dist = length(pHit - cam_pos_world.xyz);
+  if (dist < 2.0 || dist > 1200.0) {
+    return;
+  }
+
+  float3 seedRad = GiSanitizeRgb(sun_color_rgb.rgb * ground_tint_rgb.rgb * (0.65 * seed_strength), 3.0);
+  uint lvl = GiCascadeLevel(dist);
+  uint rQ = (uint)round(seedRad.r * kGiFixedScale);
+  uint gQ = (uint)round(seedRad.g * kGiFixedScale);
+  uint bQ = (uint)round(seedRad.b * kGiFixedScale);
+  uint packedMeta = GiPackMeta(sunDir, frame_index);
+
+  [unroll]
+  for (uint o = 0u; o < 2u; ++o) {
+    uint targetLvl = min(lvl + o, 3u);
+    if (o == 0u || lvl < 3u) {
+      float cellSize = GiCellSize(targetLvl);
+      int3 cell = int3(floor(pHit / cellSize));
+      uint primary = 0u;
+      uint checksum = 0u;
+      GiHashKey(cell, targetLvl, primary, checksum);
+
+      uint baseOff = primary * kGiHashStrideBytes;
+      uint existing = 0u;
+      g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
+      if (existing == 0u || existing == checksum) {
+        g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
+        g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
+        g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
+        g_HashBuf.InterlockedAdd(baseOff + 16u, 1u);
+        if (existing == 0u) {
+          g_HashBuf.Store(baseOff + 28u, packedMeta);
+        } else {
+          uint oldMeta = g_HashBuf.Load(baseOff + 28u);
+          uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frame_index & 0xFFFFu) << 16u);
+          g_HashBuf.Store(baseOff + 28u, refreshedMeta);
+        }
+      }
+    }
+  }
+    }
+}
+
+schedule Main {
+    run VsmDynBounds;
+    run VsmMark;
+    run VsmAlloc;
+    run VsmCullInst;
+    run VsmBinTris;
+    run VsmSample;
+    run FroxelInjectVsm;
+    run GiVsmSeed;
+}

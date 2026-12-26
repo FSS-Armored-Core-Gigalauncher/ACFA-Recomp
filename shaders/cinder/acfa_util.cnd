@@ -1,0 +1,1511 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Utility, Shadow Mask, Resolve & Skinning
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: ShadowMask, DebugView, GbufResolve, HostResolveColor,
+//           HostResolveDepth, SmaaPredDepth, MeshSkin
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_util.gen.hpp
+//       (AcfaShadowMaskConstants 608B, AcfaDebugConstants 224B,
+//        AcfaGbufResolveConstants 16B, AcfaHostResolveConstants 32B,
+//        AcfaSmaaPredDepthConstants 48B, AcfaMeshSkinConstants 160B)
+//     - shaders/bytecode/d3d12_5_1/acfa_{shadow_mask,debug_view,gbuf_resolve,
+//       host_resolve_color,host_resolve_depth,smaa_pred_depth,mesh_skin}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaUtil
+    targets(dx12_sm51)
+    profile("acfa")
+
+tunables {
+    depth_vis_scale : f32 = 25.0  range(1.0..500.0) ini("ACFA_DEBUG", "DepthVisScale")  ui("Depth Vis Scale");
+    grid_scale      : f32 = 10.0  range(0.5..100.0) ini("ACFA_DEBUG", "GridScale")      ui("World Grid Scale");
+    shadow_contrast : f32 = 4.0   range(0.5..32.0)  ini("ACFA_DEBUG", "ShadowContrast") ui("Shadow Atlas Contrast");
+}
+
+cbuffer AcfaShadowMaskConstants layout(cbuffer16) {
+    output_size    : u32x2;
+    depth_size     : u32x2;
+    shadow_size    : u32x2;
+    depth_near     : f32;
+    depth_far      : f32;
+    flags          : u32;
+    light_size_uv  : f32;
+    penumbra_scale : f32;
+    max_radius_uv  : f32;
+    inv_atlas_size : f32;
+    blocker_bias   : f32;
+    min_radius_uv  : f32;
+    tent_scale     : f32;
+    inv_view_proj  : f32x4x4;
+    csm_rows       : f32x4[16];
+    csm_splits     : f32x4;
+    csm_rects      : f32x4[4];
+    csm_fade       : f32x4;
+}
+
+cbuffer AcfaDebugConstants layout(cbuffer16) {
+    output_size        : u32x2;
+    depth_size         : u32x2;
+    shadow0_size       : u32x2;
+    shadow1_size       : u32x2;
+    scene_color_size   : u32x2;
+    debug_view         : u32;
+    flags              : u32;
+    split_pos          : f32;
+    depth_near         : f32;
+    depth_far          : f32;
+    depth_vis_scale    : f32 = tunables.depth_vis_scale;
+    grid_scale         : f32 = tunables.grid_scale;
+    inv_fx             : f32;
+    inv_fy             : f32;
+    shadow_contrast    : f32 = tunables.shadow_contrast;
+    inv_view_proj      : f32x4x4;
+    prev_view_proj     : f32x4x4;
+    vol_near           : f32;
+    vol_far            : f32;
+    vol_inv_log2_ratio : f32;
+    vol_sky_strength   : f32;
+}
+
+cbuffer AcfaGbufResolveConstants layout(cbuffer16) {
+    g_Width       : u32;
+    g_Height      : u32;
+    g_DstY        : u32;
+    g_SampleCount : u32;
+}
+
+cbuffer AcfaHostResolveConstants layout(cbuffer16) {
+    src_x     : u32;
+    src_y     : u32;
+    dst_x     : u32;
+    dst_y     : u32;
+    copy_w    : u32;
+    copy_h    : u32;
+    flags     : u32;
+    exp_scale : f32;
+}
+
+cbuffer AcfaSmaaPredDepthConstants layout(cbuffer16) {
+    size       : u32x2;
+    depth_size : u32x2;
+    inv_size   : f32x2;
+    depth_near : f32;
+    depth_far  : f32;
+    flags      : u32;
+    pad0       : u32;
+    pad1       : u32;
+    pad2       : u32;
+}
+
+cbuffer AcfaMeshSkinConstants layout(cbuffer16) {
+    vf0_base_bytes      : u32;
+    vf0_size_bytes      : u32;
+    vf0_endian          : u32;
+    stride_bytes        : u32;
+    pos_offset_bytes    : u32;
+    bone_offset_bytes   : u32;
+    bone_bit_shift      : u32;
+    bone_mode           : u32;
+    bone_signed         : u32;
+    max_bones           : u32;
+    is_indexed          : u32;
+    is_strip            : u32;
+    ib_base_bytes       : u32;
+    ib_is_32bit         : u32;
+    ib_endian           : u32;
+    strip_cut_value     : u32;
+    vertex_index_offset : u32;
+    vertex_index_min    : u32;
+    vertex_index_max    : u32;
+    input_count         : u32;
+    out_tri_count       : u32;
+    out_vertex_base     : u32;
+    bone_scale          : f32;
+    bone_bias           : f32;
+    to_world            : f32x4x4;
+}
+
+resources {
+    // ShadowMask inputs/outputs
+    import g_Depth       : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_ShadowAtlas : Tex2D<R32F>                   state(SRV, restore: SRV);
+    import g_ShadowMask  : Tex2D<R8_UNORM>               state(UAV, restore: SRV, allow_uav);
+
+    // DebugView inputs/outputs (16 SRVs t0..t15 + UAV u0)
+    import g_SceneDepth     : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_Shadow0        : Tex2D<R32F>                   state(SRV, restore: SRV);
+    import g_Shadow1        : Tex2D<R32F>                   state(SRV, restore: SRV);
+    import g_SceneColor     : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_GtaoRaw        : Tex2D<RG16F>                  state(SRV, restore: SRV);
+    import g_GtaoBlur       : Tex2D<RG16F>                  state(SRV, restore: SRV);
+    import g_ContactShadow  : Tex2D<RG16F>                  state(SRV, restore: SRV);
+    import g_RubiconAux     : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_VolFogDenoised : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_SmaaEdges      : Tex2D<RG16F>                  state(SRV, restore: SRV);
+    import g_SmaaWeights    : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_RubiconMv      : Tex2D<RG16F>                  state(SRV, restore: SRV);
+    import g_GiFinal        : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_GiBent         : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_GbufAlbedo     : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_GbufNormal     : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_DebugOutput    : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
+
+    // GbufResolve MSAA inputs/outputs
+    import g_TileAlbedo : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
+    import g_TileNormal : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
+    import g_OutAlbedo  : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
+    import g_OutNormal  : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
+
+    // HostResolveColor & HostResolveDepth
+    import g_SrcColor : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_DstColor : Tex2D<RGBA16F> state(UAV, restore: SRV, allow_uav);
+    import g_SrcDepth : Tex2D<R32F>    state(SRV, restore: SRV);
+    import g_DstDepth : Tex2D<R32F>    state(UAV, restore: SRV, allow_uav);
+
+    // SMAA Predicated Depth output
+    persistent(key: Viewport, retire: 3, banks: 8) g_PredDepthOut : Tex2D<R32F> size(Viewport);
+
+    // Dynamic Actor GPU Skinning buffers
+    import g_SharedMem     : RawBuffer<R32U> state(SRV, restore: SRV);
+    import g_OutWorldVerts : RawBuffer<R32U> state(UAV, restore: SRV, allow_uav);
+}
+
+// ============================================================================
+// Pass 1: 8x8 Tile-Classified Compute Shadow Mask (PCSS / HW Tent PCF)
+// ============================================================================
+pass ShadowMask : compute(8, 8, 1) {
+    cbuf(AcfaShadowMaskConstants);
+    reads(g_Depth, g_ShadowAtlas);
+    writes(g_ShadowMask);
+    samplers(g_PointClamp @s0);
+    cmp_samplers(g_ShadowCmp @s1);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_shadow_mask_cs");
+    bytecode_sym("kAcfaShadowMaskCS");
+    bytecode_file("acfa_shadow_mask_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagDepthHalfD24FS8 = (1u << 1);
+static const uint kFlagPcssEnabled = (1u << 2);
+static const uint kFlagPcssHigh = (1u << 3);
+
+static const float kGoldenAngle = 2.39996323;
+
+groupshared uint gs_tile_flags;
+
+int2 ClampPx(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float LoadRawDepth(int2 px) {
+  float d = g_Depth.Load(int3(ClampPx(px, depth_size), 0));
+  if ((flags & kFlagDepthHalfD24FS8) != 0u) {
+    d = min(d * 2.0, 1.0);
+  }
+  return d;
+}
+
+float LinearizeDepth(float rawD, bool isRev) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float denom = isRev ? (depth_near + rawD * span) : (depth_far - rawD * span);
+  return (depth_near * depth_far) / max(denom, 1e-4);
+}
+
+float3 ReconstructWorldPos(float2 uv, float rawD, out bool ok) {
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  ok = (abs(worldH.w) > 1e-6);
+  return ok ? (worldH.xyz / worldH.w) : float3(0.0, 0.0, 0.0);
+}
+
+float3 ProjectCascade(uint c, float3 worldPos, out bool ok) {
+  float4 wp = float4(worldPos, 1.0);
+  float sw = dot(csm_rows[4u * c + 3u], wp);
+  ok = (abs(sw) > 1e-6);
+  float3 res = float3(0.0, 0.0, 0.0);
+  if (ok) {
+    float invW = 1.0 / sw;
+    res = float3(dot(csm_rows[4u * c + 0u], wp) * invW,
+                 dot(csm_rows[4u * c + 1u], wp) * invW,
+                 dot(csm_rows[4u * c + 2u], wp) * invW);
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    gs_tile_flags = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  const bool inBounds = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+  const bool isRev = (flags & kFlagIsReversedZ) != 0u;
+  const bool pcssOn = (flags & kFlagPcssEnabled) != 0u;
+
+  bool pixelValid = false;
+  uint c = 0u;
+  float3 worldPos = float3(0.0, 0.0, 0.0);
+  float2 uvCenter = float2(0.0, 0.0);
+  float rawD = 0.0;
+  float2 suv = float2(0.0, 0.0);
+  float sz = 0.0;
+  float2 quadMin = float2(0.0, 0.0);
+  float2 quadMax = float2(1.0, 1.0);
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+
+  if (inBounds) {
+    uvCenter = (float2(dispatch_id.xy) + 0.5) * invOut;
+    int2 dpx = ClampPx(int2(dispatch_id.xy), depth_size);
+    rawD = LoadRawDepth(dpx);
+    bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+    if (!isSky) {
+      bool wOk = false;
+      worldPos = ReconstructWorldPos(uvCenter, rawD, wOk);
+      if (wOk) {
+        float linZ = LinearizeDepth(rawD, isRev);
+        uint startC = (linZ > csm_splits.y ? 1u : 0u) +
+                      (linZ > csm_splits.z ? 1u : 0u) +
+                      (linZ > csm_splits.w ? 1u : 0u);
+        startC = min(startC, 3u);
+        float inset = inv_atlas_size * 1.5;
+        [unroll]
+        for (uint ci = 0u; ci < 4u; ++ci) {
+          if (ci >= startC && !pixelValid) {
+            bool pOk = false;
+            float3 sp = ProjectCascade(ci, worldPos, pOk);
+            float4 rect = csm_rects[ci];
+            if (pOk && sp.z > 0.0 && sp.z < 1.0 &&
+                sp.x >= rect.x && sp.x <= rect.z &&
+                sp.y >= rect.y && sp.y <= rect.w) {
+              pixelValid = true;
+              c = ci;
+              quadMin = rect.xy + inset;
+              quadMax = rect.zw - inset;
+              suv = clamp(sp.xy, quadMin, quadMax);
+              sz = sp.z;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 0: Fast 8x8 LDS tile classification (center + wide slope-guarded deep check + halo).
+  if (pixelValid) {
+    float zFast = sz + (pcssOn ? blocker_bias : (inv_atlas_size * 1.5));
+    float zDeep = zFast + 0.015;
+    float c0 = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, suv, zFast);
+    float c0Deep = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, suv, zDeep);
+    uint localBits = ((c0Deep < 0.999) ? 1u : 0u) | ((c0 > 0.001) ? 2u : 0u);
+
+    if (group_thread_id.x == 0u || group_thread_id.x == 7u ||
+        group_thread_id.y == 0u || group_thread_id.y == 7u) {
+      float haloR = pcssOn ? max(light_size_uv, max_radius_uv) : (inv_atlas_size * tent_scale * 1.5);
+      float sx = (group_thread_id.x == 0u) ? -1.0 : ((group_thread_id.x == 7u) ? 1.0 : 0.0);
+      float sy = (group_thread_id.y == 0u) ? -1.0 : ((group_thread_id.y == 7u) ? 1.0 : 0.0);
+      float2 h1 = clamp(suv + float2(sx, sy) * haloR, quadMin, quadMax);
+      float2 h2 = clamp(suv + float2(-sy, sx) * haloR, quadMin, quadMax);
+      float ch1 = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, h1, zFast);
+      float ch2 = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, h2, zFast);
+      float ch1d = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, h1, zDeep);
+      float ch2d = g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, h2, zDeep);
+      if (ch1d < 0.999 || ch2d < 0.999) localBits |= 1u;
+      if (ch1 > 0.001 || ch2 > 0.001) localBits |= 3u;
+    }
+    InterlockedOr(gs_tile_flags, localBits);
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (!inBounds) {
+    return;
+  }
+  if (!pixelValid) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    return;
+  }
+
+  uint tileFlags = gs_tile_flags;
+  if (tileFlags == 1u) {
+    g_ShadowMask[dispatch_id.xy] = 0.0;
+    return;
+  }
+  if (tileFlags == 2u) {
+    g_ShadowMask[dispatch_id.xy] = 1.0;
+    return;
+  }
+
+  // Stage 1: Penumbra-edge tile — reconstruct receiver-plane depth gradient (dz/du, dz/dv).
+  int2 dpxC = ClampPx(int2(dispatch_id.xy), depth_size);
+  float dL = LoadRawDepth(dpxC + int2(-1, 0));
+  float dR = LoadRawDepth(dpxC + int2(1, 0));
+  float dU = LoadRawDepth(dpxC + int2(0, -1));
+  float dD = LoadRawDepth(dpxC + int2(0, 1));
+
+  bool useR = (abs(dR - rawD) < abs(rawD - dL));
+  bool useD = (abs(dD - rawD) < abs(rawD - dU));
+
+  float2 uvX = uvCenter + float2(useR ? invOut.x : -invOut.x, 0.0);
+  float2 uvY = uvCenter + float2(0.0, useD ? invOut.y : -invOut.y);
+  bool okX = false, okY = false, pOkX = false, pOkY = false;
+  float3 wpX = ReconstructWorldPos(uvX, useR ? dR : dL, okX);
+  float3 wpY = ReconstructWorldPos(uvY, useD ? dD : dU, okY);
+  float3 spX = okX ? ProjectCascade(c, wpX, pOkX) : float3(suv, sz);
+  float3 spY = okY ? ProjectCascade(c, wpY, pOkY) : float3(suv, sz);
+
+  float3 dSdx = pOkX ? (useR ? (spX - float3(suv, sz)) : (float3(suv, sz) - spX)) : float3(0.0, 0.0, 0.0);
+  float3 dSdy = pOkY ? (useD ? (spY - float3(suv, sz)) : (float3(suv, sz) - spY)) : float3(0.0, 0.0, 0.0);
+
+  float det = dSdx.x * dSdy.y - dSdy.x * dSdx.y;
+  float2 dz_duv = float2(0.0, 0.0);
+  if (abs(det) > 1e-10) {
+    float invDet = 1.0 / det;
+    dz_duv.x = (dSdx.z * dSdy.y - dSdy.z * dSdx.y) * invDet;
+    dz_duv.y = (dSdx.x * dSdy.z - dSdy.x * dSdx.z) * invDet;
+    dz_duv = clamp(dz_duv, -4.0, 4.0);
+  }
+
+  float slopeMargin = min((abs(dz_duv.x) + abs(dz_duv.y)) * inv_atlas_size * 0.55, 0.003);
+  float occ = 0.0;
+
+  if (pcssOn) {
+    float ign = frac(52.9829189 * frac(dot(float2(dispatch_id.xy) + 0.5, float2(0.06711056, 0.00583715))));
+    float angle = ign * 6.2831853;
+    float sRot, cRot;
+    sincos(angle, sRot, cRot);
+
+    // 8-tap rotated Vogel disk blocker search
+    float blockerSum = 0.0;
+    float blockerCount = 0.0;
+    float zBaseBlocker = sz + blocker_bias;
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i) {
+      float r = sqrt(float(i) / 7.0);
+      float theta = float(i) * kGoldenAngle;
+      float vx = r * cos(theta);
+      float vy = r * sin(theta);
+      float2 rot = float2(cRot * vx - sRot * vy, sRot * vx + cRot * vy);
+      float2 tapUv = clamp(suv + rot * light_size_uv, quadMin, quadMax);
+      float sampleD = g_ShadowAtlas.SampleLevel(g_PointClamp, tapUv, 0.0);
+      float zPlane = zBaseBlocker + clamp(dot(dz_duv, tapUv - suv), -0.04, 0.04);
+      if (zPlane < sampleD) {
+        blockerSum += sampleD;
+        blockerCount += 1.0;
+      }
+    }
+
+    if (blockerCount >= 0.5) {
+      if (blockerCount >= 7.5) {
+        occ = 1.0;
+      } else {
+        float avgBlocker = blockerSum / blockerCount;
+        float penumbraUv = clamp(max(avgBlocker - sz, 0.0) * penumbra_scale, min_radius_uv, max_radius_uv);
+        float zBasePcf = sz + blocker_bias * 0.5 + slopeMargin;
+        uint nTaps = ((flags & kFlagPcssHigh) != 0u) ? 20u : 12u;
+        float invN = 1.0 / float(nTaps);
+        float sum = 0.0;
+        [loop]
+        for (uint j = 0u; j < nTaps; ++j) {
+          float r = sqrt((float(j) + 0.5) * invN);
+          float theta = float(j) * kGoldenAngle;
+          float vx = r * cos(theta);
+          float vy = r * sin(theta);
+          float2 rot = float2(cRot * vx - sRot * vy, sRot * vx + cRot * vy);
+          float2 tapUv = clamp(suv + rot * penumbraUv, quadMin, quadMax);
+          float zPlane = zBasePcf + clamp(dot(dz_duv, tapUv - suv), -0.02, 0.02);
+          sum += g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, tapUv, zPlane);
+        }
+        occ = sum * invN;
+      }
+    }
+  } else {
+    // 9-tap HW Tent PCF
+    float stepUv = inv_atlas_size * tent_scale;
+    float zBase = sz + slopeMargin;
+    static const float kW1D[3] = {1.0, 2.0, 1.0};
+    float sum = 0.0;
+    [unroll]
+    for (int iy = -1; iy <= 1; ++iy) {
+      [unroll]
+      for (int ix = -1; ix <= 1; ++ix) {
+        float w = (kW1D[ix + 1] * kW1D[iy + 1]) * (1.0 / 16.0);
+        float2 tapUv = clamp(suv + float2(float(ix), float(iy)) * stepUv, quadMin, quadMax);
+        float zPlane = zBase + clamp(dot(dz_duv, tapUv - suv), -0.003, 0.003);
+        sum += g_ShadowAtlas.SampleCmpLevelZero(g_ShadowCmp, tapUv, zPlane) * w;
+      }
+    }
+    occ = sum;
+  }
+
+  g_ShadowMask[dispatch_id.xy] = saturate(occ);
+    }
+}
+
+// ============================================================================
+// Pass 2: Unified Diagnostic & Debug Visualization Overlay (Views 1..36)
+// ============================================================================
+pass DebugView : compute(8, 8, 1) {
+    cbuf(AcfaDebugConstants);
+    reads(
+        g_SceneDepth, g_Shadow0, g_Shadow1, g_SceneColor,
+        g_GtaoRaw, g_GtaoBlur, g_ContactShadow, g_RubiconAux,
+        g_VolFogDenoised, g_SmaaEdges, g_SmaaWeights, g_RubiconMv,
+        g_GiFinal, g_GiBent, g_GbufAlbedo, g_GbufNormal
+    );
+    writes(g_DebugOutput);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_debug_view_cs");
+    bytecode_sym("kAcfaDebugViewCS");
+    bytecode_file("acfa_debug_view_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasSceneDepth = (1u << 1);
+static const uint kFlagHasShadow0 = (1u << 2);
+static const uint kFlagHasShadow1 = (1u << 3);
+static const uint kFlagHasSceneColor = (1u << 4);
+static const uint kFlagHasValidMatrix = (1u << 5);
+static const uint kFlagDecodeScene7e3 = (1u << 6);
+static const uint kFlagHasGtao = (1u << 7);
+static const uint kFlagHasContactShadow = (1u << 8);
+static const uint kFlagHasRubiconAux = (1u << 9);
+static const uint kFlagHasVolFog = (1u << 10);
+static const uint kFlagVolFogDiagRaw = (1u << 11);
+static const uint kFlagHasSmaa = (1u << 12);
+static const uint kFlagHasGi = (1u << 13);
+static const uint kFlagHasGbuf = (1u << 14);
+static const uint kFlagDlssInputLinearHdr = (1u << 15);
+
+float Decode7e3(float v) {
+  uint q = uint(round(saturate(v) * 1023.0)) & 0x3FFu;
+  float result = 0.0;
+  if (q != 0u) {
+    uint mantissa = q & 0x7Fu;
+    int exponent = int(q >> 7u);
+    if (exponent == 0) {
+      int lz = 7 - int(firstbithigh(mantissa));
+      exponent = 1 - lz;
+      mantissa = (mantissa << uint(lz)) & 0x7Fu;
+    }
+    result = asfloat((uint(exponent + 124) << 23u) | (mantissa << 16u));
+  }
+  return result;
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return (depth_near * depth_far) / max(1e-6, denom);
+}
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+int2 ClampTexCoord(int2 px, uint2 size) {
+  int2 maxCoord = int2(max(1u, size.x) - 1u, max(1u, size.y) - 1u);
+  return clamp(px, int2(0, 0), maxCoord);
+}
+
+float LoadDepthClamped(int2 px) {
+  return g_SceneDepth.Load(int3(ClampTexCoord(px, depth_size), 0));
+}
+
+float LoadDepthSeamSafe(int2 px, bool isReversed) {
+  int2 c = ClampTexCoord(px, depth_size);
+  float rawC = g_SceneDepth.Load(int3(c, 0));
+  int seamY = int((depth_size.y * 2u) / 3u) - 1;
+  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
+    float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
+    float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
+    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+      float linU = LinearizeDepth(rawU, isReversed);
+      float linD = LinearizeDepth(rawD, isReversed);
+      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+        rawC = lerp(rawU, rawD, w);
+      }
+    }
+  }
+  return rawC;
+}
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return float3(ndc.x * inv_fx * linZ,
+                ndc.y * inv_fy * linZ,
+                linZ);
+}
+
+float3 ReconstructNormal(int2 depthPx, float rawC, bool isReversed) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+
+  float rawL = LoadDepthSeamSafe(depthPx + int2(-1, 0), isReversed);
+  float rawR = LoadDepthSeamSafe(depthPx + int2(1, 0), isReversed);
+  float rawU = LoadDepthSeamSafe(depthPx + int2(0, -1), isReversed);
+  float rawD = LoadDepthSeamSafe(depthPx + int2(0, 1), isReversed);
+
+  float linC = LinearizeDepth(rawC, isReversed);
+  float linL = LinearizeDepth(rawL, isReversed);
+  float linR = LinearizeDepth(rawR, isReversed);
+  float linU = LinearizeDepth(rawU, isReversed);
+  float linD = LinearizeDepth(rawD, isReversed);
+
+  float2 uvC = (float2(depthPx) + 0.5) * invDepthSize;
+  float2 uvL = (float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize;
+  float2 uvR = (float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize;
+  float2 uvU = (float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize;
+  float2 uvD = (float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize;
+
+  float3 posC = ReconstructViewPos(uvC, linC);
+  float3 posL = ReconstructViewPos(uvL, linL);
+  float3 posR = ReconstructViewPos(uvR, linR);
+  float3 posU = ReconstructViewPos(uvU, linU);
+  float3 posD = ReconstructViewPos(uvD, linD);
+
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  float3 result = float3(0.0, 0.0, 1.0);
+  if (lenSq > 1e-12) {
+    result = n * rsqrt(lenSq);
+  }
+  return result;
+}
+
+float3 DiagnosticStripes(uint2 dtid) {
+  uint pattern = ((dtid.x + dtid.y) / 16u) & 1u;
+  return (pattern != 0u) ? float3(0.85, 0.1, 0.75) : float3(0.18, 0.18, 0.2);
+}
+
+float3 RenderShadowTile(float2 localUv, float tileAspect, Texture2D<float> shadowTex, uint2 shadowSize, bool hasShadow, bool drawCrosshair) {
+  float3 result = float3(0.28, 0.03, 0.03);
+  if (hasShadow && shadowSize.x > 0u && shadowSize.y > 0u) {
+    float texAspect = float(shadowSize.x) / max(1.0, float(shadowSize.y));
+
+    float2 centered = localUv - 0.5;
+    float2 sampleUv;
+    if (tileAspect > texAspect) {
+      sampleUv = float2(centered.x * (tileAspect / texAspect), centered.y) + 0.5;
+    } else {
+      sampleUv = float2(centered.x, centered.y * (texAspect / tileAspect)) + 0.5;
+    }
+
+    if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) {
+      result = float3(0.06, 0.06, 0.07);
+    } else {
+      int2 texPx = ClampTexCoord(int2(sampleUv * float2(shadowSize)), shadowSize);
+      int2 texPxR = ClampTexCoord(texPx + int2(1, 0), shadowSize);
+      int2 texPxD = ClampTexCoord(texPx + int2(0, 1), shadowSize);
+      float dC = shadowTex.Load(int3(texPx, 0));
+      float dR = shadowTex.Load(int3(texPxR, 0));
+      float dD = shadowTex.Load(int3(texPxD, 0));
+      float edge = saturate((abs(dR - dC) + abs(dD - dC)) * shadow_contrast * 16.0);
+      float val = saturate((1.0 - dC) * shadow_contrast);
+      float3 col = lerp(float3(val, val, val), float3(0.0, 0.9, 1.0), edge);
+      float border = (sampleUv.x < 0.003 || sampleUv.x > 0.997 || sampleUv.y < 0.003 || sampleUv.y > 0.997) ? 1.0 : 0.0;
+      float crosshair = 0.0;
+      if (drawCrosshair) {
+        if (abs(sampleUv.x - 0.5) < 0.0025 || abs(sampleUv.y - 0.5) < 0.0025) {
+          crosshair = 1.0;
+        }
+      }
+      result = lerp(col, float3(0.0, 0.9, 1.0), max(border, crosshair));
+    }
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  float u = (float(dispatch_id.x) + 0.5) / float(output_size.x);
+  if (split_pos > 0.001 && split_pos < 0.999 &&
+      abs(float(dispatch_id.x) - split_pos * float(output_size.x)) < 1.5) {
+    g_DebugOutput[dispatch_id.xy] = float4(0.0, 0.95, 1.0, 1.0);
+    return;
+  }
+
+  if (debug_view == 10u || debug_view == 13u || debug_view == 15u || debug_view == 18u ||
+      debug_view == 21u || debug_view == 26u) {
+    return;
+  }
+
+  if (split_pos < 0.999 && u > split_pos) {
+    return;
+  }
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool hasSceneDepth = (flags & kFlagHasSceneDepth) != 0u && depth_size.x > 0u && depth_size.y > 0u;
+  bool hasShadow0 = (flags & kFlagHasShadow0) != 0u;
+  bool hasShadow1 = (flags & kFlagHasShadow1) != 0u;
+  bool hasSceneColor = (flags & kFlagHasSceneColor) != 0u && scene_color_size.x > 0u && scene_color_size.y > 0u;
+  bool hasValidMatrix = (flags & kFlagHasValidMatrix) != 0u;
+  bool hasGtao = (flags & kFlagHasGtao) != 0u;
+  bool hasContactShadow = (flags & kFlagHasContactShadow) != 0u;
+  bool hasRubiconAux = (flags & kFlagHasRubiconAux) != 0u;
+  bool hasVolFog = (flags & kFlagHasVolFog) != 0u;
+  bool hasSmaa = (flags & kFlagHasSmaa) != 0u;
+  bool hasGi = (flags & kFlagHasGi) != 0u;
+  bool hasGbuf = (flags & kFlagHasGbuf) != 0u;
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(output_size));
+  int2 depthPx = int2(0, 0);
+  float rawZ = isReversed ? 0.0 : 1.0;
+  float rawZRaw = rawZ;
+  float linZ = depth_far;
+  bool isSky = true;
+
+  if (hasSceneDepth) {
+    depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+    rawZRaw = LoadDepthClamped(depthPx);
+    rawZ = LoadDepthSeamSafe(depthPx, isReversed);
+    linZ = LinearizeDepth(rawZ, isReversed);
+    isSky = IsSkyDepth(rawZ, isReversed);
+  }
+
+  float3 outColor = float3(0.0, 0.0, 0.0);
+
+  if (debug_view == 1u) {
+    if (!hasSceneDepth) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.12, 0.25);
+    } else {
+      float v = 1.0 - saturate(log2(1.0 + linZ / max(depth_vis_scale, 0.01)) * 0.25);
+      outColor = float3(v, v, v);
+    }
+  } else if (debug_view == 2u) {
+    if (!hasSceneDepth) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.08, 0.16);
+    } else {
+      float3 n = ReconstructNormal(depthPx, rawZ, isReversed);
+      outColor = saturate(n * 0.5 + 0.5);
+    }
+  } else if (debug_view == 3u) {
+    if (!hasSceneDepth) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (!hasValidMatrix) {
+      outColor = DiagnosticStripes(dispatch_id.xy);
+    } else if (isSky) {
+      outColor = float3(0.04, 0.08, 0.18);
+    } else {
+      float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawZ, 1.0);
+      float4 worldH = mul(inv_view_proj, clipPos);
+      if (abs(worldH.w) > 1e-6) {
+        float3 worldPos = worldH.xyz / worldH.w;
+        float majorScale = max(0.01, grid_scale);
+        float minorScale = max(0.002, grid_scale * 0.2);
+
+        float3 cellMajor = floor(worldPos / majorScale);
+        float checker = fmod(abs(cellMajor.x + cellMajor.y + cellMajor.z), 2.0);
+        float3 baseCol = lerp(float3(0.22, 0.25, 0.30), float3(0.55, 0.58, 0.64), checker);
+
+        float3 fracMajor = abs(frac(worldPos / majorScale + 0.5) - 0.5);
+        float3 fracMinor = abs(frac(worldPos / minorScale + 0.5) - 0.5);
+
+        float lineWidthMajor = clamp(0.015 + linZ * 0.0001, 0.015, 0.08);
+        float lineWidthMinor = clamp(0.02 + linZ * 0.00015, 0.02, 0.1);
+
+        float majorLine = 1.0 - saturate(min(min(fracMajor.x, fracMajor.y), fracMajor.z) / lineWidthMajor);
+        float minorLine = 1.0 - saturate(min(min(fracMinor.x, fracMinor.y), fracMinor.z) / lineWidthMinor);
+
+        float3 axisTint = float3(
+            1.0 - saturate(abs(worldPos.x) / (majorScale * 0.08)),
+            1.0 - saturate(abs(worldPos.y) / (majorScale * 0.08)),
+            1.0 - saturate(abs(worldPos.z) / (majorScale * 0.08)));
+
+        float3 n = ReconstructNormal(depthPx, rawZ, isReversed);
+        float ndotl = saturate(dot(n, normalize(float3(0.4, 0.7, -0.5))) * 0.6 + 0.4);
+
+        float3 elevTint = lerp(float3(0.85, 0.9, 1.0), float3(1.0, 0.92, 0.75), saturate(worldPos.y * 0.005 + 0.5));
+        float3 gridCol = baseCol * elevTint * ndotl;
+        gridCol = lerp(gridCol, float3(0.75, 0.80, 0.88), minorLine * 0.35);
+        gridCol = lerp(gridCol, float3(0.95, 0.98, 1.0), majorLine * 0.75);
+        gridCol = saturate(gridCol + axisTint * 0.55);
+        outColor = gridCol;
+      } else {
+        outColor = DiagnosticStripes(dispatch_id.xy);
+      }
+    }
+  } else if (debug_view == 4u) {
+    if (hasRubiconAux) {
+      float2 mv = g_RubiconMv.SampleLevel(sClampPoint, uv, 0.0);
+      float2 mvPx = mv * float2(output_size);
+      float mag = length(mvPx);
+      float2 dir = mvPx / max(mag, 1e-4);
+      float vis = saturate(mag * 0.08);
+      float3 dirCol = float3(saturate(dir.x) + saturate(-dir.y) * 0.35,
+                             saturate(dir.y) + saturate(-dir.x) * 0.35,
+                             saturate(-dir.x) + saturate(-dir.y) * 0.5);
+      outColor = lerp(float3(0.04, 0.04, 0.06), saturate(dirCol * 1.15), vis);
+    } else if (!hasSceneDepth) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (!hasValidMatrix) {
+      outColor = DiagnosticStripes(dispatch_id.xy);
+    } else if (isSky) {
+      outColor = float3(0.02, 0.05, 0.12);
+    } else {
+      float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawZ, 1.0);
+      float4 worldH = mul(inv_view_proj, clipPos);
+      if (abs(worldH.w) > 1e-6) {
+        float3 worldPos = worldH.xyz / worldH.w;
+        float4 prevClip = mul(prev_view_proj, float4(worldPos, 1.0));
+        if (abs(prevClip.w) > 1e-6) {
+          float2 prevNdc = prevClip.xy / prevClip.w;
+          float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+          float2 mv = (prevUv - uv) * 30.0;
+          outColor = saturate(float3(0.06, 0.06, 0.08) + float3(abs(mv.x), abs(mv.y), saturate(length(mv) * 0.5)));
+        } else {
+          outColor = float3(0.06, 0.06, 0.08);
+        }
+      } else {
+        outColor = DiagnosticStripes(dispatch_id.xy);
+      }
+    }
+  } else if (debug_view == 5u) {
+    float fullAspect = float(max(1u, output_size.x)) / max(1.0, float(output_size.y));
+    if (hasShadow0 && !hasShadow1) {
+      outColor = RenderShadowTile(uv, fullAspect, g_Shadow0, shadow0_size, true, true);
+    } else {
+      float halfAspect = fullAspect * 0.5;
+      if (u < 0.5) {
+        float2 localUv = float2(u * 2.0, uv.y);
+        outColor = RenderShadowTile(localUv, halfAspect, g_Shadow0, shadow0_size, hasShadow0, false);
+      } else {
+        float2 localUv = float2((u - 0.5) * 2.0, uv.y);
+        outColor = RenderShadowTile(localUv, halfAspect, g_Shadow1, shadow1_size, hasShadow1, false);
+      }
+    }
+  } else if (debug_view == 6u) {
+    if (!hasSceneColor) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      int2 colorPx = ClampTexCoord(int2(uv * float2(scene_color_size)), scene_color_size);
+      float3 c = g_SceneColor.Load(int3(colorPx, 0)).rgb;
+      if ((flags & kFlagDecodeScene7e3) != 0u) {
+        c = float3(Decode7e3(c.r), Decode7e3(c.g), Decode7e3(c.b));
+        c = c / (1.0 + max(c, float3(0.0, 0.0, 0.0)));
+      }
+      outColor = pow(saturate(c), 1.0 / 2.2);
+    }
+  } else if (debug_view == 7u) {
+    if (!hasSceneDepth) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (rawZRaw <= 1e-6) {
+      outColor = float3(0.65, 0.05, 0.05);
+    } else if (rawZRaw >= 0.999999) {
+      outColor = float3(0.15, 0.45, 1.0);
+    } else {
+      outColor = float3(rawZRaw, rawZRaw, rawZRaw);
+    }
+  } else if (debug_view == 8u) {
+    if (!hasGtao) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      uint gw, gh;
+      g_GtaoRaw.GetDimensions(gw, gh);
+      int2 gpx = ClampTexCoord(int2(uv * float2(gw, gh)), uint2(gw, gh));
+      float2 gtaoVal = g_GtaoRaw.Load(int3(gpx, 0));
+      if (gtaoVal.g >= 64900.0) {
+        outColor = float3(0.05, 0.12, 0.25);
+      } else if (gtaoVal.g >= 64000.0) {
+        outColor = float3(1.0, 1.0, 1.0);
+      } else {
+        float v = saturate(gtaoVal.r);
+        outColor = float3(v, v, v);
+      }
+    }
+  } else if (debug_view == 9u) {
+    if (!hasGtao) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      uint gw, gh;
+      g_GtaoBlur.GetDimensions(gw, gh);
+      int2 gpx = ClampTexCoord(int2(uv * float2(gw, gh)), uint2(gw, gh));
+      float2 gtaoVal = g_GtaoBlur.Load(int3(gpx, 0));
+      if (gtaoVal.g >= 64900.0) {
+        outColor = float3(0.05, 0.12, 0.25);
+      } else if (gtaoVal.g >= 64000.0) {
+        outColor = float3(1.0, 1.0, 1.0);
+      } else {
+        float v = saturate(gtaoVal.r);
+        outColor = float3(v, v, v);
+      }
+    }
+  } else if (debug_view == 11u) {
+    if (!hasContactShadow) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float2 cs = g_ContactShadow.Load(int3(int2(dispatch_id.xy), 0));
+      if (cs.g >= 64000.0) {
+        outColor = float3(0.05, 0.12, 0.25);
+      } else {
+        float v = saturate(cs.r);
+        outColor = float3(v, v, v);
+      }
+    }
+  } else if (debug_view == 12u) {
+    if (!hasRubiconAux) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      uint aw, ah;
+      g_RubiconAux.GetDimensions(aw, ah);
+      uint mw, mh;
+      g_RubiconMv.GetDimensions(mw, mh);
+      int2 auxPx = ClampTexCoord(int2(uv * float2(aw, ah)), uint2(aw, ah));
+      int2 mvPx = ClampTexCoord(int2(uv * float2(mw, mh)), uint2(mw, mh));
+      float4 aux = g_RubiconAux.Load(int3(auxPx, 0));
+      float2 mv = g_RubiconMv.Load(int3(mvPx, 0));
+      float mvMag = saturate(length(mv * float2(output_size)) * 0.04);
+      float vfx = saturate(aux.r);
+      float disocc = saturate(aux.g);
+      float isDyn = saturate(aux.b);
+      outColor = float3(0.0, mvMag * 0.8, mvMag);
+      if (isDyn > 0.5) {
+        outColor = lerp(outColor, float3(0.15, 0.95, 0.30), 0.55);
+      } else if (isDyn > 0.15) {
+        outColor = lerp(outColor, float3(0.95, 0.15, 0.95), 0.75);
+      }
+      outColor = lerp(outColor, float3(1.0, 0.55, 0.05), vfx);
+      outColor = lerp(outColor, float3(1.0, 0.12, 0.12), disocc);
+    }
+  } else if (debug_view == 14u) {
+    if (!hasVolFog) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if ((flags & kFlagVolFogDiagRaw) != 0u) {
+      outColor = saturate(g_VolFogDenoised.SampleLevel(sClampLinear, uv, 0.0).rgb);
+    } else {
+      float scale = isSky ? max(vol_sky_strength, 0.0) : 1.0;
+      float3 inscatter = max(g_VolFogDenoised.SampleLevel(sClampLinear, uv, 0.0).rgb,
+                             float3(0.0, 0.0, 0.0)) * scale;
+      outColor = pow(saturate((inscatter / (1.0 + inscatter)) * 2.5), 1.0 / 2.2);
+    }
+  } else if (debug_view == 16u) {
+    if (!hasSmaa) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float2 e = g_SmaaEdges.SampleLevel(sClampLinear, uv, 0.0);
+      outColor = float3(e.r, e.g, 0.0);
+    }
+  } else if (debug_view == 17u) {
+    if (!hasSmaa) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float4 w = g_SmaaWeights.SampleLevel(sClampLinear, uv, 0.0);
+      outColor = saturate(w.rgb + w.aaa * 0.5);
+    }
+  } else if (debug_view == 19u) {
+    if (!hasGi) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float3 gi = max(g_GiFinal.SampleLevel(sClampLinear, uv, 0.0).rgb, float3(0.0, 0.0, 0.0));
+      outColor = pow(saturate((gi * 2.5) / (1.0 + gi * 1.2)), 1.0 / 2.2);
+    }
+  } else if (debug_view == 20u) {
+    if (!hasGi) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float4 b = g_GiBent.SampleLevel(sClampLinear, uv, 0.0);
+      outColor = saturate(b.xyz * 0.5 + 0.5) * lerp(0.25, 1.0, saturate(b.w));
+    }
+  } else if (debug_view == 22u) {
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float4 a = g_GbufAlbedo.SampleLevel(sClampPoint, uv, 0.0);
+      outColor = (a.a > 0.55) ? saturate(a.rgb)
+                              : ((a.a > 0.15) ? float3(0.0, 0.45, 0.65)
+                                              : float3(0.35, 0.0, 0.35));
+    }
+  } else if (debug_view == 23u) {
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float4 n = g_GbufNormal.SampleLevel(sClampPoint, uv, 0.0);
+      outColor = (n.a > 0.55) ? saturate(n.rgb)
+                              : ((n.a > 0.15) ? float3(0.0, 0.35, 0.55)
+                                              : float3(0.08, 0.08, 0.25));
+    }
+  } else if (debug_view == 24u) {
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float4 gn = g_GbufNormal.SampleLevel(sClampPoint, uv, 0.0);
+      float3 normVis = saturate(gn.rgb);
+      if (gn.a > 0.85) {
+        outColor = lerp(float3(0.15, 0.85, 0.25), normVis, 0.40);
+      } else if (gn.a > 0.55) {
+        outColor = lerp(float3(0.10, 0.90, 1.00), normVis, 0.45);
+      } else if (gn.a > 0.15) {
+        outColor = float3(0.15, 0.35, 0.90);
+      } else {
+        outColor = float3(0.12, 0.12, 0.14);
+      }
+    }
+  } else if (debug_view == 27u) {
+    if (!hasGbuf || !hasRubiconAux) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float3 curC = g_GbufNormal.SampleLevel(sClampPoint, uv, 0.0).rgb;
+      float2 mv = g_RubiconMv.SampleLevel(sClampPoint, uv, 0.0);
+      float2 prevUv = uv - mv;
+      if (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
+        outColor = float3(0.10, 0.10, 0.40);
+      } else {
+        float3 prevC = g_GbufAlbedo.SampleLevel(sClampLinear, prevUv, 0.0).rgb;
+        float err = length(curC - prevC) * 8.0;
+        float3 heat = float3(0.0, 0.0, 0.0);
+        if (err < 0.25) {
+          heat = lerp(float3(0.01, 0.01, 0.02), float3(0.0, 0.35, 0.85), err * 4.0);
+        } else if (err < 0.50) {
+          heat = lerp(float3(0.0, 0.35, 0.85), float3(0.10, 0.90, 0.25), (err - 0.25) * 4.0);
+        } else if (err < 0.75) {
+          heat = lerp(float3(0.10, 0.90, 0.25), float3(1.0, 0.85, 0.05), (err - 0.50) * 4.0);
+        } else {
+          heat = lerp(float3(1.0, 0.85, 0.05), float3(1.0, 0.12, 0.08), saturate((err - 0.75) * 4.0));
+        }
+        outColor = heat;
+      }
+    }
+  } else if (debug_view == 28u) {
+    float2 qUv = frac(uv * 2.0);
+    bool rightHalf = (uv.x >= 0.5);
+    bool bottomHalf = (uv.y >= 0.5);
+    bool onDivider = (abs(uv.x - 0.5) < 1.5 / max(1.0, float(output_size.x))) ||
+                     (abs(uv.y - 0.5) < 1.5 / max(1.0, float(output_size.y)));
+    if (onDivider) {
+      outColor = float3(0.0, 0.95, 1.0);
+    } else if (!rightHalf && !bottomHalf) {
+      if (!hasSceneColor) {
+        outColor = float3(0.28, 0.03, 0.03);
+      } else {
+        float3 c = g_SceneColor.SampleLevel(sClampLinear, qUv, 0.0).rgb;
+        c = max(c, float3(0.0, 0.0, 0.0));
+        if ((flags & kFlagDlssInputLinearHdr) != 0u || max(c.r, max(c.g, c.b)) > 1.05) {
+          c = c / (1.0 + c);
+          c = pow(saturate(c), 1.0 / 2.2);
+        }
+        outColor = saturate(c);
+      }
+    } else if (rightHalf && !bottomHalf) {
+      if (!hasSceneDepth) {
+        outColor = float3(0.28, 0.03, 0.03);
+      } else {
+        int2 qDepthPx = ClampTexCoord(int2(qUv * float2(depth_size)), depth_size);
+        float qRawZ = LoadDepthSeamSafe(qDepthPx, isReversed);
+        if (IsSkyDepth(qRawZ, isReversed)) {
+          outColor = float3(0.05, 0.14, 0.30);
+        } else {
+          float qLinZ = LinearizeDepth(qRawZ, isReversed);
+          float v = 1.0 - saturate(log2(1.0 + qLinZ / max(depth_vis_scale, 0.01)) * 0.25);
+          outColor = float3(v, v, v);
+        }
+      }
+    } else if (!rightHalf && bottomHalf) {
+      if (!hasRubiconAux) {
+        outColor = float3(0.28, 0.03, 0.03);
+      } else {
+        float2 mv = g_RubiconMv.SampleLevel(sClampPoint, qUv, 0.0);
+        float2 mvPx = mv * float2(output_size);
+        float mag = length(mvPx);
+        float2 dir = mvPx / max(mag, 1e-4);
+        float vis = saturate(mag * 0.12);
+        float3 dirCol = float3(saturate(dir.x) + saturate(-dir.y) * 0.35,
+                               saturate(dir.y) + saturate(-dir.x) * 0.35,
+                               saturate(-dir.x) + saturate(-dir.y) * 0.5);
+        outColor = lerp(float3(0.04, 0.04, 0.06), saturate(dirCol * 1.15), vis);
+      }
+    } else {
+      if (!hasRubiconAux) {
+        outColor = float3(0.28, 0.03, 0.03);
+      } else {
+        float4 aux = g_RubiconAux.SampleLevel(sClampPoint, qUv, 0.0);
+        float vfx = saturate(aux.r);
+        float disocc = saturate(aux.g);
+        float isDyn = saturate(aux.b);
+        float mvMag = saturate(aux.a);
+        outColor = float3(0.0, mvMag * 0.8, mvMag);
+        if (isDyn > 0.5) {
+          outColor = lerp(outColor, float3(0.15, 0.95, 0.30), 0.65);
+        } else if (isDyn > 0.15) {
+          outColor = lerp(outColor, float3(0.95, 0.15, 0.95), 0.80);
+        }
+        outColor = lerp(outColor, float3(1.0, 0.55, 0.05), vfx);
+        outColor = lerp(outColor, float3(1.0, 0.12, 0.12), disocc);
+      }
+    }
+  } else if (debug_view == 29u) {
+    if (!hasRubiconAux) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float2 mv = g_RubiconMv.SampleLevel(sClampPoint, uv, 0.0);
+      float2 mvPx = mv * float2(output_size);
+      float mag = length(mvPx);
+      float vis = saturate(mag * 0.45);
+      float3 col = float3(saturate(abs(mvPx.x) * 0.85), saturate(abs(mvPx.y) * 0.85),
+                          saturate(mag * 0.35));
+      float grid = ((dispatch_id.x & 63u) == 0u || (dispatch_id.y & 63u) == 0u) ? 0.06 : 0.0;
+      outColor = lerp(float3(0.04, 0.04, 0.06) + grid, saturate(col), vis);
+    }
+  } else if (debug_view == 30u) {
+    if (!hasShadow0) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float occ = g_Shadow0.SampleLevel(sClampPoint, uv, 0.0);
+      float lit = saturate(1.0 - occ);
+      outColor = float3(lit, lit, lit);
+    }
+  } else if (debug_view == 31u) {
+    if (!hasGtao) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      float2 raw = g_GtaoRaw.SampleLevel(sClampPoint, uv, 0.0);
+      if (raw.x < 0.01) {
+        outColor = float3(0.20, 0.22, 0.25);
+      } else if (raw.y < 1e-4) {
+        outColor = float3(0.08, 0.08, 0.14);
+      } else {
+        float t = saturate(log2(1.0 + max(raw.y, 0.0)) / 9.0);
+        float3 heat;
+        if (t < 0.33) {
+          heat = lerp(float3(0.05, 0.25, 0.95), float3(0.10, 0.88, 0.35), t * 3.0);
+        } else if (t < 0.66) {
+          heat = lerp(float3(0.10, 0.88, 0.35), float3(1.0, 0.85, 0.08), (t - 0.33) * 3.0);
+        } else {
+          heat = lerp(float3(1.0, 0.85, 0.08), float3(1.0, 0.12, 0.10), (t - 0.66) * 3.0);
+        }
+        outColor = heat;
+      }
+    }
+  } else if (debug_view == 32u || debug_view == 33u || debug_view == 34u) {
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.10, 0.22);
+    } else {
+      float4 ga = g_GbufAlbedo.SampleLevel(sClampPoint, uv, 0.0);
+      if (ga.a > 0.10) {
+        outColor = (debug_view == 33u) ? pow(saturate(ga.rgb), 1.0 / 2.2) : saturate(ga.rgb);
+      } else {
+        outColor = float3(0.08, 0.08, 0.12);
+      }
+    }
+  } else if (debug_view == 35u) {
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else {
+      outColor = saturate(g_GbufAlbedo.SampleLevel(sClampPoint, uv, 0.0).rgb);
+    }
+  } else if (debug_view == 36u) {
+    float3 scene = g_SceneColor.SampleLevel(sClampLinear, uv, 0.0).rgb;
+    float luma = dot(saturate(scene), float3(0.299, 0.587, 0.114));
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.08, 0.14);
+    } else {
+      float4 ga = g_GbufAlbedo.SampleLevel(sClampPoint, uv, 0.0);
+      if (ga.r > 0.5) {
+        float est_edge_m = max(ga.g * 250.0, 12.0);
+        float focal_px = max(float(output_size.y) * 0.85, 400.0);
+        float screen_px = (est_edge_m / max(linZ, 2.0)) * focal_px;
+        float far_blend = saturate((linZ - 500.0) / 3000.0);
+        float max_cap = lerp(16.0, 4.0, far_blend);
+        float tf = clamp(screen_px / 12.0, 1.0, max_cap);
+        float t = saturate(log2(max(tf, 1.0)) * 0.20);
+        float3 heat;
+        if (t < 0.25) {
+          heat = lerp(float3(0.10, 0.30, 0.95), float3(0.05, 0.85, 0.95), t * 4.0);
+        } else if (t < 0.50) {
+          heat = lerp(float3(0.05, 0.85, 0.95), float3(0.15, 0.92, 0.25), (t - 0.25) * 4.0);
+        } else if (t < 0.75) {
+          heat = lerp(float3(0.15, 0.92, 0.25), float3(0.98, 0.90, 0.12), (t - 0.50) * 4.0);
+        } else {
+          heat = lerp(float3(0.98, 0.90, 0.12), float3(0.98, 0.15, 0.10), (t - 0.75) * 4.0);
+        }
+        outColor = lerp(float3(luma, luma, luma) * 0.55, heat, 0.72);
+      } else {
+        outColor = float3(luma, luma, luma) * 0.42;
+      }
+    }
+  }
+
+  g_DebugOutput[dispatch_id.xy] = float4(outColor, 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 3: MSAA Host G-Buffer Tile Resolve
+// ============================================================================
+pass GbufResolve : compute(8, 8, 1) {
+    cbuf(AcfaGbufResolveConstants);
+    reads(g_TileAlbedo, g_TileNormal);
+    writes(g_OutAlbedo, g_OutNormal);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_gbuf_resolve_cs");
+    bytecode_sym("kAcfaGbufResolveCS");
+    bytecode_file("acfa_gbuf_resolve_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= g_Width || dispatch_id.y >= g_Height) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 a = g_TileAlbedo.Load(px, 0);
+  float4 n = g_TileNormal.Load(px, 0);
+
+  if (a.a < 0.15 && g_SampleCount > 1u) {
+    [loop]
+    for (uint s = 1u; s < g_SampleCount; ++s) {
+      float4 candA = g_TileAlbedo.Load(px, int(s));
+      if (candA.a > 0.15) {
+        a = candA;
+        n = g_TileNormal.Load(px, int(s));
+        break;
+      }
+    }
+  }
+
+  uint2 outPx = uint2(dispatch_id.x, dispatch_id.y + g_DstY);
+  g_OutAlbedo[outPx] = a;
+  g_OutNormal[outPx] = n;
+    }
+}
+
+// ============================================================================
+// Pass 4: Direct Host-to-Host Color Resolve (7e3 / PWL Gamma / RB Swap)
+// ============================================================================
+pass HostResolveColor : compute(8, 8, 1) {
+    cbuf(AcfaHostResolveConstants);
+    reads(g_SrcColor);
+    writes(g_DstColor);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_host_resolve_color_cs");
+    bytecode_sym("kAcfaHostResolveColorCS");
+    bytecode_file("acfa_host_resolve_color_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= copy_w || dispatch_id.y >= copy_h) {
+    return;
+  }
+  float4 c = g_SrcColor.Load(int3(src_x + dispatch_id.x, src_y + dispatch_id.y, 0));
+  if ((flags & 2u) != 0u) {
+    c.rgb = clamp(c.rgb, 0.0f, 31.875f);
+    c.a = saturate(c.a);
+  }
+  if ((flags & 8u) != 0u) {
+    c.rgb *= exp_scale;
+  }
+  if ((flags & 1u) != 0u) {
+    float3 s = saturate(c.rgb);
+    float3 g = (s < 0.0625f) ? (s * 4.0f) :
+               (s < 0.125f)  ? (0.25f + (s - 0.0625f) * 2.0f) :
+               (s < 0.5f)    ? (0.375f + (s - 0.125f)) :
+                               (0.75f + (s - 0.5f) * 0.5f);
+    c.rgb = g;
+  }
+  if ((flags & 4u) != 0u) {
+    c.rb = c.br;
+  }
+  g_DstColor[uint2(dst_x + dispatch_id.x, dst_y + dispatch_id.y)] = c;
+    }
+}
+
+// ============================================================================
+// Pass 5: Direct Host-to-Host Depth Resolve (D24FS8 [0,2) Restore)
+// ============================================================================
+pass HostResolveDepth : compute(8, 8, 1) {
+    cbuf(AcfaHostResolveConstants);
+    reads(g_SrcDepth);
+    writes(g_DstDepth);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_host_resolve_depth_cs");
+    bytecode_sym("kAcfaHostResolveDepthCS");
+    bytecode_file("acfa_host_resolve_depth_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= copy_w || dispatch_id.y >= copy_h) {
+    return;
+  }
+  float d = g_SrcDepth.Load(int3(src_x + dispatch_id.x, src_y + dispatch_id.y, 0));
+  if ((flags & 1u) != 0u) {
+    d = min(d * 2.0f, asfloat(0x3FFFFFF8u));
+  }
+  g_DstDepth[uint2(dst_x + dispatch_id.x, dst_y + dispatch_id.y)] = d;
+    }
+}
+
+// ============================================================================
+// Pass 6: SMAA Predicated Depth Pre-Pass (log2 Linear Depth)
+// ============================================================================
+pass SmaaPredDepth : compute(8, 8, 1) {
+    cbuf(AcfaSmaaPredDepthConstants);
+    reads(g_SceneDepth);
+    writes(g_PredDepthOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_smaa_pred_depth_cs");
+    bytecode_sym("kAcfaSmaaPredDepthCS");
+    bytecode_file("acfa_smaa_pred_depth_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+int2 ClampTexCoord(int2 px, uint2 texSize) {
+  int2 maxCoord = int2((int)max(1u, texSize.x) - 1, (int)max(1u, texSize.y) - 1);
+  return clamp(px, int2(0, 0), maxCoord);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return (depth_near * depth_far) / max(1e-6, denom);
+}
+
+float LoadDepthSeamSafe(int2 px, bool isReversed) {
+  int2 c = ClampTexCoord(px, depth_size);
+  float rawC = g_SceneDepth.Load(int3(c, 0));
+  int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
+  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
+    float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
+    float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
+    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+      float linU = LinearizeDepth(rawU, isReversed);
+      float linD = LinearizeDepth(rawD, isReversed);
+      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+        rawC = lerp(rawU, rawD, w);
+      }
+    }
+  }
+  return rawC;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+  int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float rawZ = LoadDepthSeamSafe(depthPx, isReversed);
+  bool isSky = IsSkyDepth(rawZ, isReversed);
+  float linZ = isSky ? 1e6 : clamp(LinearizeDepth(rawZ, isReversed), 0.05, 1e6);
+  g_PredDepthOut[int2(dispatch_id.xy)] = 0.25 * log2(linZ);
+    }
+}
+
+// ============================================================================
+// Pass 7: Dynamic Actor GPU Skinning & Strip Unroll (DXR BLAS & VSM)
+// ============================================================================
+pass MeshSkin : compute(64, 1, 1) {
+    cbuf(AcfaMeshSkinConstants);
+    reads(g_SharedMem);
+    writes(g_OutWorldVerts);
+    dispatch(ceil_div(out_tri_count, 64), 1, 1);
+    ipc_slot("acfa_mesh_skin_cs");
+    bytecode_sym("acfa_mesh_skin_cs");
+    bytecode_file("acfa_mesh_skin_cs.h");
+
+    preamble_hlsl {
+cbuffer CurBones : register(b1) {
+  float4 g_CurBones[168];
+};
+
+uint SwapEndianU32(uint v, uint endian) {
+  uint r = v;
+  if (endian == 1u || endian == 2u) {
+    uint b0 = r & 0x00FF00FFu;
+    uint b1 = (r >> 8u) & 0x00FF00FFu;
+    r = b0 * 256u + b1;
+  }
+  if (endian == 2u || endian == 3u) {
+    r = (r >> 16u) | (r << 16u);
+  }
+  return r;
+}
+
+uint LoadSharedMemDword(uint addrBytes, uint baseBytes, uint sizeBytes, uint endian) {
+  uint raw = g_SharedMem.Load(addrBytes);
+  uint rel = addrBytes - baseBytes;
+  uint valid = (rel < sizeBytes) ? 0xFFFFFFFFu : 0u;
+  return SwapEndianU32(raw & valid, endian);
+}
+
+uint LoadRawIndex(uint idxPos) {
+  uint result = idxPos;
+  if (is_indexed != 0u) {
+    if (ib_is_32bit != 0u) {
+      uint raw = g_SharedMem.Load(ib_base_bytes + idxPos * 4u);
+      result = SwapEndianU32(raw, ib_endian);
+    } else {
+      uint byteAddr = ib_base_bytes + idxPos * 2u;
+      uint aligned = byteAddr & ~3u;
+      uint dw = SwapEndianU32(g_SharedMem.Load(aligned), ib_endian);
+      uint halfSel = (byteAddr & 2u) >> 1u;
+      if (ib_endian == 2u) {
+        halfSel = 1u - halfSel;
+      }
+      result = (dw >> (halfSel * 16u)) & 0xFFFFu;
+    }
+  }
+  return result;
+}
+
+float3 EvalWorldVertex(uint rawIdx) {
+  uint vid = (rawIdx + vertex_index_offset) & 0x00FFFFFFu;
+  vid = clamp(vid, vertex_index_min, vertex_index_max);
+
+  uint vAddr = vf0_base_bytes + vid * stride_bytes;
+  uint p0 = LoadSharedMemDword(vAddr + pos_offset_bytes + 0u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  uint p1 = LoadSharedMemDword(vAddr + pos_offset_bytes + 4u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  uint p2 = LoadSharedMemDword(vAddr + pos_offset_bytes + 8u, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+  float4 localPos = float4(asfloat(p0), asfloat(p1), asfloat(p2), 1.0);
+
+  float4 posed = localPos;
+  if (bone_mode == 1u) {
+    uint rawBone = LoadSharedMemDword(vAddr + bone_offset_bytes, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+    int bIdx = 0;
+    if (bone_signed != 0u) {
+      bIdx = asint(rawBone << (24u - bone_bit_shift)) >> 24;
+    } else {
+      bIdx = (int)((rawBone >> bone_bit_shift) & 0xFFu);
+    }
+    int maxBase = max(0, (int)max_bones * 3 - 3);
+    int a0 = clamp((int)floor((float)bIdx * bone_scale + bone_bias + 0.5), 0, maxBase);
+    posed = float4(dot(g_CurBones[a0 + 0], localPos),
+                   dot(g_CurBones[a0 + 1], localPos),
+                   dot(g_CurBones[a0 + 2], localPos),
+                   1.0);
+  } else if (bone_mode == 2u) {
+    uint rawBone = LoadSharedMemDword(vAddr + bone_offset_bytes, vf0_base_bytes, vf0_size_bytes, vf0_endian);
+    int bIdx = 0;
+    if (bone_signed != 0u) {
+      bIdx = asint(rawBone << (24u - bone_bit_shift)) >> 24;
+    } else {
+      bIdx = (int)((rawBone >> bone_bit_shift) & 0xFFu);
+    }
+    int maxBase = max(0, (int)max_bones * 4 - 4);
+    int a0 = clamp((int)floor((float)bIdx * bone_scale + bone_bias + 0.5), 0, maxBase);
+    posed = localPos.x * g_CurBones[a0 + 0] +
+            localPos.y * g_CurBones[a0 + 1] +
+            localPos.z * g_CurBones[a0 + 2] +
+            g_CurBones[a0 + 3];
+    posed.w = 1.0;
+  }
+
+  float4 wp = mul(to_world, posed);
+  float invW = (abs(wp.w) > 1e-6) ? (1.0 / wp.w) : 1.0;
+  return wp.xyz * invW;
+}
+
+void StoreVertex(uint vOutIdx, float3 p) {
+  uint byteOff = (out_vertex_base + vOutIdx) * 12u;
+  g_OutWorldVerts.Store3(byteOff, asuint(p));
+}
+    }
+
+    raw_hlsl {
+  uint triIdx = dispatch_id.x;
+  if (triIdx >= out_tri_count) {
+    return;
+  }
+
+  uint i0 = 0u;
+  uint i1 = 0u;
+  uint i2 = 0u;
+  bool valid = true;
+
+  if (is_strip != 0u) {
+    if (triIdx + 2u >= input_count) {
+      valid = false;
+    } else {
+      i0 = LoadRawIndex(triIdx + 0u);
+      i1 = LoadRawIndex(triIdx + 1u);
+      i2 = LoadRawIndex(triIdx + 2u);
+      if ((triIdx & 1u) != 0u) {
+        uint tmp = i0;
+        i0 = i1;
+        i1 = tmp;
+      }
+    }
+  } else {
+    uint base = triIdx * 3u;
+    if (base + 2u >= input_count) {
+      valid = false;
+    } else {
+      i0 = LoadRawIndex(base + 0u);
+      i1 = LoadRawIndex(base + 1u);
+      i2 = LoadRawIndex(base + 2u);
+    }
+  }
+
+  if (strip_cut_value != 0u &&
+      (i0 == strip_cut_value || i1 == strip_cut_value || i2 == strip_cut_value)) {
+    valid = false;
+  }
+  if (i0 == i1 || i1 == i2 || i0 == i2) {
+    valid = false;
+  }
+
+  float3 p0 = asfloat(0x7FC00000u).xxx;
+  float3 p1 = p0;
+  float3 p2 = p0;
+  if (valid) {
+    p0 = EvalWorldVertex(i0);
+    p1 = EvalWorldVertex(i1);
+    p2 = EvalWorldVertex(i2);
+    float3 e1 = p1 - p0;
+    float3 e2 = p2 - p0;
+    if (!all(isfinite(p0)) || !all(isfinite(p1)) || !all(isfinite(p2)) ||
+        dot(e1, e1) > 1e8 || dot(e2, e2) > 1e8) {
+      p0 = asfloat(0x7FC00000u).xxx;
+      p1 = p0;
+      p2 = p0;
+    }
+  }
+
+  StoreVertex(triIdx * 3u + 0u, p0);
+  StoreVertex(triIdx * 3u + 1u, p1);
+  StoreVertex(triIdx * 3u + 2u, p2);
+    }
+}
+
+schedule Main {
+    run ShadowMask;
+    run DebugView;
+    run GbufResolve;
+    run HostResolveColor;
+    run HostResolveDepth;
+    run SmaaPredDepth;
+    run MeshSkin;
+}

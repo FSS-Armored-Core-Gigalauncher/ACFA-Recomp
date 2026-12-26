@@ -1,6 +1,7 @@
 // acfa - ReXGlue Recompiled Project
 
 #include "acfa_lod_state.h"
+#include "acfa_mesh_cache.h"
 #include "acfa_smd4_synth.h"
 #include "generated/default/acfa_funcs.h"
 
@@ -68,6 +69,11 @@ MeshLodState& GetMeshLodState() {
 
 MapShadowState& GetMapShadowState() {
   static MapShadowState s_state{};
+  return s_state;
+}
+
+SkySunAlignState& GetSkySunAlignState() {
+  static SkySunAlignState s_state{};
   return s_state;
 }
 
@@ -224,6 +230,20 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     target_ext = orig_extrusion;
   }
 
+  // When DXR 1.1 RT Shadows or Phase 2 VSM is active, push AC:FA's guest PS shadow fade distance
+  // (c74.y) & outer cascade split (splits[4]) out to rt_shadow_max_dist so distant buildings and
+  // terrain aren't faded out by AC:FA's vanilla 1.7km-4.5km CSM fade curve!
+  if (bridge && bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u) {
+    const float rt_max =
+        std::clamp(bridge->rt_shadow_max_dist.load(std::memory_order_relaxed), 500.0f, 30000.0f);
+    if (target[4] < rt_max) {
+      target[4] = rt_max;
+    }
+    if (target_fade[0] < rt_max) {
+      target_fade[0] = rt_max;
+    }
+  }
+
   for (int i = 0; i < 5; ++i) {
     rex::memory::store_and_swap<rex::f32>(base + shadow_mgr + kCascadeSplitsOffset + i * 4,
                                           target[i]);
@@ -270,6 +290,34 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   }
 
   original(shadow_mgr, camera, light_dir);
+
+  // Sync unified host scene instances (MapPieces + Objects) & exact CPU sun direction.
+  acfa::SyncSceneInstancesAndSun(base, light_dir);
+
+  // Publish exact CPU sun direction & frame counter for skybox/lens-flare alignment.
+  {
+    auto& sky = acfa::GetSkySunAlignState();
+    const uint64_t cur_frame = sky.sun_frame.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (light_dir >= 0x10000u && light_dir <= 0xFFFFFE00u) {
+      const float sx = rex::memory::load_and_swap<rex::f32>(base + light_dir + 0u);
+      const float sy = rex::memory::load_and_swap<rex::f32>(base + light_dir + 4u);
+      const float sz = rex::memory::load_and_swap<rex::f32>(base + light_dir + 8u);
+      const float len2 = sx * sx + sy * sy + sz * sz;
+      if (std::isfinite(len2) && len2 > 1e-6f && len2 < 1e6f) {
+        const float inv = 1.0f / std::sqrt(len2);
+        sky.sun_dir_x.store(sx * inv, std::memory_order_relaxed);
+        sky.sun_dir_y.store(sy * inv, std::memory_order_relaxed);
+        sky.sun_dir_z.store(sz * inv, std::memory_order_relaxed);
+      }
+    }
+    const uint64_t last_flare = sky.flare_frame.load(std::memory_order_relaxed);
+    if (cur_frame > last_flare + 6u) {
+      sky.active.store(0u, std::memory_order_relaxed);
+      sky.rot_cos.store(1.0f, std::memory_order_relaxed);
+      sky.rot_sin.store(0.0f, std::memory_order_relaxed);
+      sky.delta_yaw_deg.store(0.0f, std::memory_order_relaxed);
+    }
+  }
 
   if (bridge && camera != 0) {
     float raw_v[16]{};
@@ -714,9 +762,12 @@ REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
 
   // Always promote at load time when enabled (or keep tracked so live A/B toggle in
   // sub_8229CD10 can flip promoted casters ON/OFF in real time without mission reload).
+  const bool want_promote_recv =
+      ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u ||
+      (GetBridge() && GetBridge()->shadow_backend_mode.load(std::memory_order_relaxed) != 0u);
   if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
     flags |= 0x0040u;
-    if (ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u) {
+    if (want_promote_recv) {
       flags |= 0x0020u;
     }
     rex::memory::store_and_swap<rex::u16>(base + draw_info + 6u, flags);
@@ -729,6 +780,23 @@ REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
     std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
     g_promoted_draw_infos.insert(draw_info);
   }
+}
+
+// Real heap scene object registration for Unified Mesh Cache (DXR 1.1 / Phase 2 VSM).
+// sub_8229DBB8(obj, model_inst) binds obj+260 = model_inst at spawn time (for ALL objects,
+// including 10+ km off-screen MapPieces/Objects); sub_8229DC30(obj) destroys it on unload.
+REX_DETOUR(sub_8229DBB8, void, (rex::u32 obj, rex::u32 model_inst)) {
+  original(obj, model_inst);
+  if (obj >= 0x10000u && obj <= 0xFFFFFE00u && model_inst >= 0x10000u) {
+    acfa::RegisterSceneObjectByPtr(obj);
+  }
+}
+
+REX_DETOUR(sub_8229DC30, void, (rex::u32 obj)) {
+  if (obj >= 0x10000u && obj <= 0xFFFFFE00u) {
+    acfa::UnregisterSceneObjectForShadows(obj);
+  }
+  original(obj);
 }
 
 // Live A/B toggle for Gate 1 promoted casters:
@@ -775,11 +843,12 @@ REX_HOOK_RAW(sub_8229CD10) {
 REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u32 arg2)) {
   PendingSynthSmd pending{};
   bool have_pending = false;
+  acfa::HostMeshExtractResult host_mesh{};
+  bool have_host_mesh = false;
 
   auto& ms = acfa::GetMapShadowState();
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (t_model_load_depth > 0 && ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u &&
-      frame && frame->base && raw_flv_ptr >= 0x10000u && raw_flv_ptr <= 0xFFFF0000u) {
+  if (frame && frame->base && raw_flv_ptr >= 0x10000u && raw_flv_ptr <= 0xFFFF0000u) {
     const rex::u8* flv = frame->base + raw_flv_ptr;
     if (std::memcmp(flv, "FLVER\0", 6) == 0 && flv[6] == 'B') {
       const rex::u32 data_off = rex::memory::load_and_swap<rex::u32>(flv + 0x0Cu);
@@ -787,23 +856,33 @@ REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u3
       const uint64_t total_sz = static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_sz);
       if (data_off >= 0x80u && data_sz > 0u && total_sz <= (64ull * 1024ull * 1024ull) &&
           static_cast<uint64_t>(raw_flv_ptr) + total_sz <= 0xFFFFFFFFull) {
-        acfa::Smd4SynthOptions opts{};
-        opts.filter_translucent_mtd = true;
-        opts.allow_multibone_rigid = true;
-        if (acfa::SynthesizeSmd4FromFlver0(flv, static_cast<size_t>(total_sz), opts,
-                                           pending.synth)) {
-          have_pending = true;
-        } else {
-          ms.skipped_translucent_meshes.fetch_add(pending.synth.skipped_translucent,
-                                                  std::memory_order_relaxed);
-          ms.skipped_skinned_meshes.fetch_add(pending.synth.skipped_skinned,
-                                              std::memory_order_relaxed);
+        // Always extract lightweight backend-agnostic geometry into the Unified Host Mesh Cache
+        // so live switching between CSM / DXR / VSM works mid-mission without reload.
+        have_host_mesh = acfa::ExtractHostMeshFromFlver0(flv, static_cast<size_t>(total_sz),
+                                                         host_mesh);
+        if (t_model_load_depth > 0 &&
+            ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+          acfa::Smd4SynthOptions opts{};
+          opts.filter_translucent_mtd = true;
+          opts.allow_multibone_rigid = true;
+          if (acfa::SynthesizeSmd4FromFlver0(flv, static_cast<size_t>(total_sz), opts,
+                                             pending.synth)) {
+            have_pending = true;
+          } else {
+            ms.skipped_translucent_meshes.fetch_add(pending.synth.skipped_translucent,
+                                                    std::memory_order_relaxed);
+            ms.skipped_skinned_meshes.fetch_add(pending.synth.skipped_skinned,
+                                                std::memory_order_relaxed);
+          }
         }
       }
     }
   }
 
   const rex::u32 slot0_res = original(raw_flv_ptr, arg1, arg2);
+  if (have_host_mesh && slot0_res != 0u) {
+    acfa::SubmitHostMeshToRenderer(slot0_res, host_mesh);
+  }
   if (have_pending && slot0_res != 0u) {
     t_pending_smds[slot0_res] = std::move(pending);
   }
@@ -959,4 +1038,369 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
     }
   }
   return ret;
+}
+
+// ============================================================================
+// Option A: Guest 4-Cascade Shadow Pass Bypass (sub_82203CD8 -> sub_822033D8)
+// ============================================================================
+// When DXR 1.1 RT Shadows (or Phase 2 VSM) is active and ready, sub_82203CD8 still runs
+// sub_8271A670 + sub_82717A98 (keeping CPU camera, CPU sun direction, and shadow manager
+// state 100% fresh), while sub_822033D8 skips all 4 guest shadow-cascade draw loops!
+namespace {
+thread_local int t_in_guest_shadow_pass_depth = 0;
+}
+
+REX_DETOUR(sub_82203CD8, void, (rex::u32 r3, rex::u32 r4, rex::u32 r5)) {
+  struct Guard {
+    Guard() noexcept { ++t_in_guest_shadow_pass_depth; }
+    ~Guard() noexcept { --t_in_guest_shadow_pass_depth; }
+  } guard;
+  original(r3, r4, r5);
+}
+
+REX_EXTERN(__imp__sub_822033D8);
+REX_HOOK_RAW(sub_822033D8) {
+  if (t_in_guest_shadow_pass_depth > 0) {
+    if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
+      const bool mode_wants_bypass =
+          bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u &&
+          bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u &&
+          bridge->rt_shadows_active_this_frame.load(std::memory_order_relaxed) != 0u;
+      if (mode_wants_bypass) {
+        bridge->rt_guest_csm_bypassed.store(1u, std::memory_order_relaxed);
+        return;
+      }
+      bridge->rt_guest_csm_bypassed.store(0u, std::memory_order_relaxed);
+    }
+  }
+  __imp__sub_822033D8(ctx, base);
+}
+
+// ============================================================================
+// Null-safe bone-name lookup (sub_82556868)
+// ============================================================================
+// Retail sub_82556868 is std::find_if over a skeleton's vector<const char*> bone-name table
+// called from sub_82550F30 -> sub_82556500 -> sub_825563E8 -> sub_82556258.
+// Some map models contain unnamed/null bone slots (entry == 0) in their skeleton table;
+// when AcfaMapShadows attaches a multibone SMD4 to slot 3, retail sub_82556868 performs an
+// unguarded lbz on entry == 0 and crashes during map load. Skipping null entries safely
+// matches retail semantics for valid strings and returns end_ptr (-1 bone index) on misses.
+namespace {
+#ifdef _WIN32
+bool SafeGuestStrEq(const char* a, const char* b) noexcept {
+  __try {
+    for (size_t i = 0; i < 256u; ++i) {
+      const char ca = a[i];
+      const char cb = b[i];
+      if (ca != cb) {
+        return false;
+      }
+      if (ca == '\0') {
+        return true;
+      }
+    }
+    return false;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+#else
+bool SafeGuestStrEq(const char* a, const char* b) noexcept {
+  return std::strncmp(a, b, 256u) == 0;
+}
+#endif
+}  // namespace
+
+REX_HOOK_RAW(sub_82556868) {
+  const rex::u64 begin_iter = ctx.r4.u64;
+  const rex::u32 container = static_cast<rex::u32>(begin_iter >> 32);
+  rex::u32 cur = static_cast<rex::u32>(begin_iter & 0xFFFFFFFFull);
+  const rex::u32 end_ptr = static_cast<rex::u32>(ctx.r5.u64 & 0xFFFFFFFFull);
+  const rex::u32 needle = ctx.r6.u32;
+
+  // Xbox 360 heap/string pointers live in 0x20000000..0x7EFFFFFF (virtual heaps),
+  // 0x82000000..0x9FFFFFFF (XEX image), or 0xA0000000..0xFFCFFFFF (physical).
+  // Reject low sentinel/packed-integer values like 0x00010002 before dereferencing.
+  auto is_valid_guest_ptr = [](rex::u32 p) -> bool {
+    return (p >= 0x20000000u && p <= 0x7EFFFF00u) || (p >= 0x82000000u && p <= 0xFFCFFF00u);
+  };
+
+  static std::atomic<uint32_t> s_diag_logs{0u};
+  const rex::u32 orig_cur = cur;
+  bool skipped_null = false;
+
+  if (cur < end_ptr && is_valid_guest_ptr(cur) && is_valid_guest_ptr(end_ptr)) {
+    const rex::u32 max_steps = std::min<rex::u32>((end_ptr - cur) / 4u, 4096u);
+    for (rex::u32 step = 0u; step < max_steps && cur < end_ptr; ++step) {
+      const rex::u32 entry = rex::memory::load_and_swap<rex::u32>(base + cur);
+      if (entry == needle) {
+        break;
+      }
+      if (entry == 0u) {
+        skipped_null = true;
+      } else if (is_valid_guest_ptr(entry) && is_valid_guest_ptr(needle)) {
+        if (SafeGuestStrEq(reinterpret_cast<const char*>(base + needle),
+                           reinterpret_cast<const char*>(base + entry))) {
+          break;
+        }
+      }
+      cur += 4u;
+    }
+    if (cur > end_ptr) {
+      cur = end_ptr;
+    }
+  } else {
+    cur = end_ptr;
+  }
+
+  if (cur == end_ptr && orig_cur < end_ptr) {
+    const uint32_t n = s_diag_logs.fetch_add(1u, std::memory_order_relaxed);
+    if (n < 16u) {
+      const char* nstr =
+          is_valid_guest_ptr(needle) ? reinterpret_cast<const char*>(base + needle) : "<invalid>";
+      REXSYS_WARN(
+          "AcfaBoneLookup: sub_82556868 miss cur=0x{:08X} end=0x{:08X} needle=0x{:08X} ('{}') "
+          "skipped_null={}",
+          orig_cur, end_ptr, needle, nstr, skipped_null ? 1 : 0);
+    }
+  }
+
+  const rex::u64 out_iter = (static_cast<rex::u64>(container) << 32) | static_cast<rex::u64>(cur);
+  rex::memory::store_and_swap<rex::u64>(base + ctx.r3.u32, out_iter);
+}
+
+// ============================================================================
+// Render-thread bone-pointer table OOB guard (sub_82551030)
+// ============================================================================
+// Unlike its CPU-side twin sub_82550F30 (which routes bone indices through sub_82555D60 so
+// a -1 miss returns NULL -> 0x82BB85A0 identity), retail sub_82551030 calls sub_825563D0 and
+// computes `r5 = *(skeleton_syncer + 12) + (idx << 6)` without checking `idx < 0`. Any miss
+// (idx == -1) stores `bone_array - 64` (heap allocator / adjacent object pointers) as a 4x4
+// bone matrix, stretching a building mesh into a multi-kilometer plane across the map.
+REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
+  const rex::u32 table = original(helper, drawable);
+  if (table < 0x10000u || table > 0xFFCFFF00u || helper < 0x10000u || helper > 0xFFCFFF00u) {
+    return table;
+  }
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base) {
+    return table;
+  }
+  rex::u8* base = frame->base;
+  auto is_valid_ptr = [](rex::u32 p) -> bool {
+    return (p >= 0x10000u && p <= 0x7EFFFF00u) || (p >= 0x80000000u && p <= 0xFFCFFF00u);
+  };
+
+  constexpr rex::u32 kIdentityMatAddr = 0x82BB85A0u;
+  const rex::u32 skel = rex::memory::load_and_swap<rex::u32>(base + helper + 4u);
+  const rex::u32 syncer = rex::memory::load_and_swap<rex::u32>(base + helper + 12u);
+  const rex::u32 bone_cnt =
+      is_valid_ptr(skel) ? rex::memory::load_and_swap<rex::u32>(base + skel + 4u) : 0u;
+  const rex::u32 bone_array =
+      is_valid_ptr(syncer) ? rex::memory::load_and_swap<rex::u32>(base + syncer + 12u) : 0u;
+
+  const rex::u32 tbl_cnt = rex::memory::load_and_swap<rex::u32>(base + table + 4u);
+  const rex::u32 tbl_ptrs = rex::memory::load_and_swap<rex::u32>(base + table + 8u);
+  if (tbl_cnt == 0u || tbl_cnt > 1024u || !is_valid_ptr(tbl_ptrs)) {
+    return table;
+  }
+
+  const uint64_t valid_lo = static_cast<uint64_t>(bone_array);
+  const uint64_t valid_hi = valid_lo + static_cast<uint64_t>(bone_cnt) * 64ull;
+  static std::atomic<uint32_t> s_fix_logs{0u};
+
+  for (rex::u32 i = 0u; i < tbl_cnt; ++i) {
+    const rex::u32 ptr = rex::memory::load_and_swap<rex::u32>(base + tbl_ptrs + i * 4u);
+    if (ptr == kIdentityMatAddr) {
+      continue;
+    }
+    const bool in_bounds = (bone_cnt > 0u && is_valid_ptr(bone_array) &&
+                            static_cast<uint64_t>(ptr) >= valid_lo &&
+                            static_cast<uint64_t>(ptr) + 64ull <= valid_hi &&
+                            ((ptr - bone_array) & 63u) == 0u);
+    if (!in_bounds) {
+      rex::memory::store_and_swap<rex::u32>(base + tbl_ptrs + i * 4u, kIdentityMatAddr);
+      const uint32_t n = s_fix_logs.fetch_add(1u, std::memory_order_relaxed);
+      if (n < 16u) {
+        REXSYS_WARN(
+            "AcfaBoneGuard: fixed OOB sub_82551030 bone[{}]=0x{:08X} (bone_array=0x{:08X}, "
+            "bone_cnt={}, tbl_cnt={}) -> identity 0x{:08X}",
+            i, ptr, bone_array, bone_cnt, tbl_cnt, kIdentityMatAddr);
+      }
+    }
+  }
+  return table;
+}
+
+// ============================================================================
+// Skybox Sun & Lens Flare Azimuth Alignment (sub_82630E40 + sub_82202728)
+// ============================================================================
+// sub_82630E40 computes the 3D world position of the sun lens flare at flare_inst+104..112
+// relative to camera+1344..1352. When flare_inst == flare_mgr + 32 (the global skybox sun
+// flare, excluding localized missile/lamp flares), we compare its horizontal azimuth against
+// the directional sun light (c64 from sub_82717A98) and rotate both the lens flare and the
+// flags & 0x8000 skybox dome (drawn via sub_82202728 -> sub_8229D760) around +Y so that the
+// painted skybox sun, lens flare, building shadows, VolFog, and GGX water specular all align.
+REX_DETOUR(sub_82630E40, void, (rex::u32 flare_mgr, rex::u32 camera, rex::u32 flare_inst)) {
+  original(flare_mgr, camera, flare_inst);
+
+  // Only align the global skybox sun lens flare (r5 == r3 + 32 from sub_826316C0 / sub_826312B8).
+  if (flare_mgr < 0x10000u || camera < 0x10000u || flare_inst != flare_mgr + 32u) {
+    return;
+  }
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base) {
+    return;
+  }
+  rex::u8* base = frame->base;
+
+  const float cam_x = rex::memory::load_and_swap<rex::f32>(base + camera + 1344u);
+  const float cam_y = rex::memory::load_and_swap<rex::f32>(base + camera + 1348u);
+  const float cam_z = rex::memory::load_and_swap<rex::f32>(base + camera + 1352u);
+  const float fl_x = rex::memory::load_and_swap<rex::f32>(base + flare_inst + 104u);
+  const float fl_y = rex::memory::load_and_swap<rex::f32>(base + flare_inst + 108u);
+  const float fl_z = rex::memory::load_and_swap<rex::f32>(base + flare_inst + 112u);
+
+  const float dx = fl_x - cam_x;
+  const float dy = fl_y - cam_y;
+  const float dz = fl_z - cam_z;
+  const float dlen2 = dx * dx + dy * dy + dz * dz;
+  if (!std::isfinite(dlen2) || dlen2 < 1e-4f) {
+    return;
+  }
+  const float inv_dlen = 1.0f / std::sqrt(dlen2);
+  const float fx = dx * inv_dlen;
+  const float fy = dy * inv_dlen;
+  const float fz = dz * inv_dlen;
+
+  auto& sky = acfa::GetSkySunAlignState();
+  sky.flare_dir_x.store(fx, std::memory_order_relaxed);
+  sky.flare_dir_y.store(fy, std::memory_order_relaxed);
+  sky.flare_dir_z.store(fz, std::memory_order_relaxed);
+  sky.flare_frame.store(sky.sun_frame.load(std::memory_order_relaxed), std::memory_order_relaxed);
+
+  const float sx = sky.sun_dir_x.load(std::memory_order_relaxed);
+  const float sy = sky.sun_dir_y.load(std::memory_order_relaxed);
+  const float sz = sky.sun_dir_z.load(std::memory_order_relaxed);
+
+  const float u_len = std::sqrt(fx * fx + fz * fz);
+  const float v_len = std::sqrt(sx * sx + sz * sz);
+  if (u_len < 0.05f || v_len < 0.05f) {
+    sky.active.store(0u, std::memory_order_relaxed);
+    sky.rot_cos.store(1.0f, std::memory_order_relaxed);
+    sky.rot_sin.store(0.0f, std::memory_order_relaxed);
+    sky.delta_yaw_deg.store(0.0f, std::memory_order_relaxed);
+    return;
+  }
+
+  const float ux = fx / u_len;
+  const float uz = fz / u_len;
+  const float vx = sx / v_len;
+  const float vz = sz / v_len;
+
+  // Exact 2D proper rotation in XZ mapping (ux, uz) -> (vx, vz):
+  //   x' = c * x - s * z
+  //   z' = s * x + c * z
+  const float c = std::clamp(ux * vx + uz * vz, -1.0f, 1.0f);
+  const float s = std::clamp(ux * vz - uz * vx, -1.0f, 1.0f);
+  const float delta_deg = std::atan2(s, c) * (180.0f / 3.14159265358979323846f);
+
+  sky.rot_cos.store(c, std::memory_order_relaxed);
+  sky.rot_sin.store(s, std::memory_order_relaxed);
+  sky.delta_yaw_deg.store(delta_deg, std::memory_order_relaxed);
+
+  static float s_last_logged_deg = 9999.0f;
+  if (std::fabs(delta_deg - s_last_logged_deg) > 1.0f) {
+    s_last_logged_deg = delta_deg;
+    REXSYS_INFO(
+        "AcfaSkySunAlign: sun=({:.3f},{:.3f},{:.3f}) flare=({:.3f},{:.3f},{:.3f}) "
+        "delta_yaw={:+.2f} deg",
+        sx, sy, sz, fx, fy, fz, delta_deg);
+  }
+
+  if (sky.align_skybox_to_sun.load(std::memory_order_relaxed) != 0u) {
+    sky.active.store(1u, std::memory_order_relaxed);
+    // Rotate horizontal offset around +Y while keeping original elevation (fl_y)
+    // so the lens flare stays locked to the exact center of the painted skybox sun.
+    const float rdx = c * dx - s * dz;
+    const float rdz = s * dx + c * dz;
+    rex::memory::store_and_swap<rex::f32>(base + flare_inst + 104u, cam_x + rdx);
+    rex::memory::store_and_swap<rex::f32>(base + flare_inst + 112u, cam_z + rdz);
+  } else {
+    sky.active.store(0u, std::memory_order_relaxed);
+  }
+}
+
+REX_DETOUR(sub_82202728, void, (rex::u32 scene_renderer, rex::u32 render_ctx, rex::u32 obj)) {
+  auto& sky = acfa::GetSkySunAlignState();
+  if (sky.align_skybox_to_sun.load(std::memory_order_relaxed) == 0u ||
+      sky.active.load(std::memory_order_relaxed) == 0u || obj < 0x10000u || obj > 0xFFFFFE00u) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+
+  const uint64_t cur_frame = sky.sun_frame.load(std::memory_order_relaxed);
+  const uint64_t last_flare = sky.flare_frame.load(std::memory_order_relaxed);
+  if (cur_frame > last_flare + 6u) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+  rex::u8* base = frame->base;
+
+  const rex::u16 flags = rex::memory::load_and_swap<rex::u16>(base + obj + 326u);
+  if ((flags & 0x8000u) == 0u) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+
+  const float c = sky.rot_cos.load(std::memory_order_relaxed);
+  const float s = sky.rot_sin.load(std::memory_order_relaxed);
+  if (std::fabs(s) < 1e-4f && c > 0.9999f) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+
+  // Temporarily right-multiply the upper 3x3 of obj+144 (D3DX row-vector matrix)
+  // by Ry(c, s) for the duration of sub_82202728 -> sub_8229D760 (which copies to stack
+  // before submitting to sub_821B6FC0), then immediately restore pristine guest memory.
+  float orig_xz[6];
+  bool finite = true;
+  for (int r = 0; r < 3; ++r) {
+    const float x = rex::memory::load_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 0u) * 4u);
+    const float z = rex::memory::load_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 2u) * 4u);
+    if (!std::isfinite(x) || !std::isfinite(z)) {
+      finite = false;
+      break;
+    }
+    orig_xz[r * 2 + 0] = x;
+    orig_xz[r * 2 + 1] = z;
+  }
+
+  if (!finite) {
+    original(scene_renderer, render_ctx, obj);
+    return;
+  }
+
+  for (int r = 0; r < 3; ++r) {
+    const float x = orig_xz[r * 2 + 0];
+    const float z = orig_xz[r * 2 + 1];
+    rex::memory::store_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 0u) * 4u, c * x - s * z);
+    rex::memory::store_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 2u) * 4u, s * x + c * z);
+  }
+
+  original(scene_renderer, render_ctx, obj);
+
+  for (int r = 0; r < 3; ++r) {
+    rex::memory::store_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 0u) * 4u,
+                                          orig_xz[r * 2 + 0]);
+    rex::memory::store_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 2u) * 4u,
+                                          orig_xz[r * 2 + 1]);
+  }
 }

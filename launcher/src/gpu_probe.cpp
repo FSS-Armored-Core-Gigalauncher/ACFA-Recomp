@@ -9,6 +9,7 @@
 #include <dxgi.h>
 #include <windows.h>
 
+#include <cstdio>
 #include <string>
 
 namespace acfa_launcher {
@@ -28,6 +29,16 @@ std::string WideToUtf8(const wchar_t* wide) {
 }
 
 }  // namespace
+
+std::string FormatDriverVersion(uint64_t umd_driver_version) {
+  const unsigned a = static_cast<unsigned>((umd_driver_version >> 48) & 0xFFFFu);
+  const unsigned b = static_cast<unsigned>((umd_driver_version >> 32) & 0xFFFFu);
+  const unsigned c = static_cast<unsigned>((umd_driver_version >> 16) & 0xFFFFu);
+  const unsigned d = static_cast<unsigned>(umd_driver_version & 0xFFFFu);
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a, b, c, d);
+  return std::string(buf);
+}
 
 GpuAdapterInfo ProbePrimaryGpu() {
   GpuAdapterInfo best;
@@ -50,6 +61,19 @@ GpuAdapterInfo ProbePrimaryGpu() {
           best.name = WideToUtf8(desc.Description);
           best.dedicated_vram_mb = vram_mb;
           best.vendor_id = static_cast<uint32_t>(desc.VendorId);
+          best.device_id = static_cast<uint32_t>(desc.DeviceId);
+          best.subsys_id = static_cast<uint32_t>(desc.SubSysId);
+          best.revision = static_cast<uint32_t>(desc.Revision);
+
+          LARGE_INTEGER umd_ver{};
+          if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver))) {
+            best.umd_driver_version = static_cast<uint64_t>(umd_ver.QuadPart);
+            best.driver_version_str = FormatDriverVersion(best.umd_driver_version);
+          } else {
+            best.umd_driver_version = 0;
+            best.driver_version_str.clear();
+          }
+
           best.valid = true;
         }
       }

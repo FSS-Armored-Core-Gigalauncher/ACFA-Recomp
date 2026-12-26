@@ -1,0 +1,1279 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Unified 7-Pass Anti-Aliasing & Upscaler
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: SmaaEdges, SmaaWeights, SmaaWeightsHigh, SmaaBlend,
+//           RubiconAaPrep, RubiconAaResolve, DlssHudComposite
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_aa.gen.hpp
+//       (AcfaSmaaConstants 80B, AcfaRubiconAaPrepConstants 128B,
+//        AcfaRubiconAaResolveConstants 80B, AcfaDlssHudCompositeConstants 48B)
+//     - 7 SM 5.1 bytecode headers in shaders/bytecode/d3d12_5_1/
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaAa
+    targets(dx12_sm51)
+    profile("acfa")
+
+tunables {
+    smaa_threshold        : f32 = 0.05  range(0.01..0.3) ini("ACFA_AA", "SmaaThreshold")      ui("SMAA Edge Threshold");
+    smaa_local_contrast   : f32 = 2.00  range(1.0..4.0)  ini("ACFA_AA", "SmaaLocalContrast")  ui("SMAA Local Contrast");
+    aa_stability          : f32 = 0.90  range(0.0..0.98) ini("ACFA_AA", "RubiconStability")   ui("RUBICON-SR Stability");
+    aa_sharpness          : f32 = 0.35  range(0.0..1.0)  ini("ACFA_AA", "RubiconSharpness")   ui("RUBICON-SR Sharpness");
+    aa_clamp_gamma        : f32 = 1.25  range(0.5..3.0)  ini("ACFA_AA", "RubiconClampGamma")  ui("RUBICON-SR Clamp Gamma");
+    vfx_reactive_strength : f32 = 1.00  range(0.0..2.0)  ini("ACFA_AA", "VfxReactive")        ui("VFX Reactive Mask");
+}
+
+// --- All 4 ABI-Verified AA / Upscaler Constant Buffers ---
+
+cbuffer AcfaSmaaConstants layout(cbuffer16) {
+    size                  : u32x2;
+    inv_size              : f32x2;
+    threshold             : f32 = tunables.smaa_threshold;
+    local_contrast        : f32 = tunables.smaa_local_contrast;
+    max_search_steps      : f32;
+    max_search_steps_diag : f32;
+    corner_rounding       : f32;
+    pred_threshold        : f32;
+    pred_scale            : f32;
+    pred_strength         : f32;
+    flags                 : u32;
+    debug_view            : u32;
+    split_pos             : f32;
+    pad0                  : u32;
+    depth_size            : u32x2;
+    depth_near            : f32;
+    depth_far             : f32;
+}
+
+cbuffer AcfaRubiconAaPrepConstants layout(cbuffer16) {
+    size                  : u32x2;
+    depth_size            : u32x2;
+    inv_size              : f32x2;
+    depth_near            : f32;
+    depth_far             : f32;
+    vfx_reactive_strength : f32 = tunables.vfx_reactive_strength;
+    flags                 : u32;
+    pad0                  : u32;
+    pad1                  : u32;
+    cur_to_prev_clip      : f32x4x4;
+    cur_jitter_px         : f32x2;
+    prev_jitter_px        : f32x2;
+}
+
+cbuffer AcfaRubiconAaResolveConstants layout(cbuffer16) {
+    in_size               : u32x2;
+    out_size              : u32x2;
+    inv_in_size           : f32x2;
+    inv_out_size          : f32x2;
+    jitter_px             : f32x2;
+    stability             : f32 = tunables.aa_stability;
+    sharpness             : f32 = tunables.aa_sharpness;
+    clamp_gamma           : f32 = tunables.aa_clamp_gamma;
+    vfx_reactive_strength : f32 = tunables.vfx_reactive_strength;
+    dt_alpha              : f32;
+    flags                 : u32;
+    debug_view            : u32;
+    split_pos             : f32;
+    upscale_ratio         : f32;
+    pad0                  : u32;
+}
+
+cbuffer AcfaDlssHudCompositeConstants layout(cbuffer16) {
+    in_size      : u32x2;
+    out_size     : u32x2;
+    inv_in_size  : f32x2;
+    inv_out_size : f32x2;
+    flags        : u32;
+    debug_view   : u32;
+    split_pos    : f32;
+    pad0         : u32;
+}
+
+resources {
+    // Host & LUT inputs
+    import g_SceneColor      : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_PreVfxColor     : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_SceneDepth      : Tex2D<R32F,    Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_DynVel          : Tex2D<RG16F,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DynVelDepth     : Tex2D<R32F,    Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_AreaTex         : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_SearchTex       : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_Edges           : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_HudCompositeSrc : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
+    import g_DlssColor       : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_PreHudSwap      : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
+    import g_FullSwapWithHud : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
+    import g_OutColor        : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+
+    // SMAA & RUBICON-AA viewport-keyed persistent targets (8 rotating banks, 3-frame retire)
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_EdgesOut    : Tex2D<RG16F,   Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_Weights     : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_DualAux     : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_Mv[2]       : Tex2D<RG16F,   Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_LinZ[2]     : Tex2D<R16F,    Depth<LinearZ>>   size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_RawDepthOut : Tex2D<R32F,    Depth<StandardZ>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_Hist[2]     : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+}
+
+// ============================================================================
+// Pass 1: SMAA Edge Detection (LDS 11x11 PerceptualColor + 9x9 Seam-Safe LogZ)
+// ============================================================================
+pass SmaaEdges : compute(8, 8, 1) {
+    cbuf(AcfaSmaaConstants);
+    reads(g_SceneColor, g_SceneDepth);
+    writes(g_EdgesOut);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_smaa_edges_cs");
+    bytecode_sym("kAcfaSmaaEdgesCS");
+    bytecode_file("acfa_smaa_edges_cs.h");
+
+    preamble_hlsl {
+static const uint kSmaaFlagPredication = (1u << 0);
+static const uint kSmaaFlagIsReversedZ = (1u << 3);
+groupshared float3 gs_perc[11][11];
+groupshared float gs_logZ[9][9];
+
+float3 SafeColor(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return clamp(c, 0.0, 65000.0);
+}
+
+float3 PerceptualColor(float3 raw) {
+  float3 c = SafeColor(raw);
+  float3 compressed = saturate((c / (c + 0.5)) * 1.5);
+  float3 lo = compressed * 12.92;
+  float3 hi = 1.055 * pow(max(compressed, 0.0), 1.0 / 2.4) - 0.055;
+  return lerp(lo, hi, step(0.0031308, compressed));
+}
+
+int2 ClampPx(int2 p, int2 maxPx) {
+  return clamp(p, int2(0, 0), maxPx);
+}
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return (depth_near * depth_far) / max(1e-6, denom);
+}
+
+float ComputePredLogZ(int2 px, bool isReversed) {
+  float2 uv = (float2(px) + 0.5) * inv_size;
+  int2 maxD = int2((int)max(1u, depth_size.x) - 1, (int)max(1u, depth_size.y) - 1);
+  int2 c = clamp(int2(uv * float2(depth_size)), int2(0, 0), maxD);
+  float rawC = g_SceneDepth.Load(int3(c, 0));
+  int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
+  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
+    float rawU = g_SceneDepth.Load(int3(clamp(int2(c.x, seamY - 1), int2(0, 0), maxD), 0));
+    float rawD = g_SceneDepth.Load(int3(clamp(int2(c.x, seamY + 2), int2(0, 0), maxD), 0));
+    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+      float linU = LinearizeDepth(rawU, isReversed);
+      float linD = LinearizeDepth(rawD, isReversed);
+      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+        rawC = lerp(rawU, rawD, w);
+      }
+    }
+  }
+  bool isSky = IsSkyDepth(rawC, isReversed);
+  float linZ = isSky ? 1e6 : clamp(LinearizeDepth(rawC, isReversed), 0.05, 1e6);
+  return 0.25 * log2(linZ);
+}
+
+float Max3(float3 v) {
+  return max(v.r, max(v.g, v.b));
+}
+    }
+
+    raw_hlsl {
+  int2 maxPx = int2((int)max(1u, size.x) - 1, (int)max(1u, size.y) - 1);
+  int2 tileBase = int2(group_id.xy * 8u);
+  uint flat = group_thread_id.y * 8u + group_thread_id.x;
+
+  [unroll]
+  for (uint s0 = 0u; s0 < 2u; ++s0) {
+    uint idx = flat + s0 * 64u;
+    if (idx < 121u) {
+      uint ly = idx / 11u;
+      uint lx = idx - ly * 11u;
+      int2 sp = ClampPx(tileBase + int2((int)lx - 2, (int)ly - 2), maxPx);
+      gs_perc[ly][lx] = PerceptualColor(g_SceneColor.Load(int3(sp, 0)).rgb);
+    }
+  }
+
+  bool predActive = ((flags & kSmaaFlagPredication) != 0u) && depth_size.x > 0u && depth_size.y > 0u;
+  if (predActive) {
+    bool isReversed = (flags & kSmaaFlagIsReversedZ) != 0u;
+    [unroll]
+    for (uint s1 = 0u; s1 < 2u; ++s1) {
+      uint idx = flat + s1 * 64u;
+      if (idx < 81u) {
+        uint ly = idx / 9u;
+        uint lx = idx - ly * 9u;
+        int2 sp = ClampPx(tileBase + int2((int)lx - 1, (int)ly - 1), maxPx);
+        gs_logZ[ly][lx] = ComputePredLogZ(sp, isReversed);
+      }
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 thr = float2(threshold, threshold);
+  if (predActive) {
+    uint zx = group_thread_id.x + 1u;
+    uint zy = group_thread_id.y + 1u;
+    float dC = gs_logZ[zy][zx];
+    float dL = gs_logZ[zy][zx - 1u];
+    float dT = gs_logZ[zy - 1u][zx];
+    float2 dEdge = step(pred_threshold, float2(abs(dC - dL), abs(dC - dT)));
+    thr = (pred_scale * threshold) * (1.0 - pred_strength * dEdge);
+  }
+
+  uint cx = group_thread_id.x + 2u;
+  uint cy = group_thread_id.y + 2u;
+  float3 C = gs_perc[cy][cx];
+  float3 Cleft = gs_perc[cy][cx - 1u];
+  float3 Ctop = gs_perc[cy - 1u][cx];
+
+  float4 delta;
+  delta.x = Max3(abs(C - Cleft));
+  delta.y = Max3(abs(C - Ctop));
+  delta.zw = float2(0.0, 0.0);
+
+  float2 edges = step(thr, delta.xy);
+  if (dot(edges, float2(1.0, 1.0)) > 0.0) {
+    float3 Cright = gs_perc[cy][cx + 1u];
+    float3 Cbottom = gs_perc[cy + 1u][cx];
+    delta.z = Max3(abs(C - Cright));
+    delta.w = Max3(abs(C - Cbottom));
+
+    float2 maxDelta = max(delta.xy, delta.zw);
+
+    float3 Cleftleft = gs_perc[cy][cx - 2u];
+    float3 Ctoptop = gs_perc[cy - 2u][cx];
+    delta.z = Max3(abs(Cleft - Cleftleft));
+    delta.w = Max3(abs(Ctop - Ctoptop));
+
+    maxDelta = max(maxDelta.xy, delta.zw);
+    float finalDelta = max(maxDelta.x, maxDelta.y);
+
+    edges *= step(finalDelta, local_contrast * delta.xy);
+  }
+
+  g_EdgesOut[px] = edges;
+    }
+}
+
+// ============================================================================
+// Pass 2: SMAA Blending Weight Calculation (Dynamic Search Steps)
+// ============================================================================
+pass SmaaWeights : compute(8, 8, 1) {
+    cbuf(AcfaSmaaConstants);
+    reads(g_Edges, g_AreaTex, g_SearchTex);
+    writes(g_Weights);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_smaa_weights_cs");
+    bytecode_sym("kAcfaSmaaWeightsCS");
+    bytecode_file("acfa_smaa_weights_cs.h");
+
+    preamble_hlsl {
+static const uint kSmaaFlagDiagEnabled = (1u << 1);
+static const uint kSmaaFlagCornerEnabled = (1u << 2);
+
+#define SMAA_CUSTOM_SL 1
+#define SMAA_INCLUDE_VS 1
+#define SMAA_INCLUDE_PS 1
+#define SMAA_RT_METRICS float4(inv_size.x, inv_size.y, float(size.x), float(size.y))
+#define SMAA_THRESHOLD 0.05
+#define SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR 2.0
+#define SMAA_MAX_SEARCH_STEPS int(max_search_steps)
+#define SMAA_MAX_SEARCH_STEPS_DIAG int(max_search_steps_diag)
+#define SMAA_CORNER_ROUNDING corner_rounding
+#define SMAA_BRANCH [branch]
+#define SMAA_FLATTEN [flatten]
+#define SMAA_AREATEX_SELECT(sample) sample.rg
+#define SMAA_SEARCHTEX_SELECT(sample) sample.r
+
+#define SMAATexture2D(tex) Texture2D tex
+#define SMAATexturePass2D(tex) tex
+#define SMAASampleLevelZero(tex, coord) tex.SampleLevel(sClampLinear, coord, 0.0)
+#define SMAASampleLevelZeroPoint(tex, coord) tex.SampleLevel(sClampPoint, coord, 0.0)
+#define SMAASampleLevelZeroOffset(tex, coord, offset) \
+  tex.SampleLevel(sClampLinear, coord + float2(offset) * SMAA_RT_METRICS.xy, 0.0)
+#define SMAASample(tex, coord) tex.SampleLevel(sClampLinear, coord, 0.0)
+#define SMAASamplePoint(tex, coord) tex.SampleLevel(sClampPoint, coord, 0.0)
+#define SMAASampleOffset(tex, coord, offset) \
+  tex.SampleLevel(sClampLinear, coord + float2(offset) * SMAA_RT_METRICS.xy, 0.0)
+#define SMAAGather(tex, coord) tex.Gather(sClampLinear, coord, 0)
+
+#define discard return float2(0.0, 0.0)
+#include "smaa_iryoku.hlsli"
+#undef discard
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 e = g_Edges.Load(int3(px, 0)).rg;
+  if (dot(e, float2(1.0, 1.0)) == 0.0) {
+    g_Weights[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+  float2 pixcoord;
+  float4 offset[3];
+  SMAABlendingWeightCalculationVS(uv, pixcoord, offset);
+
+  float4 weights = float4(0.0, 0.0, 0.0, 0.0);
+  const float4 subsampleIndices = float4(0.0, 0.0, 0.0, 0.0);
+  const bool diagEnabled = ((flags & kSmaaFlagDiagEnabled) != 0u) && (max_search_steps_diag >= 1.0);
+  const bool cornerEnabled = (flags & kSmaaFlagCornerEnabled) != 0u;
+
+  [branch]
+  if (e.g > 0.0) {
+    bool skipVert = false;
+    if (diagEnabled) {
+      weights.rg = SMAACalculateDiagWeights(g_Edges, g_AreaTex, uv, e, subsampleIndices);
+      skipVert = (weights.r != -weights.g);
+    }
+    if (!skipVert) {
+      float2 d;
+      float3 coords;
+      coords.x = SMAASearchXLeft(g_Edges, g_SearchTex, offset[0].xy, offset[2].x);
+      coords.y = offset[1].y;
+      d.x = coords.x;
+      float e1 = SMAASampleLevelZero(g_Edges, coords.xy).r;
+      coords.z = SMAASearchXRight(g_Edges, g_SearchTex, offset[0].zw, offset[2].y);
+      d.y = coords.z;
+      d = abs(round(mad(SMAA_RT_METRICS.zz, d, -pixcoord.xx)));
+      float2 sqrt_d = sqrt(d);
+      float e2 = SMAASampleLevelZeroOffset(g_Edges, coords.zy, int2(1, 0)).r;
+      weights.rg = SMAAArea(g_AreaTex, sqrt_d, e1, e2, subsampleIndices.y);
+      if (cornerEnabled) {
+        coords.y = uv.y;
+        SMAADetectHorizontalCornerPattern(g_Edges, weights.rg, coords.xyzy, d);
+      }
+    } else {
+      e.r = 0.0;
+    }
+  }
+
+  [branch]
+  if (e.r > 0.0) {
+    float2 d;
+    float3 coords;
+    coords.y = SMAASearchYUp(g_Edges, g_SearchTex, offset[1].xy, offset[2].z);
+    coords.x = offset[0].x;
+    d.x = coords.y;
+    float e1 = SMAASampleLevelZero(g_Edges, coords.xy).g;
+    coords.z = SMAASearchYDown(g_Edges, g_SearchTex, offset[1].zw, offset[2].w);
+    d.y = coords.z;
+    d = abs(round(mad(SMAA_RT_METRICS.ww, d, -pixcoord.yy)));
+    float2 sqrt_d = sqrt(d);
+    float e2 = SMAASampleLevelZeroOffset(g_Edges, coords.xz, int2(0, 1)).g;
+    weights.ba = SMAAArea(g_AreaTex, sqrt_d, e1, e2, subsampleIndices.x);
+    if (cornerEnabled) {
+      coords.x = uv.x;
+      SMAADetectVerticalCornerPattern(g_Edges, weights.ba, coords.xyxz, d);
+    }
+  }
+
+  g_Weights[px] = weights;
+    }
+}
+
+// ============================================================================
+// Pass 3: SMAA Blending Weight Calculation (Compile-Time High Preset 16/8)
+// ============================================================================
+pass SmaaWeightsHigh : compute(8, 8, 1) {
+    cbuf(AcfaSmaaConstants);
+    reads(g_Edges, g_AreaTex, g_SearchTex);
+    writes(g_Weights);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_smaa_weights_high_cs");
+    bytecode_sym("kAcfaSmaaWeightsHighCS");
+    bytecode_file("acfa_smaa_weights_high_cs.h");
+
+    preamble_hlsl {
+static const uint kSmaaFlagDiagEnabled = (1u << 1);
+static const uint kSmaaFlagCornerEnabled = (1u << 2);
+
+#define SMAA_CUSTOM_SL 1
+#define SMAA_INCLUDE_VS 1
+#define SMAA_INCLUDE_PS 1
+#define SMAA_RT_METRICS float4(inv_size.x, inv_size.y, float(size.x), float(size.y))
+#define SMAA_THRESHOLD 0.05
+#define SMAA_LOCAL_CONTRAST_ADAPTATION_FACTOR 2.0
+#define SMAA_MAX_SEARCH_STEPS 16
+#define SMAA_MAX_SEARCH_STEPS_DIAG 8
+#define SMAA_CORNER_ROUNDING corner_rounding
+#define SMAA_BRANCH [branch]
+#define SMAA_FLATTEN [flatten]
+#define SMAA_AREATEX_SELECT(sample) sample.rg
+#define SMAA_SEARCHTEX_SELECT(sample) sample.r
+
+#define SMAATexture2D(tex) Texture2D tex
+#define SMAATexturePass2D(tex) tex
+#define SMAASampleLevelZero(tex, coord) tex.SampleLevel(sClampLinear, coord, 0.0)
+#define SMAASampleLevelZeroPoint(tex, coord) tex.SampleLevel(sClampPoint, coord, 0.0)
+#define SMAASampleLevelZeroOffset(tex, coord, offset) \
+  tex.SampleLevel(sClampLinear, coord + float2(offset) * SMAA_RT_METRICS.xy, 0.0)
+#define SMAASample(tex, coord) tex.SampleLevel(sClampLinear, coord, 0.0)
+#define SMAASamplePoint(tex, coord) tex.SampleLevel(sClampPoint, coord, 0.0)
+#define SMAASampleOffset(tex, coord, offset) \
+  tex.SampleLevel(sClampLinear, coord + float2(offset) * SMAA_RT_METRICS.xy, 0.0)
+#define SMAAGather(tex, coord) tex.Gather(sClampLinear, coord, 0)
+
+#define discard return float2(0.0, 0.0)
+#include "smaa_iryoku.hlsli"
+#undef discard
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 e = g_Edges.Load(int3(px, 0)).rg;
+  if (dot(e, float2(1.0, 1.0)) == 0.0) {
+    g_Weights[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+  float2 pixcoord;
+  float4 offset[3];
+  SMAABlendingWeightCalculationVS(uv, pixcoord, offset);
+
+  float4 weights = float4(0.0, 0.0, 0.0, 0.0);
+  const float4 subsampleIndices = float4(0.0, 0.0, 0.0, 0.0);
+  const bool diagEnabled = ((flags & kSmaaFlagDiagEnabled) != 0u) && (max_search_steps_diag >= 1.0);
+  const bool cornerEnabled = (flags & kSmaaFlagCornerEnabled) != 0u;
+
+  [branch]
+  if (e.g > 0.0) {
+    bool skipVert = false;
+    if (diagEnabled) {
+      weights.rg = SMAACalculateDiagWeights(g_Edges, g_AreaTex, uv, e, subsampleIndices);
+      skipVert = (weights.r != -weights.g);
+    }
+    if (!skipVert) {
+      float2 d;
+      float3 coords;
+      coords.x = SMAASearchXLeft(g_Edges, g_SearchTex, offset[0].xy, offset[2].x);
+      coords.y = offset[1].y;
+      d.x = coords.x;
+      float e1 = SMAASampleLevelZero(g_Edges, coords.xy).r;
+      coords.z = SMAASearchXRight(g_Edges, g_SearchTex, offset[0].zw, offset[2].y);
+      d.y = coords.z;
+      d = abs(round(mad(SMAA_RT_METRICS.zz, d, -pixcoord.xx)));
+      float2 sqrt_d = sqrt(d);
+      float e2 = SMAASampleLevelZeroOffset(g_Edges, coords.zy, int2(1, 0)).r;
+      weights.rg = SMAAArea(g_AreaTex, sqrt_d, e1, e2, subsampleIndices.y);
+      if (cornerEnabled) {
+        coords.y = uv.y;
+        SMAADetectHorizontalCornerPattern(g_Edges, weights.rg, coords.xyzy, d);
+      }
+    } else {
+      e.r = 0.0;
+    }
+  }
+
+  [branch]
+  if (e.r > 0.0) {
+    float2 d;
+    float3 coords;
+    coords.y = SMAASearchYUp(g_Edges, g_SearchTex, offset[1].xy, offset[2].z);
+    coords.x = offset[0].x;
+    d.x = coords.y;
+    float e1 = SMAASampleLevelZero(g_Edges, coords.xy).g;
+    coords.z = SMAASearchYDown(g_Edges, g_SearchTex, offset[1].zw, offset[2].w);
+    d.y = coords.z;
+    d = abs(round(mad(SMAA_RT_METRICS.ww, d, -pixcoord.yy)));
+    float2 sqrt_d = sqrt(d);
+    float e2 = SMAASampleLevelZeroOffset(g_Edges, coords.xz, int2(0, 1)).g;
+    weights.ba = SMAAArea(g_AreaTex, sqrt_d, e1, e2, subsampleIndices.x);
+    if (cornerEnabled) {
+      coords.x = uv.x;
+      SMAADetectVerticalCornerPattern(g_Edges, weights.ba, coords.xyxz, d);
+    }
+  }
+
+  g_Weights[px] = weights;
+    }
+}
+
+// ============================================================================
+// Pass 4: SMAA Neighborhood Blending
+// ============================================================================
+pass SmaaBlend : compute(8, 8, 1) {
+    cbuf(AcfaSmaaConstants);
+    reads(g_SceneColor, g_Weights);
+    writes(g_OutColor);
+    samplers(sClampLinear);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_smaa_blend_cs");
+    bytecode_sym("kAcfaSmaaBlendCS");
+    bytecode_file("acfa_smaa_blend_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  int2 maxPx = int2((int)max(1u, size.x) - 1, (int)max(1u, size.y) - 1);
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+  float4 src = g_SceneColor.Load(int3(px, 0));
+
+  if (debug_view == 18u && uv.x < split_pos) {
+    g_OutColor[px] = src;
+    return;
+  }
+
+  float4 a;
+  a.x = g_Weights.Load(int3(min(px + int2(1, 0), maxPx), 0)).a;
+  a.y = g_Weights.Load(int3(min(px + int2(0, 1), maxPx), 0)).g;
+  a.wz = g_Weights.Load(int3(px, 0)).xz;
+
+  if (dot(a, float4(1.0, 1.0, 1.0, 1.0)) < 1e-5) {
+    g_OutColor[px] = src;
+    return;
+  }
+
+  bool h = max(a.x, a.z) > max(a.y, a.w);
+  float4 blendingOffset = float4(0.0, a.y, 0.0, a.w);
+  float2 blendingWeight = a.yw;
+  if (h) {
+    blendingOffset = float4(a.x, 0.0, a.z, 0.0);
+    blendingWeight = a.xz;
+  }
+  blendingWeight /= dot(blendingWeight, float2(1.0, 1.0));
+
+  float4 blendingCoord = mad(blendingOffset, float4(inv_size.xy, -inv_size.xy), uv.xyxy);
+  float3 color = blendingWeight.x * g_SceneColor.SampleLevel(sClampLinear, blendingCoord.xy, 0.0).rgb;
+  color += blendingWeight.y * g_SceneColor.SampleLevel(sClampLinear, blendingCoord.zw, 0.0).rgb;
+
+  g_OutColor[px] = float4(color, src.a);
+    }
+}
+
+// ============================================================================
+// Pass 5: RUBICON-AA / DLSS / FSR / XeSS Motion-Vector + Reactive Prep
+// ============================================================================
+pass RubiconAaPrep : compute(8, 8, 1) {
+    cbuf(AcfaRubiconAaPrepConstants);
+    reads(g_SceneColor, g_PreVfxColor, g_SceneDepth, g_Mv[prev], g_LinZ[prev], g_DynVel, g_DynVelDepth);
+    writes(g_DualAux, g_Mv[curr], g_LinZ[curr], g_RawDepthOut);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_rubicon_aa_prep_cs");
+    bytecode_sym("kAcfaRubiconAaPrepCS");
+    bytecode_file("acfa_rubicon_aa_prep_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasPrevFrame = (1u << 1);
+static const uint kFlagHasPreVfx = (1u << 2);
+static const uint kFlagCameraCut = (1u << 3);
+static const uint kFlagHasDynVelocity = (1u << 4);
+static const uint kFlagDlssMinimal = (1u << 5);
+static const uint kFlagUndilatedMv = (1u << 6);
+static const uint kFlagWantReactive = (1u << 7);
+
+groupshared float gs_rawZ[10][10];
+
+float Luma(float3 c) {
+  return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SafeColor(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return clamp(c, 0.0, 65000.0);
+}
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+int2 ClampTexCoord(int2 px, uint2 texSize) {
+  int2 maxCoord = int2((int)max(1u, texSize.x) - 1, (int)max(1u, texSize.y) - 1);
+  return clamp(px, int2(0, 0), maxCoord);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return (depth_near * depth_far) / max(1e-6, denom);
+}
+
+float LoadDepthSeamSafe(int2 px, bool isReversed) {
+  int2 c = ClampTexCoord(px, depth_size);
+  float rawC = g_SceneDepth.Load(int3(c, 0));
+  int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
+  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
+    float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
+    float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
+    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+      float linU = LinearizeDepth(rawU, isReversed);
+      float linD = LinearizeDepth(rawD, isReversed);
+      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+        rawC = lerp(rawU, rawD, w);
+      }
+    }
+  }
+  return rawC;
+}
+    }
+
+    raw_hlsl {
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool sameDepthSize = (depth_size.x == size.x && depth_size.y == size.y);
+
+  if (sameDepthSize) {
+    int2 tileBase = int2(group_id.xy * 8u) - int2(1, 1);
+    uint flat = group_thread_id.y * 8u + group_thread_id.x;
+    [unroll]
+    for (uint k = 0u; k < 2u; ++k) {
+      uint idx = flat + k * 64u;
+      if (idx < 100u) {
+        uint ly = idx / 10u;
+        uint lx = idx - ly * 10u;
+        gs_rawZ[ly][lx] = LoadDepthSeamSafe(tileBase + int2((int)lx, (int)ly), isReversed);
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+
+  bool hasPrev = (flags & kFlagHasPrevFrame) != 0u;
+  bool hasPreVfx = (flags & kFlagHasPreVfx) != 0u;
+  bool cameraCut = (flags & kFlagCameraCut) != 0u;
+  bool hasDynVel = (flags & kFlagHasDynVelocity) != 0u;
+
+  int2 depthPx = sameDepthSize ? px : ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float rawCenter = sameDepthSize ? gs_rawZ[group_thread_id.y + 1u][group_thread_id.x + 1u] : LoadDepthSeamSafe(depthPx, isReversed);
+  float linCenter = LinearizeDepth(rawCenter, isReversed);
+  bool isSky = IsSkyDepth(rawCenter, isReversed);
+
+  float bestRaw = rawCenter;
+  int2 bestPx = depthPx;
+  if ((flags & kFlagUndilatedMv) == 0u) {
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = -1; dx <= 1; ++dx) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        int2 sp = ClampTexCoord(depthPx + int2(dx, dy), depth_size);
+        float r = sameDepthSize ? gs_rawZ[group_thread_id.y + 1u + dy][group_thread_id.x + 1u + dx] : LoadDepthSeamSafe(sp, isReversed);
+        bool closer = isReversed ? (r > bestRaw) : (r < bestRaw);
+        if (closer) {
+          bestRaw = r;
+          bestPx = sp;
+        }
+      }
+    }
+  }
+
+  float2 mvUvSrc = (float2(bestPx) + 0.5) * invDepthSize;
+  float2 mvUvUnjit = mvUvSrc - cur_jitter_px * invDepthSize;
+  float reprojRawZ = IsSkyDepth(bestRaw, isReversed) ? (isReversed ? 1e-5 : 0.99999) : bestRaw;
+
+  float2 staticMv = float2(0.0, 0.0);
+  float4 clipPos = float4(mvUvUnjit.x * 2.0 - 1.0, 1.0 - mvUvUnjit.y * 2.0, reprojRawZ, 1.0);
+  float4 prevClip = mul(cur_to_prev_clip, clipPos);
+  if (abs(prevClip.w) > 1e-6) {
+    float invW = 1.0 / prevClip.w;
+    float prevZ = prevClip.z * invW;
+    if (prevZ >= 0.0 && prevZ <= 1.0) {
+      float2 prevNdc = prevClip.xy * invW;
+      float2 prevUvReproj = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      staticMv = mvUvUnjit - prevUvReproj;
+    }
+  }
+
+  float2 surfMv = staticMv;
+  float isDynamic = 0.0;
+  float disocc = 0.0;
+
+  if (hasDynVel && !IsSkyDepth(bestRaw, isReversed)) {
+    float dynZ = g_DynVelDepth.Load(int3(bestPx, 0));
+    if (!IsSkyDepth(dynZ, isReversed)) {
+      float dynLinZ = LinearizeDepth(dynZ, isReversed);
+      float bestLinZ = LinearizeDepth(bestRaw, isReversed);
+      if (abs(dynLinZ - bestLinZ) < max(bestLinZ * 0.025, 0.08)) {
+        isDynamic = 1.0;
+        float2 dynMv = g_DynVel.Load(int3(bestPx, 0));
+        if (abs(dynMv.x) > 100.0 || abs(dynMv.y) > 100.0) {
+          surfMv = staticMv;
+          disocc = 1.0;
+        } else {
+          surfMv = dynMv;
+        }
+      } else {
+        isDynamic = 0.25;
+      }
+    }
+  }
+
+  if ((flags & kFlagDlssMinimal) != 0u) {
+    g_Mv_curr[px] = surfMv;
+    g_RawDepthOut[px] = saturate(isfinite(rawCenter) ? rawCenter : (isReversed ? 0.0 : 1.0));
+    if ((flags & kFlagWantReactive) != 0u) {
+      float vfxReactive = 0.0;
+      if (hasPreVfx && !isSky && vfx_reactive_strength > 0.001) {
+        float3 postRgb = SafeColor(g_SceneColor.Load(int3(px, 0)).rgb);
+        float3 preRgb = SafeColor(g_PreVfxColor.Load(int3(px, 0)).rgb);
+        float postL = Luma(postRgb);
+        float preL = Luma(preRgb);
+        float additiveExcess = postL - max(preL * 2.2, 0.20) - 0.15;
+        float spikeReactive = saturate(additiveExcess * 1.5);
+        float diffReactive = saturate((abs(postL - preL) / max(preL, 0.08) - 0.25) * 0.85);
+        vfxReactive = saturate(max(spikeReactive, diffReactive * 0.75) * vfx_reactive_strength);
+      }
+      g_DualAux[px] = float4(vfxReactive, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  float2 prevUv = uv - surfMv;
+  float2 dispSize = float2(size);
+
+  if (!hasPrev || cameraCut || prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0) {
+    disocc = 1.0;
+  } else {
+    float2 jitterCompUv = (prev_jitter_px - cur_jitter_px) * inv_size;
+    float2 prevDepthUv = clamp(prevUv + jitterCompUv, 0.5 * inv_size, 1.0 - 0.5 * inv_size);
+    float2 prevMvUv = clamp(prevUv, 0.5 * inv_size, 1.0 - 0.5 * inv_size);
+    float2 prevMv = g_Mv_prev.SampleLevel(sClampLinear, prevMvUv, 0.0);
+
+    if (!isSky) {
+      float2 prevDepthPxF = prevDepthUv * dispSize - 0.5;
+      int2 pd0 = int2(floor(prevDepthPxF));
+      float pz00 = g_LinZ_prev.Load(int3(ClampTexCoord(pd0 + int2(0, 0), size), 0));
+      float pz10 = g_LinZ_prev.Load(int3(ClampTexCoord(pd0 + int2(1, 0), size), 0));
+      float pz01 = g_LinZ_prev.Load(int3(ClampTexCoord(pd0 + int2(0, 1), size), 0));
+      float pz11 = g_LinZ_prev.Load(int3(ClampTexCoord(pd0 + int2(1, 1), size), 0));
+      float minRelErr = 10.0;
+      if (pz00 > 0.01) minRelErr = min(minRelErr, abs(linCenter - pz00) / max(min(linCenter, pz00), 0.5));
+      if (pz10 > 0.01) minRelErr = min(minRelErr, abs(linCenter - pz10) / max(min(linCenter, pz10), 0.5));
+      if (pz01 > 0.01) minRelErr = min(minRelErr, abs(linCenter - pz01) / max(min(linCenter, pz01), 0.5));
+      if (pz11 > 0.01) minRelErr = min(minRelErr, abs(linCenter - pz11) / max(min(linCenter, pz11), 0.5));
+      if (minRelErr < 9.5) {
+        float lo = (isDynamic > 0.5) ? 0.09 : 0.06;
+        float hi = (isDynamic > 0.5) ? 0.28 : 0.22;
+        float depthDisocc = smoothstep(lo, hi, minRelErr);
+        disocc = max(disocc, depthDisocc);
+      }
+    }
+
+    float2 dPx = (surfMv - prevMv) * dispSize;
+    float vCurLen = length(surfMv * dispSize);
+    float vPrevLen = length(prevMv * dispSize);
+    float oppDot = (vCurLen > 1.0 && vPrevLen > 1.0)
+                       ? (dot(surfMv, prevMv) / max(length(surfMv) * length(prevMv), 1e-6))
+                       : 1.0;
+    float jumpPx = length(dPx);
+    float jumpBase = (isDynamic > 0.5) ? 9.0 : 6.0;
+    float abruptJump =
+        saturate((jumpPx - max(jumpBase, 0.85 * max(vCurLen, vPrevLen))) /
+                 max(8.0, 0.75 * max(vCurLen, vPrevLen)));
+    float dirFlip = saturate((-oppDot - 0.15) * 1.5) * saturate((vCurLen - 1.5) * 0.5);
+    float flowDisocc = max(abruptJump * ((isDynamic > 0.5) ? 0.45 : 0.65),
+                           dirFlip * ((isDynamic > 0.5) ? 0.60 : 0.85));
+    disocc = max(disocc, flowDisocc);
+  }
+
+  float vfxReactive = 0.0;
+  if (hasPreVfx && !isSky && vfx_reactive_strength > 0.001) {
+    float3 postRgb = SafeColor(g_SceneColor.Load(int3(px, 0)).rgb);
+    float3 preRgb = SafeColor(g_PreVfxColor.Load(int3(px, 0)).rgb);
+    float postL = Luma(postRgb);
+    float preL = Luma(preRgb);
+    float additiveExcess = postL - max(preL * 2.2, 0.20) - 0.15;
+    float spikeReactive = saturate(additiveExcess * 1.5);
+    float diffReactive = saturate((abs(postL - preL) / max(preL, 0.08) - 0.25) * 0.85);
+    vfxReactive = saturate(max(spikeReactive, diffReactive * 0.75) * vfx_reactive_strength);
+  }
+
+  float mvMagNorm = saturate(length(surfMv * dispSize) * 0.05);
+  g_DualAux[px] = float4(vfxReactive, saturate(disocc), isDynamic, mvMagNorm);
+  g_Mv_curr[px] = surfMv;
+  g_LinZ_curr[px] = min(linCenter, 65000.0);
+  g_RawDepthOut[px] = saturate(isfinite(rawCenter) ? rawCenter : (isReversed ? 0.0 : 1.0));
+    }
+}
+
+// ============================================================================
+// Pass 6: RUBICON-SR / AA Temporal Resolve (Catmull-Rom + Lanczos2 + HUD Delta)
+// ============================================================================
+pass RubiconAaResolve : compute(8, 8, 1) {
+    cbuf(AcfaRubiconAaResolveConstants);
+    reads(g_SceneColor, g_Mv[curr], g_Hist[prev], g_DualAux, g_HudCompositeSrc);
+    writes(g_Hist[curr], g_OutColor);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_rubicon_aa_resolve_cs");
+    bytecode_sym("kAcfaRubiconAaResolveCS");
+    bytecode_file("acfa_rubicon_aa_resolve_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagResetHistory = (1u << 0);
+static const uint kFlagInputIsSrgb = (1u << 1);
+static const uint kFlagHasHudComposite = (1u << 2);
+static const uint kFlagSpatialOnlyFallback = (1u << 3);
+
+float Luma(float3 c) {
+  return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SafeHdr(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return clamp(c, 0.0, 65000.0);
+}
+
+float3 SrgbToLinear(float3 s) {
+  float3 c = saturate(s);
+  float3 lo = c * (1.0 / 12.92);
+  float3 hi = pow(max((c + 0.055) * (1.0 / 1.055), 0.0), 2.4);
+  return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 LinearToSrgb(float3 l) {
+  float3 c = saturate(l);
+  float3 lo = c * 12.92;
+  float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+  return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 HdrToPerceptual(float3 rgb) {
+  float3 c = SafeHdr(rgb);
+  float l = Luma(c);
+  float scale = log2(1.0 + l) / max(l, 1e-5);
+  return c * scale;
+}
+
+float3 PerceptualToHdr(float3 p) {
+  float3 c = max(p, 0.0);
+  float l = Luma(c);
+  float targetL = exp2(min(l, 15.9)) - 1.0;
+  float scale = targetL / max(l, 1e-5);
+  return clamp(c * scale, 0.0, 65000.0);
+}
+
+float3 RgbToYCoCg(float3 rgb) {
+  float Y = 0.25 * rgb.r + 0.50 * rgb.g + 0.25 * rgb.b;
+  float Co = 0.50 * rgb.r - 0.50 * rgb.b;
+  float Cg = -0.25 * rgb.r + 0.50 * rgb.g - 0.25 * rgb.b;
+  return float3(Y, Co, Cg);
+}
+
+float3 YCoCgToRgb(float3 ycc) {
+  float t = ycc.x - ycc.z;
+  return float3(t + ycc.y, ycc.x + ycc.z, t - ycc.y);
+}
+
+float3 InputToLogYCoCg(float3 raw, bool isSrgb) {
+  float3 lin = isSrgb ? SrgbToLinear(raw) : SafeHdr(raw);
+  return RgbToYCoCg(HdrToPerceptual(lin));
+}
+
+float3 LogYCoCgToOutput(float3 ycc, bool isSrgb) {
+  float3 lin = PerceptualToHdr(max(YCoCgToRgb(ycc), 0.0));
+  return isSrgb ? LinearToSrgb(lin) : lin;
+}
+
+int2 ClampInPx(int2 p, int2 maxInPx) {
+  return clamp(p, int2(0, 0), maxInPx);
+}
+
+float LanczosWeight1D(float x) {
+  float ax = abs(x);
+  float w = 0.0;
+  if (ax < 1e-4) {
+    w = 1.0;
+  } else if (ax < 2.0) {
+    float piX = 3.14159265 * ax;
+    float s1 = sin(piX) / piX;
+    float s2 = sin(piX * 0.5) / (piX * 0.5);
+    w = s1 * s2;
+  }
+  return w;
+}
+
+float4 SampleHistoryCatmullRom(Texture2D<float4> tex, float2 uv, float2 texSize,
+                               float2 invTexSize, float sharp) {
+  float2 samplePos = uv * texSize;
+  float2 tc1 = floor(samplePos - 0.5) + 0.5;
+  float2 f = samplePos - tc1;
+  float2 f2 = f * f;
+  float2 f3 = f2 * f;
+  float2 w0 = f2 - 0.5 * (f3 + f);
+  float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+  float2 w3 = 0.5 * (f3 - f2);
+  float2 w2 = 1.0 - w0 - w1 - w3;
+  float2 s0 = w0 * sharp;
+  float2 s3 = w3 * sharp;
+  float2 s1 = w1 + (w0 - s0);
+  float2 s2 = w2 + (w3 - s3);
+  float2 w12 = s1 + s2;
+  float2 tc0 = (tc1 - 1.0) * invTexSize;
+  float2 tc3 = (tc1 + 2.0) * invTexSize;
+  float2 tc12 = (tc1 + s2 / max(w12, 1e-5)) * invTexSize;
+  float2 maxUv = (texSize - 0.5) * invTexSize;
+  tc0 = clamp(tc0, 0.5 * invTexSize, maxUv);
+  tc12 = clamp(tc12, 0.5 * invTexSize, maxUv);
+  tc3 = clamp(tc3, 0.5 * invTexSize, maxUv);
+
+  float4 result = float4(0.0, 0.0, 0.0, 0.0);
+  float wSum = 0.0;
+  float wt;
+  wt = w12.x * s0.y;  result += tex.SampleLevel(sClampLinear, float2(tc12.x, tc0.y), 0.0) * wt;  wSum += wt;
+  wt = s0.x * w12.y;  result += tex.SampleLevel(sClampLinear, float2(tc0.x, tc12.y), 0.0) * wt;  wSum += wt;
+  wt = w12.x * w12.y; result += tex.SampleLevel(sClampLinear, float2(tc12.x, tc12.y), 0.0) * wt; wSum += wt;
+  wt = s3.x * w12.y;  result += tex.SampleLevel(sClampLinear, float2(tc3.x, tc12.y), 0.0) * wt;  wSum += wt;
+  wt = w12.x * s3.y;  result += tex.SampleLevel(sClampLinear, float2(tc12.x, tc3.y), 0.0) * wt;  wSum += wt;
+  return result / max(wSum, 1e-5);
+}
+
+float3 ClipTowardCentre(float3 hist, float3 boxMin, float3 boxMax, float3 centre) {
+  float3 target = clamp(centre, boxMin, boxMax);
+  float3 d = hist - target;
+  float3 safeD = float3((abs(d.x) > 1e-6) ? d.x : 1e-6,
+                        (abs(d.y) > 1e-6) ? d.y : 1e-6,
+                        (abs(d.z) > 1e-6) ? d.z : 1e-6);
+  float3 tMax = (boxMax - target) / safeD;
+  float3 tMin = (boxMin - target) / safeD;
+  float3 tHit = float3(
+      (d.x > 1e-6) ? tMax.x : ((d.x < -1e-6) ? tMin.x : 1.0),
+      (d.y > 1e-6) ? tMax.y : ((d.y < -1e-6) ? tMin.y : 1.0),
+      (d.z > 1e-6) ? tMax.z : ((d.z < -1e-6) ? tMin.z : 1.0));
+  float t = saturate(min(tHit.x, min(tHit.y, tHit.z)));
+  return clamp(target + d * t, boxMin, boxMax);
+}
+
+float3 SampleHudCrisp(Texture2D<float4> tex, float2 uv, int2 maxInPx) {
+  float2 fInSize = float2(in_size);
+  float2 inCoord = uv * fInSize - 0.5;
+  int2 base = int2(floor(inCoord));
+  float2 fracC = inCoord - float2(base);
+  float3 c00 = tex.Load(int3(ClampInPx(base + int2(0, 0), maxInPx), 0)).rgb;
+  float3 c10 = tex.Load(int3(ClampInPx(base + int2(1, 0), maxInPx), 0)).rgb;
+  float3 c01 = tex.Load(int3(ClampInPx(base + int2(0, 1), maxInPx), 0)).rgb;
+  float3 c11 = tex.Load(int3(ClampInPx(base + int2(1, 1), maxInPx), 0)).rgb;
+  float3 cMin = min(min(c00, c10), min(c01, c11));
+  float3 cMax = max(max(c00, c10), max(c01, c11));
+  float3 bil = lerp(lerp(c00, c10, fracC.x), lerp(c01, c11, fracC.x), fracC.y);
+  float3 sharp = clamp(tex.SampleLevel(sClampLinear, uv, 0.0).rgb, cMin, cMax);
+  return lerp(bil, sharp, 0.5);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= out_size.x || dispatch_id.y >= out_size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  int2 maxInPx = int2((int)max(1u, in_size.x) - 1, (int)max(1u, in_size.y) - 1);
+  float2 outUv = (float2(dispatch_id.xy) + 0.5) * inv_out_size;
+  bool isSrgb = (flags & kFlagInputIsSrgb) != 0u;
+  bool resetHist = (flags & kFlagResetHistory) != 0u;
+  bool hasHud = (flags & kFlagHasHudComposite) != 0u;
+  bool spatialOnly = (flags & kFlagSpatialOnlyFallback) != 0u;
+
+  float2 inCoord = outUv * float2(in_size) - 0.5;
+  int2 basePx = ClampInPx(int2(floor(inCoord + 0.5)), maxInPx);
+
+  if ((debug_view == 13u || debug_view == 26u) && outUv.x < split_pos) {
+    float4 rawOut = hasHud
+                        ? float4(SampleHudCrisp(g_HudCompositeSrc, outUv, maxInPx), 1.0)
+                        : g_SceneColor.SampleLevel(sClampLinear, outUv, 0.0);
+    g_OutColor[px] = rawOut;
+    float3 rawYcc = InputToLogYCoCg(rawOut.rgb, isSrgb);
+    g_Hist_curr[px] = float4(rawYcc, 0.25);
+    return;
+  }
+
+  float3 s[9];
+  float3 reconSum = float3(0.0, 0.0, 0.0);
+  float reconWSum = 0.0;
+  float srcAlpha = 1.0;
+  int k = 0;
+  float3 bMin = float3(0.0, 0.0, 0.0);
+  float3 bMax = float3(0.0, 0.0, 0.0);
+
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      int2 sp = ClampInPx(basePx + int2(dx, dy), maxInPx);
+      float4 cRaw = g_SceneColor.Load(int3(sp, 0));
+      float3 ycc = InputToLogYCoCg(cRaw.rgb, isSrgb);
+      s[k] = ycc;
+      if (dx == 0 && dy == 0) {
+        srcAlpha = cRaw.a;
+        bMin = ycc;
+        bMax = ycc;
+      } else {
+        bMin = min(bMin, ycc);
+        bMax = max(bMax, ycc);
+      }
+      float2 samplePos = float2(sp) - jitter_px;
+      float2 delta = inCoord - samplePos;
+      float w = LanczosWeight1D(delta.x) * LanczosWeight1D(delta.y);
+      reconSum += ycc * w;
+      reconWSum += w;
+      k++;
+    }
+  }
+
+  float3 curCenter = s[4];
+  float3 curRecon = (abs(reconWSum) > 1e-4) ? clamp(reconSum / reconWSum, bMin, bMax) : curCenter;
+
+  if (spatialOnly || resetHist) {
+    float3 outRgb = LogYCoCgToOutput(curRecon, isSrgb);
+    if (hasHud && spatialOnly) {
+      outRgb = SampleHudCrisp(g_HudCompositeSrc, outUv, maxInPx);
+    }
+    g_Hist_curr[px] = float4(curRecon, 0.25);
+    g_OutColor[px] = float4(outRgb, srcAlpha);
+    return;
+  }
+
+  float3 sum1 = float3(0.0, 0.0, 0.0);
+  float3 sum2 = float3(0.0, 0.0, 0.0);
+  [unroll]
+  for (int n = 0; n < 9; ++n) {
+    sum1 += s[n];
+    sum2 += s[n] * s[n];
+  }
+  float3 crossMin = min(s[4], min(min(s[1], s[3]), min(s[5], s[7])));
+  float3 crossMax = max(s[4], max(max(s[1], s[3]), max(s[5], s[7])));
+  float3 boxMin = 0.5 * (bMin + crossMin);
+  float3 boxMax = 0.5 * (bMax + crossMax);
+
+  float3 m1 = sum1 * (1.0 / 9.0);
+  float3 var = max(sum2 * (1.0 / 9.0) - m1 * m1, 0.0);
+  float3 sigma = sqrt(var);
+
+  float2 surfMv = g_Mv_curr.Load(int3(basePx, 0));
+  float4 aux = g_DualAux.Load(int3(basePx, 0));
+  float vfxReactive = aux.r;
+  float disocc = saturate(aux.g);
+  float isDynamic = aux.b;
+
+  float2 prevOutUv = outUv - surfMv;
+  if (prevOutUv.x < 0.0 || prevOutUv.x > 1.0 || prevOutUv.y < 0.0 || prevOutUv.y > 1.0) {
+    disocc = 1.0;
+  }
+
+  float mvLenOutPx = length(surfMv * float2(out_size));
+  float2 clampedPrevUv = clamp(prevOutUv, 0.5 * inv_out_size, 1.0 - 0.5 * inv_out_size);
+
+  float4 histRaw = (mvLenOutPx < 0.05 && upscale_ratio <= 1.01)
+                       ? g_Hist_prev.SampleLevel(sClampLinear, clampedPrevUv, 0.0)
+                       : SampleHistoryCatmullRom(g_Hist_prev, clampedPrevUv, float2(out_size),
+                                                 inv_out_size, sharpness);
+  float3 histYcc = histRaw.rgb;
+
+  float thinLock = saturate(histRaw.a);
+  float motionTighten = lerp(1.0, 0.65, saturate(mvLenOutPx * 0.14));
+  float staticTrust = lerp(1.15, 1.0, saturate(mvLenOutPx * 0.5));
+  float reactTighten = lerp(1.0, 0.72, saturate(vfxReactive));
+  float dynTighten = lerp(1.0, 0.85, saturate(isDynamic));
+  float effGamma =
+      clamp_gamma * motionTighten * staticTrust * reactTighten * dynTighten * lerp(1.0, 1.15, thinLock);
+  float3 varMin = m1 - sigma * effGamma;
+  float3 varMax = m1 + sigma * effGamma;
+  float3 clampMin = min(max(boxMin, varMin), min(curRecon, curCenter));
+  float3 clampMax = max(min(boxMax, varMax), max(curRecon, curCenter));
+  float3 histRect = ClipTowardCentre(histYcc, clampMin, clampMax, curRecon);
+
+  float2 nearestDelta = inCoord - (float2(basePx) - jitter_px);
+  float minDistSq = dot(nearestDelta, nearestDelta);
+  float subpixelHit = exp(-minDistSq * (2.0 * max(upscale_ratio, 1.0)));
+
+  float3 curFallback = curRecon;
+  if (disocc > 0.95) {
+    float2 unjitUv = clamp(outUv + jitter_px * inv_in_size, 0.5 * inv_in_size, 1.0 - 0.5 * inv_in_size);
+    float3 unjitYcc = InputToLogYCoCg(g_SceneColor.SampleLevel(sClampLinear, unjitUv, 0.0).rgb, isSrgb);
+    curFallback = ClipTowardCentre(unjitYcc, boxMin, boxMax, curRecon);
+  }
+
+  float rawAlpha = (upscale_ratio > 1.05)
+                       ? clamp(dt_alpha * lerp(0.35, 1.35, subpixelHit) + vfxReactive * 0.65, 0.03, 0.90)
+                       : clamp(dt_alpha + vfxReactive * 0.65, 0.03, 0.85);
+  float wCur = rawAlpha / (1.0 + curFallback.x * 0.75);
+  float wHist = (1.0 - rawAlpha) / (1.0 + histRect.x * 0.75);
+  float alpha = saturate(wCur / max(wCur + wHist, 1e-5));
+  alpha = lerp(alpha, 1.0, disocc);
+
+  float3 outHistYcc = lerp(histRect, curFallback, alpha);
+  outHistYcc.x = max(outHistYcc.x, 0.0);
+
+  float phaseConf = saturate(lerp(histRaw.a + 0.125, 0.25, disocc));
+  g_Hist_curr[px] = float4(outHistYcc, phaseConf);
+
+  float gx = (s[2].x + 2.0 * s[5].x + s[8].x) - (s[0].x + 2.0 * s[3].x + s[6].x);
+  float gy = (s[6].x + 2.0 * s[7].x + s[8].x) - (s[0].x + 2.0 * s[1].x + s[2].x);
+  float gSq = gx * gx + gy * gy;
+  float invG = rsqrt(max(gSq, 1e-6));
+  float gradMag = gSq * invG;
+  float2 edgeDir = float2(-gy * invG, gx * invG);
+  float3 tangAvg = (abs(edgeDir.x) > abs(edgeDir.y)) ? (0.5 * (s[3] + s[5])) : (0.5 * (s[1] + s[7]));
+  float edgeW = saturate(gradMag * 3.0);
+  float3 outDispYcc = outHistYcc;
+  if (sharpness > 0.001) {
+    float3 detail = outHistYcc - m1;
+    outDispYcc = outHistYcc + detail * (sharpness * 0.35 * (1.0 - edgeW * 0.45));
+    outDispYcc = lerp(outDispYcc, tangAvg, edgeW * sharpness * 0.10);
+    outDispYcc = clamp(outDispYcc, bMin, bMax);
+    outDispYcc.x = max(outDispYcc.x, 0.0);
+  }
+
+  float3 outRgb = LogYCoCgToOutput(outDispYcc, isSrgb);
+
+  if (hasHud) {
+    float3 preHudCrisp = SampleHudCrisp(g_SceneColor, outUv, maxInPx);
+    float3 swapCrisp = SampleHudCrisp(g_HudCompositeSrc, outUv, maxInPx);
+    float3 hudDiff = abs(swapCrisp - preHudCrisp);
+    float maxDiff = max(hudDiff.r, max(hudDiff.g, hudDiff.b));
+    float hudMask = smoothstep(0.008, 0.035, maxDiff);
+    outRgb = lerp(outRgb, swapCrisp, hudMask);
+  }
+
+  g_OutColor[px] = float4(outRgb, srcAlpha);
+    }
+}
+
+// ============================================================================
+// Pass 7: DLSS / FSR / XeSS HUD Delta Composite & 1:1 Native AA Alpha Preserve
+// ============================================================================
+pass DlssHudComposite : compute(8, 8, 1) {
+    cbuf(AcfaDlssHudCompositeConstants);
+    reads(g_DlssColor, g_PreHudSwap, g_FullSwapWithHud);
+    writes(g_OutColor);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_dlss_hud_composite_cs");
+    bytecode_sym("kAcfaDlssHudCompositeCS");
+    bytecode_file("acfa_dlss_hud_composite_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagHasDlss = (1u << 0);
+static const uint kFlagHasHud = (1u << 1);
+static const uint kFlagCopy1to1 = (1u << 2);
+
+float3 SampleHudCrisp(Texture2D<float4> tex, float2 uv) {
+  return tex.SampleLevel(sClampLinear, uv, 0.0).rgb;
+}
+
+float3 SafeSanitize(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return max(c, 0.0);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= out_size.x || dispatch_id.y >= out_size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 outUv = (float2(dispatch_id.xy) + 0.5) * inv_out_size;
+  if ((flags & kFlagCopy1to1) != 0u) {
+    bool hasRef = (flags & kFlagHasHud) != 0u;
+    bool useRawLeft = (debug_view == 26u && hasRef && outUv.x < split_pos);
+    float4 c = useRawLeft ? g_PreHudSwap.Load(int3(px, 0)) : g_DlssColor.Load(int3(px, 0));
+    if (hasRef && !useRawLeft) {
+      c.a = g_PreHudSwap.Load(int3(px, 0)).a;
+    }
+    c.rgb = SafeSanitize(c.rgb);
+    g_OutColor[px] = c;
+    return;
+  }
+
+  bool hasDlss = (flags & kFlagHasDlss) != 0u;
+  bool hasHud = (flags & kFlagHasHud) != 0u;
+
+  if ((debug_view == 13u || debug_view == 26u) && outUv.x < split_pos) {
+    float3 rawRgb = SampleHudCrisp(g_FullSwapWithHud, outUv);
+    g_OutColor[px] = float4(saturate(rawRgb), 1.0);
+    return;
+  }
+
+  if (!hasDlss) {
+    float3 spatialRgb = SampleHudCrisp(g_FullSwapWithHud, outUv);
+    g_OutColor[px] = float4(saturate(spatialRgb), 1.0);
+    return;
+  }
+
+  float3 outRgb = saturate(SafeSanitize(g_DlssColor.Load(int3(px, 0)).rgb));
+  if (hasHud) {
+    float3 preHudCrisp = SampleHudCrisp(g_PreHudSwap, outUv);
+    float3 swapCrisp = SampleHudCrisp(g_FullSwapWithHud, outUv);
+    float3 hudDiff = abs(swapCrisp - preHudCrisp);
+    float maxDiff = max(hudDiff.r, max(hudDiff.g, hudDiff.b));
+    float hudMask = smoothstep(0.008, 0.035, maxDiff);
+    outRgb = lerp(outRgb, swapCrisp, hudMask);
+  }
+
+  g_OutColor[px] = float4(saturate(outRgb), 1.0);
+    }
+}
+
+schedule Main {
+    run SmaaEdges;
+    run SmaaWeightsHigh;
+    run SmaaBlend;
+    run RubiconAaPrep;
+    run RubiconAaResolve;
+}

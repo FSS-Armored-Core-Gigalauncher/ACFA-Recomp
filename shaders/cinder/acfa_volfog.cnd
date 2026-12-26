@@ -1,0 +1,984 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Volumetric Fog Raymarch, Denoise & Composite
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: VolFogInject -> VolFogIntegrate -> VolFogComposite
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_volfog.gen.hpp
+//       (AcfaVolFogRaymarchConstants 640B, AcfaVolFogDenoiseConstants 96B,
+//        AcfaVolFogCompositeConstants 64B + static_asserts + rotating banks + barriers)
+//     - shaders/bytecode/d3d12_5_1/acfa_volfog_{inject,integrate,composite}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaVolFog
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+static const float kVolFogLog2E = 1.44269504;
+
+int2 VfClampTexCoord(int2 px, uint2 texSize) {
+  int2 maxCoord = int2(int(max(1u, texSize.x) - 1u), int(max(1u, texSize.y) - 1u));
+  return clamp(px, int2(0, 0), maxCoord);
+}
+
+float4 VfSanitizeFloat4(float4 v) {
+  uint4 bits = asuint(v);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) v.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) v.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) v.z = 0.0;
+  if ((bits.w & 0x7F800000u) == 0x7F800000u) v.w = 0.0;
+  return clamp(v, float4(0.0, 0.0, 0.0, 0.0), float4(100.0, 100.0, 100.0, 1.0));
+}
+}
+
+tunables {
+    density           : f32 = 0.006 range(0.0..0.1)  ini("ACFA_VOLFOG", "Density")         ui("VolFog Density");
+    sun_intensity     : f32 = 1.60  range(0.0..8.0)  ini("ACFA_VOLFOG", "SunIntensity")    ui("VolFog Sun Intensity");
+    anisotropy        : f32 = 0.72  range(0.0..0.88) ini("ACFA_VOLFOG", "Anisotropy")      ui("VolFog Anisotropy");
+    ambient_intensity : f32 = 0.45  range(0.0..4.0)  ini("ACFA_VOLFOG", "AmbientIntensity") ui("VolFog Ambient");
+    temporal_blend    : f32 = 0.88  range(0.0..0.95) ini("ACFA_VOLFOG", "TemporalBlend")   ui("VolFog Temporal Blend");
+    sky_strength      : f32 = 0.50  range(0.0..2.0)  ini("ACFA_VOLFOG", "SkyStrength")     ui("VolFog Sky Strength");
+}
+
+cbuffer AcfaVolFogRaymarchConstants layout(cbuffer16) {
+    half_size           : u32x2;
+    depth_size          : u32x2;
+    shadow_size         : u32x2;
+    color_size          : u32x2;
+    steps               : u32;
+    frame_index         : u32;
+    depth_near          : f32;
+    depth_far           : f32;
+    vol_near            : f32;
+    vol_far             : f32;
+    density             : f32 = tunables.density;
+    sun_intensity       : f32 = tunables.sun_intensity;
+    anisotropy          : f32 = tunables.anisotropy;
+    ambient_intensity   : f32 = tunables.ambient_intensity;
+    extinction_scale    : f32;
+    height_falloff      : f32;
+    height_offset       : f32;
+    noise_strength      : f32;
+    shadow_bias         : f32;
+    flags               : u32;
+    focus_bias          : f32;
+    ss_strength         : f32;
+    sun_forward         : f32;
+    inv_fx              : f32;
+    sun_clip_dir        : f32x4;
+    sun_dir_view_inv_fy : f32x4;
+    cam_pos_world       : f32x4;
+    sun_dir_world       : f32x4;
+    sun_color_rgb       : f32x4;
+    sky_ambient_rgb     : f32x4;
+    ground_ambient_rgb  : f32x4;
+    inv_view_proj       : f32x4x4;
+    csm_rows            : f32x4[16];
+    csm_splits          : f32x4;
+    csm_rects           : f32x4[4];
+    csm_fade            : f32x4;
+}
+
+cbuffer AcfaVolFogDenoiseConstants layout(cbuffer16) {
+    half_size        : u32x2;
+    depth_near       : f32;
+    depth_far        : f32;
+    temporal_blend   : f32 = tunables.temporal_blend;
+    flags            : u32;
+    pad0             : u32;
+    pad1             : u32;
+    cur_to_prev_clip : f32x4x4;
+}
+
+cbuffer AcfaVolFogCompositeConstants layout(cbuffer16) {
+    output_size    : u32x2;
+    depth_size     : u32x2;
+    half_size      : u32x2;
+    depth_near     : f32;
+    depth_far      : f32;
+    sky_strength   : f32 = tunables.sky_strength;
+    debug_view     : u32;
+    split_pos      : f32;
+    flags          : u32;
+    max_brightness : f32;
+    pad0           : f32;
+    pad1           : f32;
+    pad2           : f32;
+}
+
+resources {
+    import g_LinearZ     : Tex2D<R32F, Depth<LinearZ>>  state(SRV, restore: SRV);
+    import g_ShadowAtlas : Tex2D<R32F>                  state(SRV, restore: SRV);
+    import g_SceneColor  : Tex2D<RGBA16F>               state(SRV, restore: SRV);
+    import g_SceneDepth  : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_Output      : Tex2D<RGBA16F>               state(UAV, restore: SRV, allow_uav);
+
+    frame_local g_RawOut : Tex2D<RGBA16F> size(Viewport / 2);
+
+    persistent(key: Viewport, retire: 3, banks: 8) g_HalfDepth[2] : Tex2D<R32F>    size(Viewport / 2);
+    persistent(key: Viewport, retire: 3, banks: 8) g_Hist[2]      : Tex2D<RGBA16F> size(Viewport / 2);
+}
+
+// ============================================================================
+// Pass 1: Half-Res CSM + Screen-Space Volumetric Raymarch
+// ============================================================================
+pass VolFogInject : compute(8, 8, 1) {
+    cbuf(AcfaVolFogRaymarchConstants);
+    reads(g_LinearZ, g_ShadowAtlas, g_SceneColor);
+    writes(g_RawOut, g_HalfDepth[curr]);
+    samplers(sClampPoint @s1);
+    cmp_samplers(sShadowCmp @s0);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_volfog_inject_cs");
+    bytecode_sym("kAcfaVolFogInjectCS");
+    bytecode_file("acfa_volfog_inject_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasShadowAtlas = (1u << 1);
+static const uint kFlagCheckerboard = (1u << 2);
+
+static const float kPi = 3.14159265;
+static const float kLog2E = 1.44269504;
+static const float kUncoveredSunVis = 0.0;
+
+float Ign(float2 px, uint frameIdx) {
+  float f = float(frameIdx & 15u);
+  return frac(52.9829189 * frac(dot(px + 5.588238 * f, float2(0.06711056, 0.00583715))));
+}
+
+float RawDepthFromLinear(float linZ, bool isReversed) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float invZ = (depth_near * depth_far) / max(linZ, 1e-4);
+  float raw = isReversed ? ((invZ - depth_near) / span) : ((depth_far - invZ) / span);
+  return saturate(raw);
+}
+
+// Normalized HG where isotropic (g=0) equals 1.0
+float HgNorm(float cosTheta, float g) {
+  float g2 = g * g;
+  float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+  return (1.0 - g2) / (denom * sqrt(denom));
+}
+
+float ShaftPhase(float cosTheta, float aniso) {
+  float g1 = clamp(aniso, 0.0, 0.88);
+  float g2 = g1 * 0.35;
+  return 0.35 * min(HgNorm(cosTheta, g1), 6.0) +
+         0.40 * HgNorm(cosTheta, g2) +
+         0.25;
+}
+
+float Hash31(float3 p) {
+  float3 q = frac(p * float3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yxz + 33.33);
+  return frac((q.x + q.y) * q.z);
+}
+
+float ValueNoise3D(float3 p) {
+  float3 i = floor(p);
+  float3 f = p - i;
+  float3 u = f * f * (3.0 - 2.0 * f);
+
+  float n000 = Hash31(i + float3(0.0, 0.0, 0.0));
+  float n100 = Hash31(i + float3(1.0, 0.0, 0.0));
+  float n010 = Hash31(i + float3(0.0, 1.0, 0.0));
+  float n110 = Hash31(i + float3(1.0, 1.0, 0.0));
+  float n001 = Hash31(i + float3(0.0, 0.0, 1.0));
+  float n101 = Hash31(i + float3(1.0, 0.0, 1.0));
+  float n011 = Hash31(i + float3(0.0, 1.0, 1.0));
+  float n111 = Hash31(i + float3(1.0, 1.0, 1.0));
+
+  float nx00 = lerp(n000, n100, u.x);
+  float nx10 = lerp(n010, n110, u.x);
+  float nx01 = lerp(n001, n101, u.x);
+  float nx11 = lerp(n011, n111, u.x);
+
+  float nxy0 = lerp(nx00, nx10, u.y);
+  float nxy1 = lerp(nx01, nx11, u.y);
+
+  return lerp(nxy0, nxy1, u.z);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  if (depth_size.x == 0u || depth_size.y == 0u) {
+    g_RawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    g_HalfDepth_curr[dispatch_id.xy] = -vol_far;
+    return;
+  }
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool hasShadow = (flags & kFlagHasShadowAtlas) != 0u && shadow_size.x > 0u && shadow_size.y > 0u;
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(half_size), float2(1.0, 1.0));
+  int2 depthPx = VfClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZRaw = g_LinearZ.Load(int3(depthPx, 0));
+  bool isSky = (linZRaw >= 64000.0);
+  float linZ = isSky ? vol_far : linZRaw;
+
+  // Negative sign encodes sky pixels in the half-res depth buffer for bilateral edge stopping.
+  g_HalfDepth_curr[dispatch_id.xy] = isSky ? -vol_far : linZ;
+
+  uint diagMode = (flags >> 8u) & 0xFFu;
+  if (diagMode == 0u && ((flags & kFlagCheckerboard) != 0u) &&
+      (((dispatch_id.x ^ dispatch_id.y ^ frame_index) & 1u) != 0u)) {
+    // Unambiguous sentinel for skipped checkerboard pixel; volfog_integrate fills from history/neighbors.
+    g_RawOut[dispatch_id.xy] = float4(-1.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float tStart = vol_near;
+  float tEnd = isSky ? vol_far : min(linZ, vol_far);
+  if (tEnd <= tStart + 0.01) {
+    g_RawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  // Reconstruct exact world ray at a safe mid-range reference depth.
+  float zRef = clamp(10.0, depth_near * 2.0, max(depth_near * 2.0, depth_far * 0.25));
+  float rawZRef = RawDepthFromLinear(zRef, isReversed);
+  float4 clipRef = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawZRef, 1.0);
+  float4 worldRefH = mul(inv_view_proj, clipRef);
+  if (abs(worldRefH.w) <= 1e-6) {
+    g_RawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float3 camPos = cam_pos_world.xyz;
+  float3 rayPerMeterZ = (worldRefH.xyz / worldRefH.w - camPos) / max(zRef, 1e-4);
+  float rayLenPerMeterZ = max(length(rayPerMeterZ), 1e-6);
+  float3 rayDirWorld = rayPerMeterZ / rayLenPerMeterZ;
+
+  if (diagMode == 5u) {
+    float3 worldHit = camPos + rayPerMeterZ * linZ;
+    g_RawOut[dispatch_id.xy] = isSky ? float4(0.05, 0.10, 0.25, 1.0)
+                                     : float4(frac(worldHit * 0.05), 1.0);
+    return;
+  }
+
+  // Hoist all 4 CSM cascade linear equations outside the raymarch loop:
+  // proj(camPos + rayPerMeterZ * t) = csmBase[c] + csmStep[c] * t
+  float4 camH = float4(camPos, 1.0);
+  float4 csmBaseX[4];
+  float4 csmStepX[4];
+  float4 c0Base = float4(dot(csm_rows[0], camH), dot(csm_rows[1], camH),
+                         dot(csm_rows[2], camH), dot(csm_rows[3], camH));
+  float4 c0Step = float4(dot(csm_rows[0].xyz, rayPerMeterZ), dot(csm_rows[1].xyz, rayPerMeterZ),
+                         dot(csm_rows[2].xyz, rayPerMeterZ), dot(csm_rows[3].xyz, rayPerMeterZ));
+  float4 c1Base = float4(dot(csm_rows[4], camH), dot(csm_rows[5], camH),
+                         dot(csm_rows[6], camH), dot(csm_rows[7], camH));
+  float4 c1Step = float4(dot(csm_rows[4].xyz, rayPerMeterZ), dot(csm_rows[5].xyz, rayPerMeterZ),
+                         dot(csm_rows[6].xyz, rayPerMeterZ), dot(csm_rows[7].xyz, rayPerMeterZ));
+  float4 c2Base = float4(dot(csm_rows[8], camH), dot(csm_rows[9], camH),
+                         dot(csm_rows[10], camH), dot(csm_rows[11], camH));
+  float4 c2Step = float4(dot(csm_rows[8].xyz, rayPerMeterZ), dot(csm_rows[9].xyz, rayPerMeterZ),
+                         dot(csm_rows[10].xyz, rayPerMeterZ), dot(csm_rows[11].xyz, rayPerMeterZ));
+  float4 c3Base = float4(dot(csm_rows[12], camH), dot(csm_rows[13], camH),
+                         dot(csm_rows[14], camH), dot(csm_rows[15], camH));
+  float4 c3Step = float4(dot(csm_rows[12].xyz, rayPerMeterZ), dot(csm_rows[13].xyz, rayPerMeterZ),
+                         dot(csm_rows[14].xyz, rayPerMeterZ), dot(csm_rows[15].xyz, rayPerMeterZ));
+  csmBaseX[0] = c0Base; csmBaseX[1] = c1Base; csmBaseX[2] = c2Base; csmBaseX[3] = c3Base;
+  csmStepX[0] = c0Step; csmStepX[1] = c1Step; csmStepX[2] = c2Step; csmStepX[3] = c3Step;
+
+  float2 invAtlas = 1.0 / max(float2(shadow_size), float2(1.0, 1.0));
+  float2 inset = invAtlas * 1.5;
+
+  if (diagMode == 1u) {
+    if (!hasShadow) {
+      g_RawOut[dispatch_id.xy] = float4(0.95, 0.05, 0.95, 1.0);
+      return;
+    }
+    float tEval = isSky ? min(vol_far * 0.35, 150.0) : min(linZ, vol_far);
+    int startEvalC = (tEval > csm_splits.y ? 1 : 0) +
+                     (tEval > csm_splits.z ? 1 : 0) +
+                     (tEval > csm_splits.w ? 1 : 0);
+    startEvalC = clamp(startEvalC, 0, 3);
+    float3 covColor = float3(1.0, 0.05, 0.05);
+    bool covFound = false;
+    [unroll]
+    for (int ci = 0; ci < 4; ++ci) {
+      if (ci >= startEvalC && !covFound) {
+        float4 q = csmBaseX[ci] + csmStepX[ci] * tEval;
+        if (abs(q.w) > 1e-6) {
+          float invW = 1.0 / q.w;
+          float su = q.x * invW;
+          float sv = q.y * invW;
+          float sz = max(q.z * invW, 0.0);
+          float4 rect = csm_rects[ci];
+          if (su >= rect.x + inset.x && su <= rect.z - inset.x &&
+              sv >= rect.y + inset.y && sv <= rect.w - inset.y) {
+            float sampleVis =
+                g_ShadowAtlas.SampleCmpLevelZero(sShadowCmp, float2(su, sv), saturate(sz + max(shadow_bias, 0.0)));
+            sampleVis = smoothstep(0.12, 0.88, sampleVis);
+            float3 baseC = (ci == 0) ? float3(0.15, 0.95, 0.20)
+                         : (ci == 1) ? float3(0.10, 0.85, 0.95)
+                         : (ci == 2) ? float3(0.20, 0.45, 1.00)
+                                     : float3(0.95, 0.85, 0.15);
+            covColor = baseC * (0.40 + 0.60 * sampleVis);
+            covFound = true;
+          }
+        }
+      }
+    }
+    g_RawOut[dispatch_id.xy] = float4(covColor, 1.0);
+    return;
+  }
+
+  float sunLen = max(length(sun_dir_world.xyz), 1e-6);
+  float3 sunDir = sun_dir_world.xyz / sunLen;
+  float cosTheta = dot(rayDirWorld, sunDir);
+  float phase = ShaftPhase(cosTheta, anisotropy);
+
+  float invFx = max(inv_fx, 1e-4);
+  float invFy = max(sun_dir_view_inv_fy.w, 1e-4);
+  float3 sunDirView = sun_dir_view_inv_fy.xyz;
+  float sunDirViewLen = length(sunDirView);
+  bool hasViewSun = (sunDirViewLen > 1e-4);
+  if (hasViewSun) {
+    sunDirView /= sunDirViewLen;
+  }
+  float3 viewRayPerMeterZ = float3((uv.x * 2.0 - 1.0) * invFx, (1.0 - uv.y * 2.0) * invFy, 1.0);
+
+  // Hoist per-cascade sun-axis Z/W derivatives for receiver-distance focus weighting.
+  float2 csmSunZW[4];
+  csmSunZW[0] = float2(dot(csm_rows[2].xyz, sunDir), dot(csm_rows[3].xyz, sunDir));
+  csmSunZW[1] = float2(dot(csm_rows[6].xyz, sunDir), dot(csm_rows[7].xyz, sunDir));
+  csmSunZW[2] = float2(dot(csm_rows[10].xyz, sunDir), dot(csm_rows[11].xyz, sunDir));
+  csmSunZW[3] = float2(dot(csm_rows[14].xyz, sunDir), dot(csm_rows[15].xyz, sunDir));
+
+  float hemiT = saturate(rayDirWorld.y * 0.5 + 0.5);
+  float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, hemiT);
+  float3 sunTerm = sun_color_rgb.rgb * (phase * max(sun_intensity, 0.0));
+  float3 ambTerm = hemiAmb * max(ambient_intensity, 0.0);
+
+  uint nSteps = clamp(steps, 16u, 96u);
+  float invSteps = 1.0 / float(nSteps);
+  float jitter = Ign(float2(dispatch_id.xy), frame_index);
+  float tSpan = tEnd - tStart;
+
+  float3 accumScatter = float3(0.0, 0.0, 0.0);
+  float accumTrans = 1.0;
+  float tPrev = tStart;
+  float extScale = max(extinction_scale, 0.0);
+  float hFall = max(height_falloff, 0.0);
+  float nStr = saturate(noise_strength);
+  float bias = max(shadow_bias, 0.0);
+  float invFadeLen = max(csm_fade.z, 1e-6);
+  float fadeEnd = max(csm_fade.y, csm_splits.w + 50.0);
+  float csmRawVisSum = 0.0;
+  float csmSampleCount = 0.0;
+  float csmPreOccVisSum = 0.0;
+  float ss3dBlockedSum = 0.0;
+
+  [loop]
+  for (uint i = 0u; i < nSteps; ++i) {
+    float uEnd = float(i + 1u) * invSteps;
+    float uMid = (float(i) + jitter) * invSteps;
+    float tNext = tStart + tSpan * lerp(uEnd, uEnd * uEnd, 0.35);
+    float tMid = tStart + tSpan * lerp(uMid, uMid * uMid, 0.35);
+    float ds = max(tNext - tPrev, 0.0) * rayLenPerMeterZ;
+    tPrev = tNext;
+
+    // Hoisted 4-cascade CSM shadow lookup with fallthrough
+    float vis = kUncoveredSunVis;
+    if (hasShadow) {
+      int startC = (tMid > csm_splits.y ? 1 : 0) +
+                   (tMid > csm_splits.z ? 1 : 0) +
+                   (tMid > csm_splits.w ? 1 : 0);
+      startC = clamp(startC, 0, 3);
+      bool found = false;
+
+      [unroll]
+      for (int ci = 0; ci < 4; ++ci) {
+        if (ci >= startC && !found) {
+          float4 q = csmBaseX[ci] + csmStepX[ci] * tMid;
+          if (abs(q.w) > 1e-6) {
+            float invW = 1.0 / q.w;
+            float su = q.x * invW;
+            float sv = q.y * invW;
+            float sz = max(q.z * invW, 0.0);
+            float4 rect = csm_rects[ci];
+            if (su >= rect.x + inset.x && su <= rect.z - inset.x &&
+                sv >= rect.y + inset.y && sv <= rect.w - inset.y) {
+              float sampleVis =
+                  g_ShadowAtlas.SampleCmpLevelZero(sShadowCmp, float2(su, sv), saturate(sz + bias));
+              sampleVis = smoothstep(0.12, 0.88, sampleVis);
+              float zRecv = 0.0;
+              if (sampleVis > 0.005) {
+                zRecv = g_ShadowAtlas.SampleLevel(sClampPoint, float2(su, sv), 0.0);
+                // Empty Cascade 3 pixels (no geometry rasterized) must not leak sunlight indoors.
+                if (ci == 3 && !isSky && zRecv <= 1e-6) {
+                  sampleVis = 0.0;
+                }
+              }
+              float rawVis = sampleVis;
+              float ss3dOcc = 0.0;
+              if (rawVis > 0.005 && hasViewSun) {
+                float3 pView = viewRayPerMeterZ * tMid;
+                float d0 = lerp(2.0, 22.0, frac(jitter + float(i) * 0.6180339));
+                float d1 = lerp(22.0, 95.0, frac(jitter + float(i) * 0.3819660 + 0.5));
+                float3 qv0 = pView + sunDirView * d0;
+                if (qv0.z > depth_near) {
+                  float2 qUv0 = float2((qv0.x / (qv0.z * invFx)) * 0.5 + 0.5,
+                                       0.5 - (qv0.y / (qv0.z * invFy)) * 0.5);
+                  if (qUv0.x >= 0.002 && qUv0.x <= 0.998 && qUv0.y >= 0.002 && qUv0.y <= 0.998) {
+                    int2 qPx0 = VfClampTexCoord(int2(qUv0 * float2(depth_size)), depth_size);
+                    float qLinZ0 = g_LinearZ.Load(int3(qPx0, 0));
+                    if (qLinZ0 < 64000.0) {
+                      float delta0 = qv0.z - qLinZ0;
+                      float thick0 = max(2.5, qv0.z * 0.14);
+                      if (delta0 > 0.35 && delta0 < thick0) {
+                        ss3dOcc = 1.0;
+                      }
+                    }
+                  }
+                }
+                if (ss3dOcc < 0.5) {
+                  float3 qv1 = pView + sunDirView * d1;
+                  if (qv1.z > depth_near) {
+                    float2 qUv1 = float2((qv1.x / (qv1.z * invFx)) * 0.5 + 0.5,
+                                         0.5 - (qv1.y / (qv1.z * invFy)) * 0.5);
+                    if (qUv1.x >= 0.002 && qUv1.x <= 0.998 && qUv1.y >= 0.002 && qUv1.y <= 0.998) {
+                      int2 qPx1 = VfClampTexCoord(int2(qUv1 * float2(depth_size)), depth_size);
+                      float qLinZ1 = g_LinearZ.Load(int3(qPx1, 0));
+                      if (qLinZ1 < 64000.0) {
+                        float delta1 = qv1.z - qLinZ1;
+                        float thick1 = max(2.5, qv1.z * 0.14);
+                        if (delta1 > 0.35 && delta1 < thick1) {
+                          ss3dOcc = 1.0;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              float preOccVis = sampleVis;
+              rawVis *= (1.0 - ss3dOcc);
+              float focusVis = rawVis;
+              if (rawVis > 0.005 && abs(focus_bias) > 0.001) {
+                float dszDm = abs((csmSunZW[ci].x - sz * csmSunZW[ci].y) * invW);
+                float distToLanding = (zRecv > 1e-5)
+                                          ? (max(sz - zRecv, 0.0) / max(dszDm, 1e-5))
+                                          : 260.0;
+                float endpointProx = exp2((-distToLanding / 60.0) * kLog2E);
+                float beamFocusW =
+                    (focus_bias > 0.0)
+                        ? lerp(1.0, pow(saturate(endpointProx), 1.35) * 2.4, saturate(focus_bias))
+                        : lerp(1.0, pow(saturate(1.0 - endpointProx), 1.35) * 2.2,
+                               saturate(-focus_bias));
+                focusVis *= beamFocusW;
+              }
+              vis = focusVis;
+              if (ci == 3) {
+                float2 rectSize = max(rect.zw - rect.xy, float2(1e-4, 1e-4));
+                float2 distEdge =
+                    min(float2(su, sv) - rect.xy, rect.zw - float2(su, sv)) / rectSize;
+                float rectFade = saturate(min(distEdge.x, distEdge.y) * 10.0);
+                float distFade = saturate((fadeEnd - tMid) * invFadeLen);
+                float c3Fade = rectFade * distFade;
+                rawVis = lerp(kUncoveredSunVis, rawVis, c3Fade);
+                vis = lerp(kUncoveredSunVis, focusVis, c3Fade);
+              }
+              csmPreOccVisSum += preOccVis;
+              ss3dBlockedSum += preOccVis * ss3dOcc;
+              csmRawVisSum += rawVis;
+              csmSampleCount += 1.0;
+              found = true;
+            }
+          }
+        }
+      }
+    }
+
+    float3 worldPos = camPos + rayPerMeterZ * tMid;
+    float nearMask = smoothstep(vol_near, vol_near + max(3.0, vol_near * 0.25), tMid);
+    float relH = worldPos.y - (camPos.y + height_offset);
+    float heightFactor = (relH >= 0.0)
+                             ? exp2(-relH * hFall * kLog2E)
+                             : min(1.0 + saturate(-relH * 0.004) * 0.35, 1.35);
+
+    float noiseMod = 1.0;
+    if (nStr > 0.001) {
+      float3 np = worldPos * 0.025;
+      float3 nWrap = np - floor(np / 256.0) * 256.0;
+      float nVal = ValueNoise3D(nWrap);
+      noiseMod = lerp(1.0, lerp(0.55, 1.45, nVal), nStr);
+    }
+
+    float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
+    float3 scatter = localDensity * (sunTerm * vis + ambTerm);
+    float sigmaT = localDensity * extScale;
+
+    float sliceTrans = exp2(-sigmaT * ds * kLog2E);
+    float3 sliceScatter = (sigmaT > 1e-5)
+                              ? (scatter * ((1.0 - sliceTrans) / sigmaT))
+                              : (scatter * ds);
+
+    accumScatter += accumTrans * sliceScatter;
+    accumTrans *= sliceTrans;
+  }
+
+  if (diagMode == 2u) {
+    if (!hasShadow) {
+      g_RawOut[dispatch_id.xy] = float4(0.95, 0.05, 0.95, 1.0);
+    } else if (csmSampleCount < 0.5) {
+      g_RawOut[dispatch_id.xy] = float4(0.45, 0.03, 0.03, 1.0);
+    } else {
+      float v = saturate(csmPreOccVisSum / csmSampleCount);
+      g_RawOut[dispatch_id.xy] = float4(v, v, v, 1.0);
+    }
+    return;
+  }
+  if (diagMode == 3u) {
+    if (csmSampleCount < 0.5) {
+      g_RawOut[dispatch_id.xy] = float4(0.45, 0.03, 0.03, 1.0);
+    } else {
+      float unblocked = (csmPreOccVisSum - ss3dBlockedSum) / csmSampleCount;
+      float blocked = ss3dBlockedSum / csmSampleCount;
+      float shadowed = saturate(1.0 - csmPreOccVisSum / csmSampleCount);
+      g_RawOut[dispatch_id.xy] = float4(saturate(blocked * 2.0), saturate(unblocked * 1.5), shadowed * 0.18, 1.0);
+    }
+    return;
+  }
+
+  // Depth-blocked screen-space crepuscular shafts (singularity-free 360-degree projective tangent)
+  if ((ss_strength > 0.001 || diagMode == 4u) && color_size.x > 0u && color_size.y > 0u) {
+    float csmAvgVis = (csmSampleCount > 0.5) ? (csmRawVisSum / csmSampleCount) : 0.0;
+    float csmGate = hasShadow ? smoothstep(0.005, 0.18, csmAvgVis) : 1.0;
+    float sunAlign = smoothstep(-0.35, 0.20, sun_forward);
+    float2 pxNdc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float2 dUvRaw = float2(sun_clip_dir.x - pxNdc.x * sun_clip_dir.w,
+                           -(sun_clip_dir.y - pxNdc.y * sun_clip_dir.w)) * 0.5;
+    float dUvLen = length(dUvRaw);
+    float airCol = isSky ? 0.35 : smoothstep(vol_near, vol_near + max(30.0, vol_near * 1.5), linZ);
+    if (sunAlign > 0.001 && dUvLen > 1e-5 && airCol > 0.001 && (csmGate > 0.001 || diagMode == 4u)) {
+      float2 marchDir = dUvRaw / dUvLen;
+      float marchLen = (sun_clip_dir.w > 1e-4) ? min(0.42, dUvLen / sun_clip_dir.w) : 0.42;
+      float ssJitter = frac(jitter + 0.3712);
+      const uint kSsSteps = 24u;
+      const float kInvSsSteps = 1.0 / float(kSsSteps);
+
+      float ssAccum = 0.0;
+      float ssWeightSum = 0.0;
+      float ssBlockTrans = 1.0;
+
+      [loop]
+      for (uint k = 0u; k < kSsSteps; ++k) {
+        float u = (float(k) + ssJitter) * kInvSsSteps;
+        float2 sUv = uv + marchDir * (u * marchLen);
+        if (sUv.x < 0.001 || sUv.x > 0.999 || sUv.y < 0.001 || sUv.y > 0.999) {
+          break;
+        }
+
+        int2 sDepthPx = VfClampTexCoord(int2(sUv * float2(depth_size)), depth_size);
+        float sLinZRaw = g_LinearZ.Load(int3(sDepthPx, 0));
+        bool sIsSky = (sLinZRaw >= 64000.0);
+        float sLinZ = sIsSky ? depth_far : sLinZRaw;
+
+        float emitter = 0.0;
+        if (sIsSky) {
+          int2 sColorPx = VfClampTexCoord(int2(sUv * float2(color_size)), color_size);
+          float3 sCol = max(g_SceneColor.Load(int3(sColorPx, 0)).rgb, float3(0.0, 0.0, 0.0));
+          float sLuma = dot(sCol, float3(0.2126, 0.7152, 0.0722));
+          emitter = lerp(0.45, 1.15, saturate(sLuma * 1.6));
+        } else if (!isSky && sLinZ < linZ * 0.85 - 2.0) {
+          // Any closer solid geometry at any distance physically blocks shafts behind it.
+          ssBlockTrans *= 0.35;
+        }
+
+        float balanced = exp2(-u * 1.7 * kLog2E);
+        float focusW =
+            (focus_bias >= 0.0)
+                ? lerp(balanced, (0.35 + 1.15 * u) * (1.0 - smoothstep(0.82, 1.0, u)),
+                       saturate(focus_bias))
+                : lerp(balanced, exp2(-u * 5.2 * kLog2E) * 1.65, saturate(-focus_bias));
+
+        ssAccum += emitter * ssBlockTrans * focusW;
+        ssWeightSum += focusW;
+      }
+
+      float ssShaft = pow(saturate(ssAccum / max(ssWeightSum, 1e-4)), 1.35);
+      if (diagMode == 4u) {
+        float gated = ssShaft * csmGate * sunAlign * airCol;
+        float suppressed = ssShaft * (1.0 - csmGate) * sunAlign * airCol;
+        g_RawOut[dispatch_id.xy] = float4(saturate(gated * 2.2 + suppressed * 1.8),
+                                          saturate(gated * 1.9),
+                                          saturate(gated * 1.1), 1.0);
+        return;
+      }
+      float ssPhase = lerp(0.55, 1.45, saturate(cosTheta * 0.5 + 0.5));
+      accumScatter +=
+          sun_color_rgb.rgb * (ssShaft * ss_strength * 0.48 * ssPhase * sunAlign * airCol * csmGate);
+    } else if (diagMode == 4u) {
+      g_RawOut[dispatch_id.xy] = (sunAlign <= 0.001) ? float4(0.03, 0.06, 0.22, 1.0)
+                                                     : float4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+  } else if (diagMode == 4u) {
+    g_RawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  g_RawOut[dispatch_id.xy] = VfSanitizeFloat4(float4(accumScatter, accumTrans));
+    }
+}
+
+// ============================================================================
+// Pass 2: Spatial-Temporal Bilateral Denoise + Checkerboard Reconstruct
+// ============================================================================
+pass VolFogIntegrate : compute(8, 8, 1) {
+    cbuf(AcfaVolFogDenoiseConstants);
+    reads(g_RawOut, g_HalfDepth[curr], g_Hist[prev], g_HalfDepth[prev]);
+    writes(g_Hist[curr]);
+    samplers(sClampLinear, sClampPoint);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_volfog_integrate_cs");
+    bytecode_sym("kAcfaVolFogIntegrateCS");
+    bytecode_file("acfa_volfog_integrate_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasHistory = (1u << 1);
+static const uint kFlagCameraCut = (1u << 2);
+static const uint kFlagDiagBypass = (1u << 3);
+
+// Cooperative 10x10 LDS preload for 3x3 bilateral + checkerboard reconstruction.
+groupshared float4 gs_raw[10][10];
+groupshared float gs_depth[10][10];
+
+float RawDepthFromLinear(float linZ, bool isReversed) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float invZ = (depth_near * depth_far) / max(linZ, 1e-4);
+  float raw = isReversed ? ((invZ - depth_near) / span) : ((depth_far - invZ) / span);
+  return saturate(raw);
+}
+    }
+
+    raw_hlsl {
+  int2 tileBase = int2(group_id.xy * 8u) - int2(1, 1);
+  uint flat = group_thread_id.y * 8u + group_thread_id.x;
+  [unroll]
+  for (uint k = 0u; k < 2u; ++k) {
+    uint idx = flat + k * 64u;
+    if (idx < 100u) {
+      uint ly = idx / 10u;
+      uint lx = idx - ly * 10u;
+      int2 sp = VfClampTexCoord(tileBase + int2((int)lx, (int)ly), half_size);
+      gs_raw[ly][lx] = g_RawOut.Load(int3(sp, 0));
+      gs_depth[ly][lx] = g_HalfDepth_curr.Load(int3(sp, 0));
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  uint cx = group_thread_id.x + 1u;
+  uint cy = group_thread_id.y + 1u;
+  float4 centerRawRaw = gs_raw[cy][cx];
+
+  if ((flags & kFlagDiagBypass) != 0u) {
+    g_Hist_curr[px] = centerRawRaw;
+    return;
+  }
+
+  float2 sizeF = max(float2(half_size), float2(1.0, 1.0));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / sizeF;
+
+  float cDepthEnc = gs_depth[cy][cx];
+  bool cIsSky = (cDepthEnc < 0.0);
+  float cZ = abs(cDepthEnc);
+  float invDepthSigmaLog2 = kVolFogLog2E / max(cZ * 0.025, 0.15);
+
+  float4 accum = float4(0.0, 0.0, 0.0, 0.0);
+  float wSum = 0.0;
+  float4 boxMin = float4(1e9, 1e9, 1e9, 1e9);
+  float4 boxMax = float4(-1e9, -1e9, -1e9, -1e9);
+  bool hasBox = false;
+  float4 fallbackVal = float4(0.0, 0.0, 0.0, 1.0);
+  float fallbackDiff = 1e30;
+  bool fallbackSameSky = false;
+
+  if (centerRawRaw.r >= 0.0) {
+    float4 cVal = VfSanitizeFloat4(centerRawRaw);
+    accum = cVal;
+    wSum = 1.0;
+    boxMin = cVal;
+    boxMax = cVal;
+    hasBox = true;
+    fallbackVal = cVal;
+    fallbackDiff = 0.0;
+    fallbackSameSky = true;
+  }
+
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      float4 nRawRaw = gs_raw[cy + dy][cx + dx];
+      if (nRawRaw.r < 0.0) {
+        continue;  // Skipped checkerboard pixel sentinel.
+      }
+      float4 nVal = VfSanitizeFloat4(nRawRaw);
+      float nDepthEnc = gs_depth[cy + dy][cx + dx];
+      bool nIsSky = (nDepthEnc < 0.0);
+      float nZ = abs(nDepthEnc);
+      float diff = abs(nZ - cZ);
+      bool sameSky = (nIsSky == cIsSky);
+      if (sameSky && (!fallbackSameSky || diff < fallbackDiff)) {
+        fallbackVal = nVal;
+        fallbackDiff = diff;
+        fallbackSameSky = true;
+      } else if (!fallbackSameSky && diff < fallbackDiff) {
+        fallbackVal = nVal;
+        fallbackDiff = diff;
+      }
+      if (!sameSky) {
+        continue;
+      }
+      float wZ = cIsSky ? 1.0 : exp2(-diff * invDepthSigmaLog2);
+      float wSpatial = (dx == 0 || dy == 0) ? 0.55 : 0.25;
+      float w = wZ * wSpatial;
+      if (w > 0.01) {
+        accum += nVal * w;
+        wSum += w;
+        if (wZ > 0.25) {
+          boxMin = hasBox ? min(boxMin, nVal) : nVal;
+          boxMax = hasBox ? max(boxMax, nVal) : nVal;
+          hasBox = true;
+        }
+      }
+    }
+  }
+
+  float4 filtered = (wSum > 1e-5) ? (accum / wSum) : fallbackVal;
+  if (!hasBox) {
+    boxMin = filtered;
+    boxMax = filtered;
+  }
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool hasHistory = (flags & kFlagHasHistory) != 0u;
+  bool cameraCut = (flags & kFlagCameraCut) != 0u;
+
+  float4 result = filtered;
+  if (hasHistory && !cameraCut && temporal_blend > 0.001) {
+    float reprojZ = cIsSky ? max(depth_far * 0.9, depth_near + 10.0) : cZ;
+    float rawZ = RawDepthFromLinear(reprojZ, isReversed);
+    float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawZ, 1.0);
+    float4 prevClip = mul(cur_to_prev_clip, clipPos);
+    if (abs(prevClip.w) > 1e-6) {
+      float invW = 1.0 / prevClip.w;
+      float prevZ = prevClip.z * invW;
+      if (prevZ >= 0.0 && prevZ <= 1.0) {
+        float2 prevNdc = prevClip.xy * invW;
+        float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+        if (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
+            prevUv.y >= 0.001 && prevUv.y <= 0.999) {
+          float pDepthEnc = g_HalfDepth_prev.SampleLevel(sClampPoint, prevUv, 0.0);
+          bool pIsSky = (pDepthEnc < 0.0);
+          float pZ = abs(pDepthEnc);
+          bool depthMatch = (pIsSky == cIsSky);
+          if (depthMatch && !cIsSky) {
+            float relErr = abs(pZ - cZ) / max(min(pZ, cZ), 0.5);
+            depthMatch = (relErr < 0.06);
+          }
+          if (depthMatch) {
+            float2 dPx = (prevUv - uv) * sizeF;
+            float wHist = (centerRawRaw.r < 0.0)
+                              ? max(saturate(temporal_blend), 0.85)
+                              : (saturate(temporal_blend) * exp2(-dot(dPx, dPx) * 0.05));
+            float4 prevVal = VfSanitizeFloat4(g_Hist_prev.SampleLevel(sClampLinear, prevUv, 0.0));
+            prevVal = clamp(prevVal, boxMin, boxMax);
+            result = lerp(filtered, prevVal, wHist);
+          }
+        }
+      }
+    }
+  }
+
+  g_Hist_curr[px] = VfSanitizeFloat4(result);
+    }
+}
+
+// ============================================================================
+// Pass 3: Bilateral Upsample & Full-Res Scene Composite
+// ============================================================================
+pass VolFogComposite : compute(8, 8, 1) {
+    cbuf(AcfaVolFogCompositeConstants);
+    reads(g_SceneColor, g_SceneDepth, g_Hist[curr], g_HalfDepth[curr]);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_volfog_composite_cs");
+    bytecode_sym("kAcfaVolFogCompositeCS");
+    bytecode_file("acfa_volfog_composite_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagIsUnormTarget = (1u << 1);
+static const uint kFlagDiagBypass = (1u << 2);
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return (depth_near * depth_far) / max(1e-6, denom);
+}
+
+float LoadDepthSeamSafe(int2 px, bool isReversed) {
+  int2 c = VfClampTexCoord(px, depth_size);
+  float rawC = g_SceneDepth.Load(int3(c, 0));
+  int seamY = int((depth_size.y * 2u) / 3u) - 1;
+  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
+    float rawU = g_SceneDepth.Load(int3(VfClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
+    float rawD = g_SceneDepth.Load(int3(VfClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
+    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+      float linU = LinearizeDepth(rawU, isReversed);
+      float linD = LinearizeDepth(rawD, isReversed);
+      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+        rawC = lerp(rawU, rawD, w);
+      }
+    }
+  }
+  return rawC;
+}
+
+float SoftKneeChannel(float x) {
+  const float knee = 0.85;
+  const float range = 1.0 - knee;
+  float result = x;
+  if (x > knee) {
+    float excess = x - knee;
+    result = knee + range * (excess / (excess + range));
+  }
+  return saturate(result);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_SceneColor.Load(int3(px, 0));
+  if ((flags & kFlagDiagBypass) != 0u) {
+    g_Output[dispatch_id.xy] = src;
+    return;
+  }
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(output_size), float2(1.0, 1.0));
+
+  if ((debug_view == 10u || debug_view == 15u) && uv.x > split_pos) {
+    g_Output[dispatch_id.xy] = src;
+    return;
+  }
+
+  if (depth_size.x == 0u || depth_size.y == 0u || half_size.x == 0u || half_size.y == 0u) {
+    g_Output[dispatch_id.xy] = src;
+    return;
+  }
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool isUnorm = (flags & kFlagIsUnormTarget) != 0u;
+
+  int2 depthPx = VfClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float rawZ = LoadDepthSeamSafe(depthPx, isReversed);
+  bool isSky = IsSkyDepth(rawZ, isReversed);
+  float linZ = isSky ? depth_far : LinearizeDepth(rawZ, isReversed);
+
+  // Exact 2x2 depth-aware bilateral upsample from half-res denoised volumetric buffer.
+  float2 halfPos = uv * float2(half_size) - 0.5;
+  int2 basePx = int2(floor(halfPos));
+  float2 fracPos = halfPos - float2(basePx);
+  float depthSigma = max(linZ * 0.04, 0.15);
+
+  float4 sumFog = float4(0.0, 0.0, 0.0, 0.0);
+  float sumW = 0.0;
+
+  float4 fallbackFog = float4(0.0, 0.0, 0.0, 1.0);
+  float bestDiff = 1e30;
+  bool foundSkyMatch = false;
+
+  [unroll]
+  for (int dy = 0; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = 0; dx <= 1; ++dx) {
+      int2 tapPx = VfClampTexCoord(basePx + int2(dx, dy), half_size);
+      float tapDepthEnc = g_HalfDepth_curr.Load(int3(tapPx, 0));
+      bool tapSky = (tapDepthEnc < 0.0);
+      float tapZ = abs(tapDepthEnc);
+      float4 tapFog = g_Hist_curr.Load(int3(tapPx, 0));
+
+      float wBilin = ((dx == 0) ? (1.0 - fracPos.x) : fracPos.x) *
+                     ((dy == 0) ? (1.0 - fracPos.y) : fracPos.y);
+      float wDepth = (tapSky == isSky)
+                         ? (isSky ? 1.0 : exp(-abs(tapZ - linZ) / depthSigma))
+                         : 0.0;
+      float w = wBilin * wDepth;
+      sumFog += tapFog * w;
+      sumW += w;
+
+      float diff = abs(tapZ - linZ);
+      if (tapSky == isSky && (!foundSkyMatch || diff < bestDiff)) {
+        fallbackFog = tapFog;
+        bestDiff = diff;
+        foundSkyMatch = true;
+      } else if (!foundSkyMatch && diff < bestDiff) {
+        fallbackFog = tapFog;
+        bestDiff = diff;
+      }
+    }
+  }
+
+  float4 fog = (sumW > 1e-4) ? (sumFog / sumW) : fallbackFog;
+  float3 inscatter = max(fog.rgb, float3(0.0, 0.0, 0.0));
+  float trans = saturate(fog.a);
+
+  if (isSky) {
+    float skyS = max(sky_strength, 0.0);
+    inscatter *= skyS;
+    trans = lerp(1.0, trans, saturate(skyS * 0.30));
+  }
+
+  float maxB = max(max_brightness, 0.02);
+  float inPeak = max(inscatter.r, max(inscatter.g, inscatter.b));
+  if (inPeak > 1e-5) {
+    float compressed = (inPeak * maxB) / (inPeak + maxB);
+    inscatter *= (compressed / inPeak);
+  }
+  float srcPeak = max(src.r, max(src.g, src.b));
+  float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
+  inscatter *= lerp(0.25, 1.0, headroom);
+
+  float3 outRgb = max(src.rgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
+  if (isUnorm) {
+    outRgb = float3(SoftKneeChannel(outRgb.r),
+                    SoftKneeChannel(outRgb.g),
+                    SoftKneeChannel(outRgb.b));
+  }
+
+  g_Output[dispatch_id.xy] = float4(outRgb, src.a);
+    }
+}
+
+schedule Main {
+    run VolFogInject;
+    run VolFogIntegrate;
+    run VolFogComposite;
+}

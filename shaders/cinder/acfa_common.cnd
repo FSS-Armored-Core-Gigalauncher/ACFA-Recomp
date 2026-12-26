@@ -1,0 +1,48 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Shared Cinder ABI Library Cartridge
+// Imported via `import_cnd("acfa_common.cnd");` by:
+//   - acfa_froxel.cnd
+//   - acfa_vsm.cnd
+//   - acfa_rt.cnd
+// Eliminates cross-cartridge cbuffer duplication while guaranteeing byte-exact
+// C++ <-> HLSL ABI parity across CSM, VSM, and DXR RayQuery froxel injection.
+// ============================================================================
+
+effect AcfaCommon
+    targets(dx12_sm51, dx12_sm65)
+    profile("acfa")
+
+cbuffer AcfaFroxelInjectConstants layout(cbuffer16) {
+    grid_size          : u32x3;
+    frame_index        : u32;
+    shadow_size        : u32x2;
+    flags              : u32;
+    temporal_weight    : f32;
+    depth_near         : f32;
+    depth_far          : f32;
+    vol_near           : f32;
+    vol_far            : f32;
+    density            : f32;
+    sun_intensity      : f32;
+    anisotropy         : f32;
+    ambient_intensity  : f32;
+    extinction_scale   : f32;
+    height_falloff     : f32;
+    height_offset      : f32;
+    noise_strength     : f32;
+    shadow_bias        : f32;
+    inv_log_ratio      : f32;
+    pad0               : f32;
+    pad1               : f32;
+    cam_pos_world      : f32x4;
+    sun_dir_world      : f32x4;
+    sun_color_rgb      : f32x4;
+    sky_ambient_rgb    : f32x4;
+    ground_ambient_rgb : f32x4;
+    inv_view_proj      : f32x4x4;
+    prev_view_proj     : f32x4x4;
+    csm_rows           : f32x4[16];
+    csm_splits         : f32x4;
+    csm_rects          : f32x4[4];
+    csm_fade           : f32x4;
+}

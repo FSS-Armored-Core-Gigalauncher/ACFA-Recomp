@@ -1,5 +1,7 @@
 #include "paths.h"
 
+#include "acfa_save_paths.h"
+
 #include <algorithm>
 #include <system_error>
 #include <vector>
@@ -97,6 +99,39 @@ ResolvedPaths DiscoverPaths() {
     rexglue_candidates.push_back(resolved.repo_root / "out/build/win-amd64/Release/rexglue.exe");
   }
   resolved.rexglue_exe = FindFirstExisting(rexglue_candidates);
+
+  // Locate acfa_shader_compiler.exe (prefer sibling of acfa.exe so pipeline versions match).
+  std::vector<std::filesystem::path> compiler_candidates;
+  if (!resolved.acfa_exe.empty()) {
+    compiler_candidates.push_back(resolved.acfa_exe.parent_path() / "acfa_shader_compiler.exe");
+  }
+  compiler_candidates.push_back(resolved.launcher_dir / "acfa_shader_compiler.exe");
+  if (!resolved.repo_root.empty()) {
+    compiler_candidates.push_back(
+        resolved.repo_root / "out/build/win-amd64/Release/acfa_shader_compiler.exe");
+    compiler_candidates.push_back(
+        resolved.repo_root / "out/build/win-amd64/RelWithDebInfo/acfa_shader_compiler.exe");
+    compiler_candidates.push_back(
+        resolved.repo_root / "out/build/win-amd64/Debug/acfa_shader_compiler.exe");
+  }
+  resolved.shader_compiler_exe = FindFirstExisting(compiler_candidates);
+
+  // Locate acfa_pso_catalog.xpso.
+  std::vector<std::filesystem::path> catalog_candidates;
+  if (!resolved.shader_compiler_exe.empty()) {
+    catalog_candidates.push_back(
+        resolved.shader_compiler_exe.parent_path() / "acfa_pso_catalog.xpso");
+  }
+  if (!resolved.acfa_exe.empty()) {
+    catalog_candidates.push_back(resolved.acfa_exe.parent_path() / "acfa_pso_catalog.xpso");
+  }
+  catalog_candidates.push_back(resolved.launcher_dir / "acfa_pso_catalog.xpso");
+  if (!resolved.repo_root.empty()) {
+    catalog_candidates.push_back(resolved.repo_root / "config/acfa_pso_catalog.xpso");
+  }
+  resolved.catalog_xpso = FindFirstExisting(catalog_candidates);
+
+  resolved.user_root = acfa::GetCentralUserRoot();
 
   resolved.config_dir = !resolved.acfa_exe.empty()
                             ? resolved.acfa_exe.parent_path()

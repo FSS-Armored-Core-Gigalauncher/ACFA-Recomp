@@ -67,4 +67,33 @@ struct MapShadowState {
 
 MapShadowState& GetMapShadowState();
 
+// Live-toggleable Skybox Sun & Lens Flare azimuth alignment with AC:FA's 3D
+// directional sun light (c64). AC:FA authors the skybox sun + lens flare angles
+// independently from the directional light bank, so on some maps the painted
+// skybox sun & lens flare sit off-axis from building shadows, concrete glare,
+// VolFog shafts, and GGX water specular. Rotating the skybox dome (flags & 0x8000)
+// and the main sun lens flare around +Y by the exact azimuth delta aligns them
+// while keeping the horizon level and the lens flare locked to the skybox sun.
+struct SkySunAlignState {
+  std::atomic<uint32_t> align_skybox_to_sun{1u};
+
+  // Live telemetry (read by F6 UI, written on guest render thread).
+  std::atomic<uint32_t> active{0u};
+  std::atomic<float> delta_yaw_deg{0.0f};
+  std::atomic<float> sun_dir_x{0.0f};
+  std::atomic<float> sun_dir_y{0.0f};
+  std::atomic<float> sun_dir_z{0.0f};
+  std::atomic<float> flare_dir_x{0.0f};
+  std::atomic<float> flare_dir_y{0.0f};
+  std::atomic<float> flare_dir_z{0.0f};
+
+  // Internal XZ rotation (c, s) mapping horizontal flare_dir -> horizontal sun_dir.
+  std::atomic<float> rot_cos{1.0f};
+  std::atomic<float> rot_sin{0.0f};
+  std::atomic<uint64_t> sun_frame{0u};
+  std::atomic<uint64_t> flare_frame{0u};
+};
+
+SkySunAlignState& GetSkySunAlignState();
+
 }  // namespace acfa

@@ -1,6 +1,7 @@
 # Game dumps and extracted assets (never commit copyrighted files)
 assets/
 Armored Core - For Answer*/
+extracted ACFA files/
 *.iso
 *.xiso
 *.xex

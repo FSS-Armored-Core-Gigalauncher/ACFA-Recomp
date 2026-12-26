@@ -1,0 +1,2014 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — GTAO Core + Linear-Z Hi-Z + Contact Shadows
+// + Unified Composite (AO + Contact Shadows + RUBICON-GI + Froxel VolFog)
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: LinearZHiz, GtaoTrace, GtaoTraceGi, ContactShadow,
+//           GtaoComposite, GtaoCompositeInPlace
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_gtao_core.gen.hpp
+//       (AcfaLinearZHizConstants 32B, AcfaGtaoTraceConstants 128B,
+//        AcfaContactShadowConstants 512B, AcfaGtaoCompositeConstants 304B)
+//     - 6 SM 5.1 bytecode headers in shaders/bytecode/d3d12_5_1/
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaGtaoCore
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+static const float kSkyLinearZ = 65000.0;
+static const float kPi = 3.14159265359;
+static const float kHalfPi = 1.57079632679;
+static const float kInvPi = 0.31830988618;
+
+int2 ClampTexCoord(int2 px, uint2 sz) {
+  int2 maxC = int2((int)max(1u, sz.x) - 1, (int)max(1u, sz.y) - 1);
+  return clamp(px, int2(0, 0), maxC);
+}
+
+float Bayer4x4(uint2 px) {
+  uint x = px.x & 3u;
+  uint y = px.y & 3u;
+  uint m = ((x ^ y) & 1u) * 8u +
+           (y & 1u) * 4u +
+           (((x >> 1u) ^ (y >> 1u)) & 1u) * 2u +
+           ((y >> 1u) & 1u);
+  return float(m);
+}
+
+float FastAcos(float x) {
+  float a = abs(x);
+  float r = sqrt(max(0.0, 1.0 - a)) * (1.5707963 - 0.2121144 * a);
+  return (x >= 0.0) ? r : (kPi - r);
+}
+
+float3 MultiBounceAO(float visibility, float3 albedo) {
+  float3 a = 2.0404 * albedo - 0.3324;
+  float3 b = -4.7951 * albedo + 0.6417;
+  float3 c = 2.7552 * albedo + 0.6903;
+  return max(visibility.xxx, ((visibility * a + b) * visibility + c) * visibility);
+}
+
+float SoftKneeChannel(float x) {
+  const float knee = 0.85;
+  const float range = 1.0 - knee;
+  float result = x;
+  if (x > knee) {
+    float excess = x - knee;
+    result = knee + range * (excess / (excess + range));
+  }
+  return saturate(result);
+}
+}
+
+tunables {
+    gtao_radius        : f32 = 1.60 range(0.2..8.0)  ini("ACFA_GTAO", "Radius")          ui("GTAO World Radius");
+    gtao_thickness     : f32 = 0.35 range(0.05..2.0) ini("ACFA_GTAO", "Thickness")       ui("GTAO Slab Thickness");
+    gtao_strength      : f32 = 1.00 range(0.0..2.5)  ini("ACFA_GTAO", "Strength")        ui("GTAO Strength");
+    gtao_power         : f32 = 1.25 range(0.5..3.0)  ini("ACFA_GTAO", "Power")           ui("GTAO Power");
+    contact_strength   : f32 = 0.85 range(0.0..1.5)  ini("ACFA_CS",   "ContactStrength") ui("Contact Shadow Strength");
+}
+
+// --- All 4 Core ABI Constant Buffers ---
+
+cbuffer AcfaLinearZHizConstants layout(cbuffer16) {
+    depth_size : u32x2;
+    depth_near : f32;
+    depth_far  : f32;
+    flags      : u32;
+    pad0       : u32;
+    pad1       : u32;
+    pad2       : u32;
+}
+
+cbuffer AcfaGtaoTraceConstants layout(cbuffer16) {
+    output_size    : u32x2;
+    depth_size     : u32x2;
+    depth_near     : f32;
+    depth_far      : f32;
+    inv_fx         : f32;
+    inv_fy         : f32;
+    radius         : f32 = tunables.gtao_radius;
+    distance_scale : f32;
+    thickness      : f32 = tunables.gtao_thickness;
+    min_radius_px  : f32;
+    max_radius_px  : f32;
+    slices         : u32;
+    steps          : u32;
+    flags          : u32;
+    view_row0      : f32x4;
+    view_row1      : f32x4;
+    view_row2      : f32x4;
+    cur_jitter_px  : f32x2;
+    pad_jit        : f32x2;
+}
+
+cbuffer AcfaContactShadowConstants layout(cbuffer16) {
+    output_size   : u32x2;
+    depth_size    : u32x2;
+    depth_near    : f32;
+    depth_far     : f32;
+    inv_fx        : f32;
+    inv_fy        : f32;
+    sun_dir_view  : f32x3;
+    ray_length    : f32;
+    dist_scale    : f32;
+    thickness     : f32;
+    bias          : f32;
+    steps         : u32;
+    flags         : u32;
+    cur_jitter_px : f32x2;
+    pad2          : f32;
+    shadow_size   : u32x2;
+    has_csm_gate  : u32;
+    pad_csm       : u32;
+    inv_view_proj : f32x4x4;
+    csm_rows      : f32x4[16];
+    csm_splits    : f32x4;
+    csm_rects     : f32x4[4];
+    csm_fade      : f32x4;
+}
+
+cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
+    size                  : u32x2;
+    depth_size            : u32x2;
+    debug_view            : u32;
+    split_pos             : f32;
+    strength              : f32 = tunables.gtao_strength;
+    power                 : f32 = tunables.gtao_power;
+    multi_bounce          : f32;
+    emissive_protect      : f32;
+    flags                 : u32;
+    contact_strength      : f32 = tunables.contact_strength;
+    depth_near            : f32;
+    depth_far             : f32;
+    inv_fx                : f32;
+    inv_fy                : f32;
+    view_row0             : f32x4;
+    view_row1             : f32x4;
+    view_row2             : f32x4;
+    sky_ambient_rgb       : f32x4;
+    ground_ambient_rgb    : f32x4;
+    sun_dir_world         : f32x4;
+    fill_dir_world        : f32x4;
+    sun_color_rgb         : f32x4;
+    fill_color_rgb        : f32x4;
+    shadow_darkness_rgb   : f32x4;
+    gtao_size             : u32x2;
+    volfog_half_size      : u32x2;
+    volfog_sky_strength   : f32;
+    volfog_max_brightness : f32;
+    gtao_depth_sigma      : f32;
+    gtao_blur_radius      : i32;
+    gi_half_size          : u32x2;
+    gi_intensity          : f32;
+    gi_sky_rebalance      : f32;
+    gi_shadow_lift        : f32;
+    gi_saturation         : f32;
+    gi_max_brightness     : f32;
+    gi_pad0               : u32;
+    gi_pad1               : u32;
+    gi_pad2               : u32;
+}
+
+resources {
+    // External host & upstream G-Buffer / FX inputs
+    import g_SceneDepth      : Tex2D<R32F,             Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_SceneColor      : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_ShadowAtlas     : Tex2D<R32F,             Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_GbufAlbedo      : Tex2D<R8G8B8A8_UNORM,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_GbufNormal      : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
+    import g_GtaoBlurH       : Tex2D<RG16F,            Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_VolFogHist      : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_VolFogHalfDepth : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_GiFinal         : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_GiHalfDepth     : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_Output          : Tex2D<RGBA16F,          Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+
+    // 5-mip seam-free Linear-Z pyramid (auto-banked, 3-frame retire)
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_LinearZHiz    : Tex2D<R32F,    Depth<LinearZ>>   size(Viewport) mips(5);
+
+    // GTAO raw, bent normal, near bounce, and contact shadow targets
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_GtaoRaw       : Tex2D<RG16F,   Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_BentOut       : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_NearBounceOut : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ContactShadow : Tex2D<RG16F,   Color<LinearHDR>> size(Viewport);
+}
+
+// ============================================================================
+// Pass 1: 1-Dispatch 5-Mip Seam-Free XeGTAO Linear-Z Pyramid
+// ============================================================================
+pass LinearZHiz : compute(16, 16, 1) {
+    cbuf(AcfaLinearZHizConstants);
+    reads(g_SceneDepth);
+    writes(g_LinearZHiz.mip[0..4]);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_linear_z_hiz_cs");
+    bytecode_sym("kAcfaLinearZHizCS");
+    bytecode_file("acfa_linear_z_hiz_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+groupshared float gs_z[16][16];
+
+bool IsSkyDepth(float rawZ, bool isReversed) {
+  return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  float denom = isReversed
+                    ? (depth_near + rawZ * (depth_far - depth_near))
+                    : (depth_far - rawZ * (depth_far - depth_near));
+  return min((depth_near * depth_far) / max(1e-6, denom), kSkyLinearZ);
+}
+
+float ReduceDepth2x2(float z0, float z1, float z2, float z3) {
+  float zMin = min(min(z0, z1), min(z2, z3));
+  float result = kSkyLinearZ;
+  if (zMin < 64000.0) {
+    float invRange = 1.0 / max(zMin * 0.15, 0.25);
+    float w0 = (z0 < 64000.0) ? saturate(1.0 - (z0 - zMin) * invRange) : 0.0;
+    float w1 = (z1 < 64000.0) ? saturate(1.0 - (z1 - zMin) * invRange) : 0.0;
+    float w2 = (z2 < 64000.0) ? saturate(1.0 - (z2 - zMin) * invRange) : 0.0;
+    float w3 = (z3 < 64000.0) ? saturate(1.0 - (z3 - zMin) * invRange) : 0.0;
+    float wSum = w0 + w1 + w2 + w3;
+    result = (wSum <= 1e-4)
+                 ? zMin
+                 : min((z0 * w0 + z1 * w1 + z2 * w2 + z3 * w3) / wSum, kSkyLinearZ);
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  int2 px = int2(dispatch_id.xy);
+  float linZ = kSkyLinearZ;
+
+  if (dispatch_id.x < depth_size.x && dispatch_id.y < depth_size.y) {
+    float rawC = g_SceneDepth.Load(int3(px, 0));
+    int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
+    if (depth_size.y >= 1080u && (px.y == seamY || px.y == seamY + 1)) {
+      float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(px.x, seamY - 1), depth_size), 0));
+      float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(px.x, seamY + 2), depth_size), 0));
+      if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+        float linU = LinearizeDepth(rawU, isReversed);
+        float linD = LinearizeDepth(rawD, isReversed);
+        if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+          float w = (px.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+          rawC = lerp(rawU, rawD, w);
+        }
+      }
+    }
+    linZ = IsSkyDepth(rawC, isReversed) ? kSkyLinearZ : LinearizeDepth(rawC, isReversed);
+    g_LinearZHiz_mip0[px] = linZ;
+  }
+
+  gs_z[group_thread_id.y][group_thread_id.x] = linZ;
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 1u) == 0u && (group_thread_id.y & 1u) == 0u) {
+    float m1 = ReduceDepth2x2(gs_z[group_thread_id.y][group_thread_id.x], gs_z[group_thread_id.y][group_thread_id.x + 1u],
+                              gs_z[group_thread_id.y + 1u][group_thread_id.x], gs_z[group_thread_id.y + 1u][group_thread_id.x + 1u]);
+    gs_z[group_thread_id.y][group_thread_id.x] = m1;
+    uint2 m1Size = max(depth_size >> 1u, uint2(1u, 1u));
+    uint2 m1Px = dispatch_id.xy >> 1u;
+    if (m1Px.x < m1Size.x && m1Px.y < m1Size.y) {
+      g_LinearZHiz_mip1[m1Px] = m1;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 3u) == 0u && (group_thread_id.y & 3u) == 0u) {
+    float m2 = ReduceDepth2x2(gs_z[group_thread_id.y][group_thread_id.x], gs_z[group_thread_id.y][group_thread_id.x + 2u],
+                              gs_z[group_thread_id.y + 2u][group_thread_id.x], gs_z[group_thread_id.y + 2u][group_thread_id.x + 2u]);
+    gs_z[group_thread_id.y][group_thread_id.x] = m2;
+    uint2 m2Size = max(depth_size >> 2u, uint2(1u, 1u));
+    uint2 m2Px = dispatch_id.xy >> 2u;
+    if (m2Px.x < m2Size.x && m2Px.y < m2Size.y) {
+      g_LinearZHiz_mip2[m2Px] = m2;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 7u) == 0u && (group_thread_id.y & 7u) == 0u) {
+    float m3 = ReduceDepth2x2(gs_z[group_thread_id.y][group_thread_id.x], gs_z[group_thread_id.y][group_thread_id.x + 4u],
+                              gs_z[group_thread_id.y + 4u][group_thread_id.x], gs_z[group_thread_id.y + 4u][group_thread_id.x + 4u]);
+    gs_z[group_thread_id.y][group_thread_id.x] = m3;
+    uint2 m3Size = max(depth_size >> 3u, uint2(1u, 1u));
+    uint2 m3Px = dispatch_id.xy >> 3u;
+    if (m3Px.x < m3Size.x && m3Px.y < m3Size.y) {
+      g_LinearZHiz_mip3[m3Px] = m3;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    float m4 = ReduceDepth2x2(gs_z[0][0], gs_z[0][8], gs_z[8][0], gs_z[8][8]);
+    uint2 m4Size = max(depth_size >> 4u, uint2(1u, 1u));
+    uint2 m4Px = dispatch_id.xy >> 4u;
+    if (m4Px.x < m4Size.x && m4Px.y < m4Size.y) {
+      g_LinearZHiz_mip4[m4Px] = m4;
+    }
+  }
+    }
+}
+
+// ============================================================================
+// Pass 2: Visibility-Bitmask GTAO Trace (AO Only — zero SceneColor L2 reads!)
+// ============================================================================
+pass GtaoTrace : compute(8, 8, 1) {
+    cbuf(AcfaGtaoTraceConstants);
+    reads(g_LinearZHiz, g_GbufNormal);
+    writes(g_GtaoRaw);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_gtao_trace_cs");
+    bytecode_sym("kAcfaGtaoTraceCS");
+    bytecode_file("acfa_gtao_trace_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagHalfRes = (1u << 1);
+static const uint kFlagHasGbufNormal = (1u << 2);
+static const float kHalfCos[33] = {
+    0.50000000,  0.49759236,  0.49039264,  0.47847017,  0.46193977,  0.44096063,  0.41573481,
+    0.38650523,  0.35355339,  0.31719664,  0.27778512,  0.23569837,  0.19134172,  0.14514234,
+    0.09754516,  0.04900857,  0.00000000, -0.04900857, -0.09754516, -0.14514234, -0.19134172,
+   -0.23569837, -0.27778512, -0.31719664, -0.35355339, -0.38650523, -0.41573481, -0.44096063,
+   -0.46193977, -0.47847017, -0.49039264, -0.49759236, -0.50000000};
+groupshared float gs_nDepth[10][10];
+
+float LoadLinearZ(int2 px, int mip) {
+  uint2 mipSize = max(depth_size >> (uint)mip, uint2(1u, 1u));
+  int2 c = ClampTexCoord(px >> mip, mipSize);
+  return g_LinearZHiz.Load(int3(c, mip));
+}
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+}
+
+float3 ReconstructNormalFromLds(uint2 gtid, int2 depthPx, float linC, bool isHalfRes) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float linL, linR, linU, linD;
+  if (!isHalfRes) {
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    linL = gs_nDepth[cy][cx - 1u];
+    linR = gs_nDepth[cy][cx + 1u];
+    linU = gs_nDepth[cy - 1u][cx];
+    linD = gs_nDepth[cy + 1u][cx];
+  } else {
+    linL = LoadLinearZ(depthPx + int2(-1, 0), 0);
+    linR = LoadLinearZ(depthPx + int2(1, 0), 0);
+    linU = LoadLinearZ(depthPx + int2(0, -1), 0);
+    linD = LoadLinearZ(depthPx + int2(0, 1), 0);
+  }
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float2 uvC = (float2(depthPx) + 0.5) * invDepthSize - jitterUv;
+  float3 posC = ReconstructViewPos(uvC, linC);
+  float3 posL = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linL);
+  float3 posR = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linR);
+  float3 posU = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize - jitterUv, linU);
+  float3 posD = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize - jitterUv, linD);
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  return (lenSq > 1e-12) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, -1.0);
+}
+
+uint SectorMask(float3 d, float invLenD, float3 v, float side, float lo, float thick) {
+  float3 db = d - v * thick;
+  float invLenDb = rsqrt(max(dot(db, db), 1e-8));
+  float af = side * FastAcos(clamp(dot(d, v) * invLenD, -1.0, 1.0));
+  float ab = side * FastAcos(clamp(dot(db, v) * invLenDb, -1.0, 1.0));
+  float s0 = clamp((min(af, ab) - lo) * kInvPi, 0.0, 1.0) * 32.0;
+  float s1 = clamp((max(af, ab) - lo) * kInvPi, 0.0, 1.0) * 32.0;
+  uint a = uint(s0 + 0.5);
+  uint b = uint(s1 + 0.5);
+  uint result = 0u;
+  if (b > a && a < 32u) {
+    uint n = min(b - a, 32u - a);
+    uint bits = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    result = bits << a;
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  bool isHalfRes = (flags & kFlagHalfRes) != 0u;
+  bool hasGbufFlag = (flags & kFlagHasGbufNormal) != 0u;
+  bool useLdsNormal = (!isHalfRes && !hasGbufFlag);
+  if (useLdsNormal) {
+    int2 tileBase = int2(group_id.xy * 8u) - int2(1, 1);
+    uint flat = group_thread_id.y * 8u + group_thread_id.x;
+    [unroll]
+    for (uint k = 0u; k < 2u; ++k) {
+      uint idx = flat + k * 64u;
+      if (idx < 100u) {
+        uint ly = idx / 10u;
+        uint lx = idx - ly * 10u;
+        int2 sp = ClampTexCoord(tileBase + int2((int)lx, (int)ly), depth_size);
+        gs_nDepth[ly][lx] = g_LinearZHiz.Load(int3(sp, 0));
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  float2 outSizeF = max(float2(1.0, 1.0), float2(output_size));
+  float2 invOutSize = 1.0 / outSizeF;
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invOutSize;
+
+  if (depth_size.x == 0u || depth_size.y == 0u) {
+    g_GtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
+    return;
+  }
+
+  bool exact2x = isHalfRes && (depth_size.x == output_size.x * 2u) && (depth_size.y == output_size.y * 2u);
+  bool exact1x = (!isHalfRes) && (depth_size.x == output_size.x) && (depth_size.y == output_size.y);
+  int2 depthPx = exact2x ? int2(dispatch_id.xy * 2u)
+                         : (exact1x ? int2(dispatch_id.xy)
+                                    : ClampTexCoord(int2(uv * float2(depth_size)), depth_size));
+  float z = useLdsNormal ? gs_nDepth[group_thread_id.y + 1u][group_thread_id.x + 1u] : LoadLinearZ(depthPx, 0);
+  if (z >= 64000.0) {
+    g_GtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
+    return;
+  }
+
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float2 pUv = (float2(depthPx) + 0.5) * invDepthSize;
+  float3 P = ReconstructViewPos(pUv - jitterUv, z);
+  float3 V = -P * rsqrt(max(dot(P, P), 1e-8));
+  float3 N = float3(0.0, 0.0, -1.0);
+  bool hasDirectNormal = false;
+  bool hasGbuf = false;
+  float4 gn = float4(0.0, 0.0, 0.0, 0.0);
+  if ((flags & kFlagHasGbufNormal) != 0u) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      hasGbuf = true;
+      int2 nPx = ClampTexCoord(int2(pUv * float2(nw, nh)), uint2(nw, nh));
+      gn = g_GbufNormal.Load(int3(nPx, 0));
+    }
+  }
+
+  float3 nv = float3(0.0, 0.0, -1.0);
+  bool hasValidNv = false;
+  if (hasGbuf && gn.a > 0.55) {
+    float3 nWorld = gn.xyz * 2.0 - 1.0;
+    float nwLenSq = dot(nWorld, nWorld);
+    if (nwLenSq > 1e-4) {
+      nWorld *= rsqrt(nwLenSq);
+      nv = float3(dot(view_row0.xyz, nWorld),
+                  dot(view_row1.xyz, nWorld),
+                  dot(view_row2.xyz, nWorld));
+      float nvLenSq = dot(nv, nv);
+      if (nvLenSq > 1e-6) {
+        nv *= rsqrt(nvLenSq);
+        hasValidNv = true;
+        if (dot(nv, V) >= (isHalfRes ? 0.05 : 0.15)) {
+          N = nv;
+          hasDirectNormal = true;
+        }
+      }
+    }
+  }
+
+  if (!hasDirectNormal) {
+    if (hasGbuf && gn.a > 0.15 && gn.a < 0.55) {
+      g_GtaoRaw[dispatch_id.xy] = float2(1.0, 64500.0);
+      return;
+    }
+    float3 N_depth = ReconstructNormalFromLds(group_thread_id.xy, depthPx, z, !useLdsNormal);
+    if (dot(N_depth, V) < 0.0) {
+      N_depth = -N_depth;
+    }
+    N = N_depth;
+    if (hasValidNv) {
+      float ndg = dot(nv, N_depth);
+      if (ndg < -0.35 && dot(-nv, V) > 0.05) {
+        nv = -nv;
+        ndg = -ndg;
+      }
+      if (ndg < 0.25) {
+        float t = saturate((ndg + 0.35) * (1.0 / 0.60));
+        float3 blended = lerp(N_depth, nv, t);
+        float bl2 = dot(blended, blended);
+        nv = (bl2 > 1e-6) ? (blended * rsqrt(bl2)) : N_depth;
+      }
+      float ndv = dot(nv, V);
+      if (ndv < 0.05) {
+        float3 pushed = nv + V * (0.05 - ndv);
+        float pl2 = dot(pushed, pushed);
+        nv = (pl2 > 1e-6) ? (pushed * rsqrt(pl2)) : N_depth;
+      }
+      N = nv;
+    }
+  }
+
+  float worldR = max(radius, z * distance_scale);
+  float pxPerUnit = 0.5 * outSizeF.y / max(z * inv_fy, 1e-3);
+  float rPx = clamp(worldR * pxPerUnit, min_radius_px, max_radius_px);
+  float reach = rPx / max(pxPerUnit, 1e-4);
+  float invReach = 1.0 / max(reach, 1e-4);
+  float maxReach = reach * 1.5;
+  float maxReachSq = maxReach * maxReach;
+  float depthPxScale = isHalfRes ? 2.0 : 1.0;
+
+  float bayer = Bayer4x4(dispatch_id.xy);
+  float phiBase = (bayer + 0.5) / 16.0;
+  float stepJitter = frac(bayer * 0.61803398875 + 0.5);
+
+  uint sliceCount = clamp(slices, 1u, 3u);
+  uint stepCount = clamp(steps, 4u, 8u);
+  float invSteps = 1.0 / float(stepCount);
+  float invSlices = 1.0 / float(sliceCount);
+
+  float aoSum = 0.0;
+  float weightSum = 0.0;
+
+  for (uint s = 0u; s < sliceCount; ++s) {
+    float phi = (float(s) + phiBase) * invSlices * kPi;
+    float sinPhi, cosPhi;
+    sincos(phi, sinPhi, cosPhi);
+
+    float2 dirPx = float2(cosPhi, sinPhi);
+    float3 dirView = float3(cosPhi, -sinPhi, 0.0);
+    float3 orthoDir = dirView - V * dot(dirView, V);
+    float3 snRaw = cross(V, orthoDir);
+    float3 sliceNormal = snRaw * rsqrt(max(dot(snRaw, snRaw), 1e-12));
+    float3 projN = N - sliceNormal * dot(N, sliceNormal);
+    float projLenSq = dot(projN, projN);
+    if (projLenSq < 1e-8) {
+      continue;
+    }
+    float invProjLen = rsqrt(projLenSq);
+    float projLen = projLenSq * invProjLen;
+    float3 projNDir = projN * invProjLen;
+    float3 stRaw = cross(sliceNormal, V);
+    float3 sliceTan = stRaw * rsqrt(max(dot(stRaw, stRaw), 1e-12));
+    float cosN = clamp(dot(projNDir, V), -1.0, 1.0);
+    float nSign = (dot(projNDir, sliceTan) >= 0.0) ? 1.0 : -1.0;
+    float nAng = nSign * FastAcos(cosN);
+    float lo = nAng - kHalfPi;
+
+    uint mask = 0u;
+    for (uint sideIdx = 0u; sideIdx < 2u; ++sideIdx) {
+      float side = (sideIdx == 0u) ? 1.0 : -1.0;
+      float2 stepDir = dirPx * side * invOutSize;
+      for (uint i = 0u; i < stepCount; ++i) {
+        float t = (float(i) + stepJitter) * invSteps;
+        float dPx = max(t * t * rPx, float(i) + 1.0);
+        float2 sUv = pUv + stepDir * dPx;
+        if (sUv.x < 0.0 || sUv.x >= 1.0 || sUv.y < 0.0 || sUv.y >= 1.0) {
+          continue;
+        }
+        float sampleDPx = dPx * depthPxScale;
+        int mip = (sampleDPx >= 6.0) ? clamp((int)floor(log2(sampleDPx)) - 2, 0, 4) : 0;
+        int2 sDepthPx = ClampTexCoord(int2(sUv * float2(depth_size)), depth_size);
+        uint2 mipSize = max(depth_size >> (uint)mip, uint2(1u, 1u));
+        int2 mipCoord = ClampTexCoord(sDepthPx >> mip, mipSize);
+        float sz = g_LinearZHiz.Load(int3(mipCoord, mip));
+        if (sz >= 64000.0) {
+          continue;
+        }
+        float2 sampleUv = ((float2(mipCoord) + 0.5) * float(1u << (uint)mip)) * invDepthSize;
+        float3 sPos = ReconstructViewPos(sampleUv - jitterUv, sz);
+        float3 d = sPos - P;
+        float lenDSq = dot(d, d);
+        if (lenDSq <= 1e-8 || lenDSq > maxReachSq) {
+          continue;
+        }
+        float invLenD = rsqrt(lenDSq);
+        float lenD = lenDSq * invLenD;
+        float thick = thickness * reach * (1.0 - smoothstep(0.3, 1.0, lenD * invReach));
+        mask |= SectorMask(d, invLenD, V, side, lo, thick);
+      }
+    }
+
+    uint open = ~mask;
+    float sliceOpen = 0.0;
+    [loop]
+    while (open != 0u) {
+      uint a = firstbitlow(open);
+      uint above = ~(open >> a);
+      uint e = (above == 0u) ? 32u : min(a + firstbitlow(above), 32u);
+      sliceOpen += kHalfCos[a] - kHalfCos[e];
+      if (e >= 32u) {
+        break;
+      }
+      open &= ~((1u << e) - 1u);
+    }
+    aoSum += sliceOpen * projLen;
+    weightSum += projLen;
+  }
+
+  float ao = saturate(aoSum / max(weightSum, 1e-4));
+  g_GtaoRaw[dispatch_id.xy] = float2(ao, min(z, 65000.0));
+    }
+}
+
+// ============================================================================
+// Pass 3: Visibility-Bitmask GTAO Trace + GI Bent Normal & Near Bounce
+// ============================================================================
+pass GtaoTraceGi : compute(8, 8, 1) {
+    cbuf(AcfaGtaoTraceConstants);
+    reads(g_LinearZHiz, g_SceneColor, g_GbufNormal);
+    writes(g_GtaoRaw, g_BentOut, g_NearBounceOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_gtao_trace_gi_cs");
+    bytecode_sym("kAcfaGtaoTraceGiCS");
+    bytecode_file("acfa_gtao_trace_gi_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagHalfRes = (1u << 1);
+static const uint kFlagHasGbufNormal = (1u << 2);
+static const float kHalfCos[33] = {
+    0.50000000,  0.49759236,  0.49039264,  0.47847017,  0.46193977,  0.44096063,  0.41573481,
+    0.38650523,  0.35355339,  0.31719664,  0.27778512,  0.23569837,  0.19134172,  0.14514234,
+    0.09754516,  0.04900857,  0.00000000, -0.04900857, -0.09754516, -0.14514234, -0.19134172,
+   -0.23569837, -0.27778512, -0.31719664, -0.35355339, -0.38650523, -0.41573481, -0.44096063,
+   -0.46193977, -0.47847017, -0.49039264, -0.49759236, -0.50000000};
+groupshared float gs_nDepth[10][10];
+
+float LoadLinearZ(int2 px, int mip) {
+  uint2 mipSize = max(depth_size >> (uint)mip, uint2(1u, 1u));
+  int2 c = ClampTexCoord(px >> mip, mipSize);
+  return g_LinearZHiz.Load(int3(c, mip));
+}
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  return float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+}
+
+float3 ReconstructNormalFromLds(uint2 gtid, int2 depthPx, float linC, bool isHalfRes) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float linL, linR, linU, linD;
+  if (!isHalfRes) {
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    linL = gs_nDepth[cy][cx - 1u];
+    linR = gs_nDepth[cy][cx + 1u];
+    linU = gs_nDepth[cy - 1u][cx];
+    linD = gs_nDepth[cy + 1u][cx];
+  } else {
+    linL = LoadLinearZ(depthPx + int2(-1, 0), 0);
+    linR = LoadLinearZ(depthPx + int2(1, 0), 0);
+    linU = LoadLinearZ(depthPx + int2(0, -1), 0);
+    linD = LoadLinearZ(depthPx + int2(0, 1), 0);
+  }
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float2 uvC = (float2(depthPx) + 0.5) * invDepthSize - jitterUv;
+  float3 posC = ReconstructViewPos(uvC, linC);
+  float3 posL = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linL);
+  float3 posR = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linR);
+  float3 posU = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize - jitterUv, linU);
+  float3 posD = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize - jitterUv, linD);
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  return (lenSq > 1e-12) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, -1.0);
+}
+
+uint SectorMask(float3 d, float invLenD, float3 v, float side, float lo, float thick) {
+  float3 db = d - v * thick;
+  float invLenDb = rsqrt(max(dot(db, db), 1e-8));
+  float af = side * FastAcos(clamp(dot(d, v) * invLenD, -1.0, 1.0));
+  float ab = side * FastAcos(clamp(dot(db, v) * invLenDb, -1.0, 1.0));
+  float s0 = clamp((min(af, ab) - lo) * kInvPi, 0.0, 1.0) * 32.0;
+  float s1 = clamp((max(af, ab) - lo) * kInvPi, 0.0, 1.0) * 32.0;
+  uint a = uint(s0 + 0.5);
+  uint b = uint(s1 + 0.5);
+  uint result = 0u;
+  if (b > a && a < 32u) {
+    uint n = min(b - a, 32u - a);
+    uint bits = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    result = bits << a;
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  bool isHalfRes = (flags & kFlagHalfRes) != 0u;
+  bool hasGbufFlag = (flags & kFlagHasGbufNormal) != 0u;
+  bool useLdsNormal = (!isHalfRes && !hasGbufFlag);
+  if (useLdsNormal) {
+    int2 tileBase = int2(group_id.xy * 8u) - int2(1, 1);
+    uint flat = group_thread_id.y * 8u + group_thread_id.x;
+    [unroll]
+    for (uint k = 0u; k < 2u; ++k) {
+      uint idx = flat + k * 64u;
+      if (idx < 100u) {
+        uint ly = idx / 10u;
+        uint lx = idx - ly * 10u;
+        int2 sp = ClampTexCoord(tileBase + int2((int)lx, (int)ly), depth_size);
+        gs_nDepth[ly][lx] = g_LinearZHiz.Load(int3(sp, 0));
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  float2 outSizeF = max(float2(1.0, 1.0), float2(output_size));
+  float2 invOutSize = 1.0 / outSizeF;
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invOutSize;
+  const bool wantGiOut = isHalfRes || (((dispatch_id.x | dispatch_id.y) & 1u) == 0u);
+
+  if (depth_size.x == 0u || depth_size.y == 0u) {
+    g_GtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
+    if (wantGiOut) {
+      uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
+      g_BentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+      g_NearBounceOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  bool exact2x = isHalfRes && (depth_size.x == output_size.x * 2u) && (depth_size.y == output_size.y * 2u);
+  bool exact1x = (!isHalfRes) && (depth_size.x == output_size.x) && (depth_size.y == output_size.y);
+  int2 depthPx = exact2x ? int2(dispatch_id.xy * 2u)
+                         : (exact1x ? int2(dispatch_id.xy)
+                                    : ClampTexCoord(int2(uv * float2(depth_size)), depth_size));
+  float z = useLdsNormal ? gs_nDepth[group_thread_id.y + 1u][group_thread_id.x + 1u] : LoadLinearZ(depthPx, 0);
+  if (z >= 64000.0) {
+    g_GtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
+    if (wantGiOut) {
+      uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
+      g_BentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+      g_NearBounceOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float2 pUv = (float2(depthPx) + 0.5) * invDepthSize;
+  float3 P = ReconstructViewPos(pUv - jitterUv, z);
+  float3 V = -P * rsqrt(max(dot(P, P), 1e-8));
+  float3 N = float3(0.0, 0.0, -1.0);
+  bool hasDirectNormal = false;
+  bool hasGbuf = false;
+  float4 gn = float4(0.0, 0.0, 0.0, 0.0);
+  if ((flags & kFlagHasGbufNormal) != 0u) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      hasGbuf = true;
+      int2 nPx = ClampTexCoord(int2(pUv * float2(nw, nh)), uint2(nw, nh));
+      gn = g_GbufNormal.Load(int3(nPx, 0));
+    }
+  }
+
+  float3 nv = float3(0.0, 0.0, -1.0);
+  bool hasValidNv = false;
+  if (hasGbuf && gn.a > 0.55) {
+    float3 nWorld = gn.xyz * 2.0 - 1.0;
+    float nwLenSq = dot(nWorld, nWorld);
+    if (nwLenSq > 1e-4) {
+      nWorld *= rsqrt(nwLenSq);
+      nv = float3(dot(view_row0.xyz, nWorld),
+                  dot(view_row1.xyz, nWorld),
+                  dot(view_row2.xyz, nWorld));
+      float nvLenSq = dot(nv, nv);
+      if (nvLenSq > 1e-6) {
+        nv *= rsqrt(nvLenSq);
+        hasValidNv = true;
+        if (dot(nv, V) >= (isHalfRes ? 0.05 : 0.15)) {
+          N = nv;
+          hasDirectNormal = true;
+        }
+      }
+    }
+  }
+
+  if (!hasDirectNormal) {
+    if (hasGbuf && gn.a > 0.15 && gn.a < 0.55) {
+      g_GtaoRaw[dispatch_id.xy] = float2(1.0, 64500.0);
+      if (wantGiOut) {
+        float3 N_water = ReconstructNormalFromLds(group_thread_id.xy, depthPx, z, !useLdsNormal);
+        if (dot(N_water, V) < 0.0) {
+          N_water = -N_water;
+        }
+        uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
+        g_BentOut[gpx] = float4(N_water, 1.0);
+        g_NearBounceOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+      }
+      return;
+    }
+    float3 N_depth = ReconstructNormalFromLds(group_thread_id.xy, depthPx, z, !useLdsNormal);
+    if (dot(N_depth, V) < 0.0) {
+      N_depth = -N_depth;
+    }
+    N = N_depth;
+    if (hasValidNv) {
+      float ndg = dot(nv, N_depth);
+      if (ndg < -0.35 && dot(-nv, V) > 0.05) {
+        nv = -nv;
+        ndg = -ndg;
+      }
+      if (ndg < 0.25) {
+        float t = saturate((ndg + 0.35) * (1.0 / 0.60));
+        float3 blended = lerp(N_depth, nv, t);
+        float bl2 = dot(blended, blended);
+        nv = (bl2 > 1e-6) ? (blended * rsqrt(bl2)) : N_depth;
+      }
+      float ndv = dot(nv, V);
+      if (ndv < 0.05) {
+        float3 pushed = nv + V * (0.05 - ndv);
+        float pl2 = dot(pushed, pushed);
+        nv = (pl2 > 1e-6) ? (pushed * rsqrt(pl2)) : N_depth;
+      }
+      N = nv;
+    }
+  }
+
+  float worldR = max(radius, z * distance_scale);
+  float pxPerUnit = 0.5 * outSizeF.y / max(z * inv_fy, 1e-3);
+  float rPx = clamp(worldR * pxPerUnit, min_radius_px, max_radius_px);
+  float reach = rPx / max(pxPerUnit, 1e-4);
+  float invReach = 1.0 / max(reach, 1e-4);
+  float maxReach = reach * 1.5;
+  float maxReachSq = maxReach * maxReach;
+  float depthPxScale = isHalfRes ? 2.0 : 1.0;
+
+  float bayer = Bayer4x4(dispatch_id.xy);
+  float phiBase = (bayer + 0.5) / 16.0;
+  float stepJitter = frac(bayer * 0.61803398875 + 0.5);
+
+  uint sliceCount = clamp(slices, 1u, 3u);
+  uint stepCount = clamp(steps, 4u, 8u);
+  float invSteps = 1.0 / float(stepCount);
+  float invSlices = 1.0 / float(sliceCount);
+
+  float aoSum = 0.0;
+  float weightSum = 0.0;
+  float3 bentSum = float3(0.0, 0.0, 0.0);
+  float3 bounceSum = float3(0.0, 0.0, 0.0);
+  float bounceW = 0.0;
+  uint colorW = 0u, colorH = 0u;
+  g_SceneColor.GetDimensions(colorW, colorH);
+  uint2 colorSize = uint2(max(colorW, 1u), max(colorH, 1u));
+
+  for (uint s = 0u; s < sliceCount; ++s) {
+    float phi = (float(s) + phiBase) * invSlices * kPi;
+    float sinPhi, cosPhi;
+    sincos(phi, sinPhi, cosPhi);
+
+    float2 dirPx = float2(cosPhi, sinPhi);
+    float3 dirView = float3(cosPhi, -sinPhi, 0.0);
+    float3 orthoDir = dirView - V * dot(dirView, V);
+    float3 snRaw = cross(V, orthoDir);
+    float3 sliceNormal = snRaw * rsqrt(max(dot(snRaw, snRaw), 1e-12));
+    float3 projN = N - sliceNormal * dot(N, sliceNormal);
+    float projLenSq = dot(projN, projN);
+    if (projLenSq < 1e-8) {
+      continue;
+    }
+    float invProjLen = rsqrt(projLenSq);
+    float projLen = projLenSq * invProjLen;
+    float3 projNDir = projN * invProjLen;
+    float3 stRaw = cross(sliceNormal, V);
+    float3 sliceTan = stRaw * rsqrt(max(dot(stRaw, stRaw), 1e-12));
+    float cosN = clamp(dot(projNDir, V), -1.0, 1.0);
+    float nSign = (dot(projNDir, sliceTan) >= 0.0) ? 1.0 : -1.0;
+    float nAng = nSign * FastAcos(cosN);
+    float lo = nAng - kHalfPi;
+
+    uint mask = 0u;
+    for (uint sideIdx = 0u; sideIdx < 2u; ++sideIdx) {
+      float side = (sideIdx == 0u) ? 1.0 : -1.0;
+      float2 stepDir = dirPx * side * invOutSize;
+      for (uint i = 0u; i < stepCount; ++i) {
+        float t = (float(i) + stepJitter) * invSteps;
+        float dPx = max(t * t * rPx, float(i) + 1.0);
+        float2 sUv = pUv + stepDir * dPx;
+        if (sUv.x < 0.0 || sUv.x >= 1.0 || sUv.y < 0.0 || sUv.y >= 1.0) {
+          continue;
+        }
+        float sampleDPx = dPx * depthPxScale;
+        int mip = (sampleDPx >= 6.0) ? clamp((int)floor(log2(sampleDPx)) - 2, 0, 4) : 0;
+        int2 sDepthPx = ClampTexCoord(int2(sUv * float2(depth_size)), depth_size);
+        uint2 mipSize = max(depth_size >> (uint)mip, uint2(1u, 1u));
+        int2 mipCoord = ClampTexCoord(sDepthPx >> mip, mipSize);
+        float sz = g_LinearZHiz.Load(int3(mipCoord, mip));
+        if (sz >= 64000.0) {
+          continue;
+        }
+        float2 sampleUv = ((float2(mipCoord) + 0.5) * float(1u << (uint)mip)) * invDepthSize;
+        float3 sPos = ReconstructViewPos(sampleUv - jitterUv, sz);
+        float3 d = sPos - P;
+        float lenDSq = dot(d, d);
+        if (lenDSq <= 1e-8 || lenDSq > maxReachSq) {
+          continue;
+        }
+        float invLenD = rsqrt(lenDSq);
+        float lenD = lenDSq * invLenD;
+        float thick = thickness * reach * (1.0 - smoothstep(0.3, 1.0, lenD * invReach));
+        uint stepMask = SectorMask(d, invLenD, V, side, lo, thick);
+        if (wantGiOut) {
+          uint newBits = stepMask & (~mask);
+          if (newBits != 0u) {
+            float3 sDir = d * invLenD;
+            float nds = max(dot(N, sDir), 0.0);
+            float falloff = 1.0 - smoothstep(0.55, 1.0, lenD * invReach);
+            float bitW = float(countbits(newBits)) * (1.0 / 32.0) * (0.35 + 0.65 * nds) * falloff;
+            if (bitW > 0.012) {
+              int2 cPx = ClampTexCoord(int2(sampleUv * float2(colorSize)), colorSize);
+              float3 sCol = max(g_SceneColor.Load(int3(cPx, 0)).rgb, float3(0.0, 0.0, 0.0));
+              float sPeak = max(sCol.r, max(sCol.g, sCol.b));
+              if (sPeak > 2.5) {
+                sCol *= (2.5 / sPeak);
+              }
+              bounceSum += sCol * bitW;
+              bounceW += bitW;
+            }
+          }
+        }
+        mask |= stepMask;
+      }
+    }
+
+    uint open = ~mask;
+    float sliceOpen = 0.0;
+    float openAngCos = 0.0;
+    float openAngSin = 0.0;
+    [loop]
+    while (open != 0u) {
+      uint a = firstbitlow(open);
+      uint above = ~(open >> a);
+      uint e = (above == 0u) ? 32u : min(a + firstbitlow(above), 32u);
+      float wRun = kHalfCos[a] - kHalfCos[e];
+      sliceOpen += wRun;
+      if (wantGiOut) {
+        float midAng = lo + (float(a + e) * 0.5) * (kPi / 32.0);
+        float ms, mc;
+        sincos(midAng, ms, mc);
+        openAngCos += mc * wRun;
+        openAngSin += ms * wRun;
+      }
+      if (e >= 32u) {
+        break;
+      }
+      open &= ~((1u << e) - 1u);
+    }
+
+    aoSum += sliceOpen * projLen;
+    weightSum += projLen;
+    if (wantGiOut) {
+      float3 sliceBent = V * openAngCos + sliceTan * openAngSin;
+      bentSum += sliceBent * projLen;
+    }
+  }
+
+  float ao = saturate(aoSum / max(weightSum, 1e-4));
+  g_GtaoRaw[dispatch_id.xy] = float2(ao, min(z, 65000.0));
+  if (wantGiOut) {
+    uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
+    float bLenSq = dot(bentSum, bentSum);
+    float3 bentN = (bLenSq > 1e-8) ? (bentSum * rsqrt(bLenSq)) : N;
+    if (dot(bentN, N) < 0.0) {
+      bentN = N;
+    }
+    g_BentOut[gpx] = float4(bentN, ao);
+    float3 nearCol = (bounceW > 1e-4) ? (bounceSum * (3.2 / max(float(sliceCount), 1.0))) : float3(0.0, 0.0, 0.0);
+    g_NearBounceOut[gpx] = float4(clamp(nearCol, float3(0.0, 0.0, 0.0), float3(4.0, 4.0, 4.0)), saturate(bounceW));
+  }
+    }
+}
+
+// ============================================================================
+// Pass 4: Screen-Space Contact Shadows with CSM Occlusion Gate
+// ============================================================================
+pass ContactShadow : compute(8, 8, 1) {
+    cbuf(AcfaContactShadowConstants);
+    reads(g_LinearZHiz, g_ShadowAtlas);
+    writes(g_ContactShadow);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_contact_shadow_cs");
+    bytecode_sym("kAcfaContactShadowCS");
+    bytecode_file("acfa_contact_shadow_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+
+float RawDepthFromLinear(float linZ, bool isReversed) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float invZ = (depth_near * depth_far) / max(linZ, 1e-4);
+  return saturate(isReversed ? ((invZ - depth_near) / span) : ((depth_far - invZ) / span));
+}
+
+float LoadLinearZ(int2 px) {
+  return g_LinearZHiz.Load(int3(ClampTexCoord(px, depth_size), 0));
+}
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
+                (1.0 - uv.y * 2.0) * inv_fy * linZ,
+                linZ);
+}
+
+float3 ReconstructNormal(int2 depthPx, float linC) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float linL = LoadLinearZ(depthPx + int2(-1, 0));
+  float linR = LoadLinearZ(depthPx + int2(1, 0));
+  float linU = LoadLinearZ(depthPx + int2(0, -1));
+  float linD = LoadLinearZ(depthPx + int2(0, 1));
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float3 posC = ReconstructViewPos((float2(depthPx) + 0.5) * invDepthSize - jitterUv, linC);
+  float3 posL = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linL);
+  float3 posR = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, linR);
+  float3 posU = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize - jitterUv, linU);
+  float3 posD = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize - jitterUv, linD);
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  float3 result = float3(0.0, 0.0, -1.0);
+  if (lenSq > 1e-12) {
+    result = n * rsqrt(lenSq);
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  if (depth_size.x == 0u || depth_size.y == 0u) {
+    g_ContactShadow[dispatch_id.xy] = float2(1.0, 65000.0);
+    return;
+  }
+
+  float sunLenSq = dot(sun_dir_view, sun_dir_view);
+  if (sunLenSq < 1e-6) {
+    g_ContactShadow[dispatch_id.xy] = float2(1.0, 65000.0);
+    return;
+  }
+  float3 sunDir = sun_dir_view * rsqrt(sunLenSq);
+
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(output_size));
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+
+  float z = LoadLinearZ(depthPx);
+  if (z >= 64000.0) {
+    g_ContactShadow[dispatch_id.xy] = float2(1.0, 65000.0);
+    return;
+  }
+
+  float2 uvUnjit = (float2(depthPx) + 0.5) * invDepthSize - jitterUv;
+  float3 P = ReconstructViewPos(uvUnjit, z);
+  float3 N = ReconstructNormal(depthPx, z);
+  float3 V = normalize(-P);
+  if (dot(N, V) < 0.0) {
+    N = -N;
+  }
+
+  float ndl = dot(N, sunDir);
+  if (ndl <= 0.08) {
+    g_ContactShadow[dispatch_id.xy] = float2(1.0, min(z, 65000.0));
+    return;
+  }
+
+  float ndlFade = smoothstep(0.08, 0.30, ndl);
+  float jitter = (Bayer4x4(dispatch_id.xy) + 0.5) / 16.0;
+  float3 P0 = P + N * (bias + 0.0025 * z);
+  float len = max(ray_length, z * dist_scale);
+  float thickBase = max(thickness, z * 0.015);
+  uint nSteps = clamp(steps, 1u, 32u);
+
+  float occ = 0.0;
+  [loop]
+  for (uint i = 0u; i < nSteps; ++i) {
+    float u = (float(i) + jitter) / float(nSteps);
+    float t = lerp(u, u * u, 0.55);
+    float3 Q = P0 + sunDir * (t * len);
+    if (Q.z <= depth_near) {
+      break;
+    }
+
+    float2 qUv = float2((Q.x / (Q.z * inv_fx)) * 0.5 + 0.5,
+                        0.5 - (Q.y / (Q.z * inv_fy)) * 0.5) + jitterUv;
+    if (qUv.x < 0.0 || qUv.x >= 1.0 || qUv.y < 0.0 || qUv.y >= 1.0) {
+      break;
+    }
+
+    int2 qDepthPx = ClampTexCoord(int2(qUv * float2(depth_size)), depth_size);
+    float2 dp = float2(qDepthPx - depthPx);
+    if (dot(dp, dp) < 2.25) {
+      continue;
+    }
+
+    float zs = LoadLinearZ(qDepthPx);
+    if (zs >= 64000.0) {
+      continue;
+    }
+    float delta = Q.z - zs;
+    float stepBias = (bias + 0.002 * z) / max(ndl, 0.25) + 0.015 * t * len;
+    float stepThick = thickBase * (1.0 - 0.5 * t);
+    if (delta > stepBias && delta < stepThick) {
+      float edgeFade = saturate(min(min(qUv.x, 1.0 - qUv.x), min(qUv.y, 1.0 - qUv.y)) * 20.0);
+      float hit = (1.0 - 0.5 * t) * (1.0 - smoothstep(0.75, 1.0, t)) * edgeFade * ndlFade;
+      occ = max(occ, hit);
+    }
+  }
+
+  if (occ > 0.001 && has_csm_gate != 0u && shadow_size.x > 0u && shadow_size.y > 0u) {
+    float rawZ = RawDepthFromLinear(z, isReversed);
+    float4 clipPos = float4(uvUnjit.x * 2.0 - 1.0, 1.0 - uvUnjit.y * 2.0, rawZ, 1.0);
+    float4 worldH = mul(inv_view_proj, clipPos);
+    if (abs(worldH.w) > 1e-6) {
+      float3 worldPos = worldH.xyz / worldH.w;
+      float fade = saturate((csm_fade.y - z) * csm_fade.z);
+      int ci = int((z > csm_splits.w ? 1u : 0u) + (z > csm_splits.z ? 1u : 0u) +
+                   (z > csm_splits.y ? 1u : 0u) + (z > csm_splits.x ? 1u : 0u)) - 1;
+      uint c = uint(clamp(ci, 0, 3));
+      float4 wp = float4(worldPos, 1.0);
+      float sw = dot(csm_rows[4u * c + 3u], wp);
+      if (abs(sw) > 1e-6 && fade > 0.001) {
+        float su = dot(csm_rows[4u * c + 0u], wp) / sw;
+        float sv = dot(csm_rows[4u * c + 1u], wp) / sw;
+        float sz = max(dot(csm_rows[4u * c + 2u], wp) / sw, 0.0);
+        if (su >= csm_rects[c].x && su <= csm_rects[c].z && sv >= csm_rects[c].y &&
+            sv <= csm_rects[c].w) {
+          int2 rectMin = ClampTexCoord(int2(csm_rects[c].xy * float2(shadow_size)), shadow_size);
+          int2 rectMax = ClampTexCoord(int2(csm_rects[c].zw * float2(shadow_size)), shadow_size);
+          int2 spx = clamp(int2(float2(su, sv) * float2(shadow_size)), rectMin, rectMax);
+          float csmBias = ((c == 0u) ? 0.00035 : 0.00020) / max(ndl, 0.35);
+          float zTest = sz + csmBias;
+          float hits = 0.0;
+          hits += (g_ShadowAtlas.Load(int3(spx, 0)) > zTest) ? 1.0 : 0.0;
+          hits += (g_ShadowAtlas.Load(int3(clamp(spx + int2(-1, 0), rectMin, rectMax), 0)) > zTest) ? 1.0 : 0.0;
+          hits += (g_ShadowAtlas.Load(int3(clamp(spx + int2(1, 0), rectMin, rectMax), 0)) > zTest) ? 1.0 : 0.0;
+          hits += (g_ShadowAtlas.Load(int3(clamp(spx + int2(0, -1), rectMin, rectMax), 0)) > zTest) ? 1.0 : 0.0;
+          hits += (g_ShadowAtlas.Load(int3(clamp(spx + int2(0, 1), rectMin, rectMax), 0)) > zTest) ? 1.0 : 0.0;
+          float csmOcc = saturate((hits - 1.0) / 4.0) * fade;
+          occ = occ * (1.0 - csmOcc);
+        }
+      }
+    }
+  }
+
+  g_ContactShadow[dispatch_id.xy] = float2(saturate(1.0 - occ), min(z, 65000.0));
+    }
+}
+
+// ============================================================================
+// Pass 5: Unified Composite (SRV -> UAV, fuses GTAO BlurV + Contact + GI + VolFog)
+// ============================================================================
+pass GtaoComposite : compute(8, 16, 1) {
+    cbuf(AcfaGtaoCompositeConstants);
+    reads(g_SceneColor, g_GtaoBlurH, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
+          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_gtao_composite_cs");
+    bytecode_sym("kAcfaGtaoCompositeCS");
+    bytecode_file("acfa_gtao_composite_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagGtaoActive = (1u << 1);
+static const uint kFlagContactActive = (1u << 2);
+static const uint kFlagHalfResGtao = (1u << 3);
+static const uint kFlagVolFogActive = (1u << 4);
+static const uint kFlagIsUnormTarget = (1u << 5);
+static const uint kFlagGiActive = (1u << 6);
+static const uint kFlagHasGbufAlbedo = (1u << 7);
+static const uint kFlagHasGbufNormal = (1u << 8);
+groupshared float2 gs_col[8][24];
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
+                (1.0 - uv.y * 2.0) * inv_fy * linZ,
+                linZ);
+}
+
+float3 ReconstructNormal(int2 depthPx, float linC) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float linL = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(-1, 0), depth_size), 0));
+  float linR = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(1, 0), depth_size), 0));
+  float linU = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(0, -1), depth_size), 0));
+  float linD = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(0, 1), depth_size), 0));
+  float3 posC = ReconstructViewPos((float2(depthPx) + 0.5) * invDepthSize, linC);
+  float3 posL = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize, linL);
+  float3 posR = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize, linR);
+  float3 posU = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize, linU);
+  float3 posD = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize, linD);
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  return (lenSq > 1e-12) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, -1.0);
+}
+
+float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrueNormal,
+                          float4 trueNormalSample) {
+  float3 P = ReconstructViewPos(uv, linZ);
+  float3 Nv = ReconstructNormal(depthPx, linZ);
+  if (dot(Nv, normalize(-P)) < 0.0) {
+    Nv = -Nv;
+  }
+  float3 Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
+  if (hasValidTrueNormal) {
+    float3 cand = trueNormalSample.xyz * 2.0 - 1.0;
+    float l2 = dot(cand, cand);
+    if (l2 > 1e-4) {
+      cand *= rsqrt(l2);
+      if (dot(cand, Nw) < -0.35) {
+        cand = -cand;
+      }
+      Nw = cand;
+    }
+  }
+  return Nw;
+}
+    }
+
+    raw_hlsl {
+  bool gtaoActive = (flags & kFlagGtaoActive) != 0u;
+  bool contactActive = (flags & kFlagContactActive) != 0u;
+  bool halfResGtao = (flags & kFlagHalfResGtao) != 0u;
+  bool volfogActive = (flags & kFlagVolFogActive) != 0u;
+  bool isUnorm = (flags & kFlagIsUnormTarget) != 0u;
+  bool giActive = (flags & kFlagGiActive) != 0u;
+  bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
+  bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
+
+  if (gtaoActive && !halfResGtao) {
+    int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
+    int yBase = (int)(group_id.y * 16u) - 4;
+    int yMax = (int)max(1u, gtao_size.y) - 1;
+    gs_col[group_thread_id.x][group_thread_id.y] =
+        g_GtaoBlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y, 0, yMax), 0));
+    if (group_thread_id.y < 8u) {
+      gs_col[group_thread_id.x][group_thread_id.y + 16u] =
+          g_GtaoBlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y + 16, 0, yMax), 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_SceneColor.Load(int3(px, 0));
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(size));
+  if ((debug_view == 10u || debug_view == 15u) && uv.x > split_pos) {
+    g_Output[px] = src;
+    return;
+  }
+  bool giSkipBySplit = (debug_view == 21u && uv.x > split_pos);
+
+  int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZ = 65000.0;
+  bool isSky = false;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive) && depth_size.x > 0u && depth_size.y > 0u;
+  if (needDepth) {
+    linZ = g_LinearZHiz.Load(int3(depthPx, 0));
+    isSky = (linZ >= 64000.0);
+  }
+
+  float3 outRgb = src.rgb;
+  float4 trueAlbedoSample = float4(0.0, 0.0, 0.0, 0.0);
+  if (!isSky && hasGbufAlbedo) {
+    uint aw = 0u, ah = 0u;
+    g_GbufAlbedo.GetDimensions(aw, ah);
+    if (aw > 0u && ah > 0u) {
+      int2 aPx = ClampTexCoord(int2(uv * float2(aw, ah)), uint2(aw, ah));
+      trueAlbedoSample = g_GbufAlbedo.Load(int3(aPx, 0));
+    }
+  }
+  float4 trueNormalSample = float4(0.0, 0.0, 0.0, 0.0);
+  if (!isSky && hasGbufNormal) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 nPx = ClampTexCoord(int2(uv * float2(nw, nh)), uint2(nw, nh));
+      trueNormalSample = g_GbufNormal.Load(int3(nPx, 0));
+    }
+  }
+  bool isWater = (hasGbufNormal && trueNormalSample.a > 0.15 && trueNormalSample.a < 0.55) ||
+                 (hasGbufAlbedo && trueAlbedoSample.a > 0.15 && trueAlbedoSample.a < 0.55);
+  bool hasValidTrueAlbedo = (trueAlbedoSample.a > 0.55);
+  bool hasValidTrueNormal = (trueNormalSample.a > 0.55);
+  float3 cachedNw = float3(0.0, 1.0, 0.0);
+  bool hasCachedNw = false;
+
+  if (!isSky && !isWater && (gtaoActive || contactActive)) {
+    float3 aoFactor = float3(1.0, 1.0, 1.0);
+    if (gtaoActive) {
+      float aoVal = 1.0;
+      float aoZ = 65000.0;
+      if (!halfResGtao) {
+        int ly = (int)group_thread_id.y + 4;
+        float2 c = gs_col[group_thread_id.x][ly];
+        aoZ = c.g;
+        if (aoZ < 64000.0) {
+          float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+          float sigmaLog2 = gtao_depth_sigma * 1.44269504;
+          float sumAo = c.r;
+          float sumW = 1.0;
+          int r = clamp(gtao_blur_radius, 1, 4);
+          [loop]
+          for (int k = 1; k <= r; ++k) {
+            float baseW = (k == r) ? 0.5 : 1.0;
+            float2 sN = gs_col[group_thread_id.x][ly - k];
+            float2 sP = gs_col[group_thread_id.x][ly + k];
+            float dN = (sN.g - c.g) * invDenom;
+            float dP = (sP.g - c.g) * invDenom;
+            float wN = baseW * exp2(-dN * dN * sigmaLog2);
+            float wP = baseW * exp2(-dP * dP * sigmaLog2);
+            sumAo += sN.r * wN + sP.r * wP;
+            sumW += wN + wP;
+          }
+          aoVal = saturate(sumAo / max(sumW, 1e-6));
+        }
+      } else {
+        float2 gPos = uv * float2(gtao_size) - 0.5;
+        int2 basePx = int2(floor(gPos));
+        float2 fPos = gPos - float2(basePx);
+        float invDenom = 1.0 / max(linZ * 0.03, 0.08);
+        float sumAo = 0.0;
+        float sumW = 0.0;
+        float bestAo = 1.0;
+        float bestDiff = 1e30;
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy) {
+          [unroll]
+          for (int dx = 0; dx <= 1; ++dx) {
+            int2 tp = ClampTexCoord(basePx + int2(dx, dy), gtao_size);
+            float2 s = g_GtaoBlurH.Load(int3(tp, 0));
+            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+            float diff = abs(s.g - linZ);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              bestAo = s.r;
+            }
+            if (s.g < 64000.0) {
+              float d = diff * invDenom;
+              float w = wB * exp2(-d * d * 2.5);
+              sumAo += s.r * w;
+              sumW += w;
+            }
+          }
+        }
+        aoVal = (sumW > 1e-4) ? saturate(sumAo / sumW) : bestAo;
+        aoZ = linZ;
+      }
+
+      if (aoZ < 64000.0) {
+        float ao = saturate(aoVal);
+        float aoShaped = lerp(1.0, pow(max(ao, 1e-6), power * max(strength, 1.0)), saturate(strength));
+        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(src.rgb * 2.5);
+        float3 mb = MultiBounceAO(aoShaped, mbAlbedo);
+        aoFactor = lerp(aoShaped.xxx, mb, saturate(multi_bounce));
+      }
+    }
+
+    float3 contactFactor = float3(1.0, 1.0, 1.0);
+    if (contactActive) {
+      float csVis = saturate(g_ContactShadow.Load(int3(px, 0)).r);
+      float csOcc = saturate(1.0 - csVis);
+      if (csOcc > 0.001) {
+        if (sky_ambient_rgb.w > 0.5 && depth_size.x > 0u && depth_size.y > 0u) {
+          if (!hasCachedNw) {
+            cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+            hasCachedNw = true;
+          }
+          float3 Nw = cachedNw;
+          float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+          float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
+          float3 baseLight = max(hemiAmb + fillLight, float3(0.03, 0.03, 0.03));
+          float ndlSun = max(saturate(dot(Nw, sun_dir_world.xyz)), 0.15);
+          float3 sunLight = sun_color_rgb.rgb * ndlSun;
+          float3 dirShadowRatio = (baseLight + sunLight * (1.0 - shadow_darkness_rgb.rgb)) /
+                                  max(baseLight + sunLight, float3(1e-4, 1e-4, 1e-4));
+          dirShadowRatio = clamp(dirShadowRatio, float3(0.08, 0.08, 0.08), float3(1.0, 1.0, 1.0));
+          contactFactor = lerp(float3(1.0, 1.0, 1.0), dirShadowRatio, saturate(csOcc * contact_strength));
+        } else {
+          float f = lerp(1.0, csVis, saturate(contact_strength * 0.5));
+          contactFactor = float3(f, f, f);
+        }
+      }
+    }
+
+    float3 combined = aoFactor * contactFactor;
+    float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
+    float3 finalMod = lerp(combined, float3(1.0, 1.0, 1.0), protect);
+    outRgb = src.rgb * finalMod;
+  }
+
+  if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
+    float2 gPos = uv * float2(gi_half_size) - 0.5;
+    int2 basePx = int2(floor(gPos));
+    float2 fPos = gPos - float2(basePx);
+    float invDenom = 1.0 / max(linZ * 0.04, 0.12);
+    float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
+    float sumW = 0.0;
+    float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
+    float bestDiff = 1e30;
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = 0; dx <= 1; ++dx) {
+        int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
+        float tz = g_GiHalfDepth.Load(int3(tp, 0));
+        float4 giTap = g_GiFinal.Load(int3(tp, 0));
+        float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                   ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+        float diff = abs(abs(tz) - linZ);
+        if (tz > 0.0 && diff < bestDiff) {
+          bestDiff = diff;
+          fallbackGi = giTap;
+        }
+        if (tz > 0.0) {
+          float d = diff * invDenom;
+          float w = wB * exp2(-d * d * 2.5);
+          sumGi += giTap * w;
+          sumW += w;
+        }
+      }
+    }
+    float4 gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
+    float3 giIrr = max(gi.rgb, float3(0.0, 0.0, 0.0));
+    float vSky = saturate(gi.a);
+
+    float giLuma = dot(giIrr, float3(0.2126, 0.7152, 0.0722));
+    giIrr = max(lerp(giLuma.xxx, giIrr, max(gi_saturation, 0.0)), float3(0.0, 0.0, 0.0));
+
+    float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 estDirect = float3(0.22, 0.22, 0.24);
+    float litRatio = saturate(srcLuma * 2.0);
+    if (sky_ambient_rgb.w > 0.5) {
+      if (!hasCachedNw) {
+        cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+        hasCachedNw = true;
+      }
+      float3 Nw = cachedNw;
+      float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
+      float ndlSun = saturate(dot(Nw, sun_dir_world.xyz));
+      float3 sunLight = sun_color_rgb.rgb * ndlSun;
+      float3 baseLight = max(hemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
+                             float3(0.06, 0.06, 0.06));
+      float3 fullLight = max(hemiAmb + fillLight + sunLight, baseLight + 0.08);
+      float baseLuma = dot(baseLight, float3(0.2126, 0.7152, 0.0722));
+      float fullLuma = dot(fullLight, float3(0.2126, 0.7152, 0.0722));
+      litRatio = saturate((srcLuma - baseLuma * 0.35) / max(fullLuma * 0.45 - baseLuma * 0.35, 0.08));
+      estDirect = lerp(baseLight, fullLight, litRatio);
+    }
+    float3 estAlbedo = float3(0.28, 0.28, 0.28);
+    if (hasValidTrueAlbedo) {
+      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.04, 0.04, 0.04), float3(0.95, 0.95, 0.95));
+    } else {
+      float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
+                               float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
+      estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
+    }
+    float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
+
+    float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
+    float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
+    float maxGi = max(gi_max_brightness, 0.05);
+    float giPeak = max(indirect.r, max(indirect.g, indirect.b));
+    if (giPeak > 1e-5) {
+      float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+      indirect *= (compPeak / giPeak);
+    }
+
+    float lumaOut = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
+    float protectGi = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaOut);
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
+             indirect * (1.0 - protectGi * 0.85);
+    if (isUnorm) {
+      outRgb = float3(SoftKneeChannel(outRgb.r),
+                      SoftKneeChannel(outRgb.g),
+                      SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  if (volfogActive && volfog_half_size.x > 0u && volfog_half_size.y > 0u) {
+    float vfZ = isSky ? depth_far : linZ;
+    float2 halfPos = uv * float2(volfog_half_size) - 0.5;
+    int2 basePx = int2(floor(halfPos));
+    float2 fracPos = halfPos - float2(basePx);
+    float depthSigma = max(vfZ * 0.04, 0.15);
+    float invDepthSigma = 1.44269504 / depthSigma;
+
+    float4 sumFog = float4(0.0, 0.0, 0.0, 0.0);
+    float sumW = 0.0;
+    float4 fallbackFog = float4(0.0, 0.0, 0.0, 1.0);
+    float bestDiff = 1e30;
+    bool foundSkyMatch = false;
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = 0; dx <= 1; ++dx) {
+        int2 tapPx = ClampTexCoord(basePx + int2(dx, dy), volfog_half_size);
+        float tapDepthEnc = g_VolFogHalfDepth.Load(int3(tapPx, 0));
+        bool tapSky = (tapDepthEnc < 0.0);
+        float tapZ = abs(tapDepthEnc);
+        float4 tapFog = g_VolFogHist.Load(int3(tapPx, 0));
+
+        float wBilin = ((dx == 0) ? (1.0 - fracPos.x) : fracPos.x) *
+                       ((dy == 0) ? (1.0 - fracPos.y) : fracPos.y);
+        float wDepth = (tapSky == isSky)
+                           ? (isSky ? 1.0 : exp2(-abs(tapZ - vfZ) * invDepthSigma))
+                           : 0.0;
+        float w = wBilin * wDepth;
+        sumFog += tapFog * w;
+        sumW += w;
+
+        float diff = abs(tapZ - vfZ);
+        if (tapSky == isSky && (!foundSkyMatch || diff < bestDiff)) {
+          fallbackFog = tapFog;
+          bestDiff = diff;
+          foundSkyMatch = true;
+        } else if (!foundSkyMatch && diff < bestDiff) {
+          fallbackFog = tapFog;
+          bestDiff = diff;
+        }
+      }
+    }
+
+    float4 fog = (sumW > 1e-4) ? (sumFog / sumW) : fallbackFog;
+    float3 inscatter = max(fog.rgb, float3(0.0, 0.0, 0.0));
+    float trans = saturate(fog.a);
+
+    if (isSky) {
+      float skyS = max(volfog_sky_strength, 0.0);
+      inscatter *= skyS;
+      trans = lerp(1.0, trans, saturate(skyS * 0.30));
+    }
+
+    float maxB = max(volfog_max_brightness, 0.02);
+    float inPeak = max(inscatter.r, max(inscatter.g, inscatter.b));
+    if (inPeak > 1e-5) {
+      float compressed = (inPeak * maxB) / (inPeak + maxB);
+      inscatter *= (compressed / inPeak);
+    }
+    float srcPeak = max(outRgb.r, max(outRgb.g, outRgb.b));
+    float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
+    inscatter *= lerp(0.25, 1.0, headroom);
+
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
+    if (isUnorm) {
+      outRgb = float3(SoftKneeChannel(outRgb.r),
+                      SoftKneeChannel(outRgb.g),
+                      SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  g_Output[px] = float4(outRgb, src.a);
+    }
+}
+
+// ============================================================================
+// Pass 6: Unified Composite In-Place (UAV RMW; sparse @t1..t9 exact RS match!)
+// ============================================================================
+pass GtaoCompositeInPlace : compute(8, 16, 1) {
+    cbuf(AcfaGtaoCompositeConstants);
+    reads(g_GtaoBlurH @t1, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
+          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_gtao_composite_inplace_cs");
+    bytecode_sym("kAcfaGtaoCompositeInPlaceCS");
+    bytecode_file("acfa_gtao_composite_inplace_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagGtaoActive = (1u << 1);
+static const uint kFlagContactActive = (1u << 2);
+static const uint kFlagHalfResGtao = (1u << 3);
+static const uint kFlagVolFogActive = (1u << 4);
+static const uint kFlagIsUnormTarget = (1u << 5);
+static const uint kFlagGiActive = (1u << 6);
+static const uint kFlagHasGbufAlbedo = (1u << 7);
+static const uint kFlagHasGbufNormal = (1u << 8);
+groupshared float2 gs_col[8][24];
+
+float3 ReconstructViewPos(float2 uv, float linZ) {
+  return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
+                (1.0 - uv.y * 2.0) * inv_fy * linZ,
+                linZ);
+}
+
+float3 ReconstructNormal(int2 depthPx, float linC) {
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float linL = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(-1, 0), depth_size), 0));
+  float linR = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(1, 0), depth_size), 0));
+  float linU = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(0, -1), depth_size), 0));
+  float linD = g_LinearZHiz.Load(int3(ClampTexCoord(depthPx + int2(0, 1), depth_size), 0));
+  float3 posC = ReconstructViewPos((float2(depthPx) + 0.5) * invDepthSize, linC);
+  float3 posL = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize, linL);
+  float3 posR = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize, linR);
+  float3 posU = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize, linU);
+  float3 posD = ReconstructViewPos((float2(ClampTexCoord(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize, linD);
+  float3 dPdx = (abs(linR - linC) < abs(linC - linL)) ? (posR - posC) : (posC - posL);
+  float3 dPdy = (abs(linD - linC) < abs(linC - linU)) ? (posD - posC) : (posC - posU);
+  float3 n = cross(dPdy, dPdx);
+  float lenSq = dot(n, n);
+  return (lenSq > 1e-12) ? (n * rsqrt(lenSq)) : float3(0.0, 0.0, -1.0);
+}
+
+float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrueNormal,
+                          float4 trueNormalSample) {
+  float3 P = ReconstructViewPos(uv, linZ);
+  float3 Nv = ReconstructNormal(depthPx, linZ);
+  if (dot(Nv, normalize(-P)) < 0.0) {
+    Nv = -Nv;
+  }
+  float3 Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
+  if (hasValidTrueNormal) {
+    float3 cand = trueNormalSample.xyz * 2.0 - 1.0;
+    float l2 = dot(cand, cand);
+    if (l2 > 1e-4) {
+      cand *= rsqrt(l2);
+      if (dot(cand, Nw) < -0.35) {
+        cand = -cand;
+      }
+      Nw = cand;
+    }
+  }
+  return Nw;
+}
+    }
+
+    raw_hlsl {
+  bool gtaoActive = (flags & kFlagGtaoActive) != 0u;
+  bool contactActive = (flags & kFlagContactActive) != 0u;
+  bool halfResGtao = (flags & kFlagHalfResGtao) != 0u;
+  bool volfogActive = (flags & kFlagVolFogActive) != 0u;
+  bool isUnorm = (flags & kFlagIsUnormTarget) != 0u;
+  bool giActive = (flags & kFlagGiActive) != 0u;
+  bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
+  bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
+
+  if (gtaoActive && !halfResGtao) {
+    int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
+    int yBase = (int)(group_id.y * 16u) - 4;
+    int yMax = (int)max(1u, gtao_size.y) - 1;
+    gs_col[group_thread_id.x][group_thread_id.y] =
+        g_GtaoBlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y, 0, yMax), 0));
+    if (group_thread_id.y < 8u) {
+      gs_col[group_thread_id.x][group_thread_id.y + 16u] =
+          g_GtaoBlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y + 16, 0, yMax), 0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_Output[px];
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(size));
+  if ((debug_view == 10u || debug_view == 15u) && uv.x > split_pos) {
+    return;
+  }
+  bool giSkipBySplit = (debug_view == 21u && uv.x > split_pos);
+
+  int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZ = 65000.0;
+  bool isSky = false;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive) && depth_size.x > 0u && depth_size.y > 0u;
+  if (needDepth) {
+    linZ = g_LinearZHiz.Load(int3(depthPx, 0));
+    isSky = (linZ >= 64000.0);
+  }
+
+  float3 outRgb = src.rgb;
+  float4 trueAlbedoSample = float4(0.0, 0.0, 0.0, 0.0);
+  if (!isSky && hasGbufAlbedo) {
+    uint aw = 0u, ah = 0u;
+    g_GbufAlbedo.GetDimensions(aw, ah);
+    if (aw > 0u && ah > 0u) {
+      int2 aPx = ClampTexCoord(int2(uv * float2(aw, ah)), uint2(aw, ah));
+      trueAlbedoSample = g_GbufAlbedo.Load(int3(aPx, 0));
+    }
+  }
+  float4 trueNormalSample = float4(0.0, 0.0, 0.0, 0.0);
+  if (!isSky && hasGbufNormal) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 nPx = ClampTexCoord(int2(uv * float2(nw, nh)), uint2(nw, nh));
+      trueNormalSample = g_GbufNormal.Load(int3(nPx, 0));
+    }
+  }
+  bool isWater = (hasGbufNormal && trueNormalSample.a > 0.15 && trueNormalSample.a < 0.55) ||
+                 (hasGbufAlbedo && trueAlbedoSample.a > 0.15 && trueAlbedoSample.a < 0.55);
+  bool hasValidTrueAlbedo = (trueAlbedoSample.a > 0.55);
+  bool hasValidTrueNormal = (trueNormalSample.a > 0.55);
+  float3 cachedNw = float3(0.0, 1.0, 0.0);
+  bool hasCachedNw = false;
+
+  if (!isSky && !isWater && (gtaoActive || contactActive)) {
+    float3 aoFactor = float3(1.0, 1.0, 1.0);
+    if (gtaoActive) {
+      float aoVal = 1.0;
+      float aoZ = 65000.0;
+      if (!halfResGtao) {
+        int ly = (int)group_thread_id.y + 4;
+        float2 c = gs_col[group_thread_id.x][ly];
+        aoZ = c.g;
+        if (aoZ < 64000.0) {
+          float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+          float sigmaLog2 = gtao_depth_sigma * 1.44269504;
+          float sumAo = c.r;
+          float sumW = 1.0;
+          int r = clamp(gtao_blur_radius, 1, 4);
+          [loop]
+          for (int k = 1; k <= r; ++k) {
+            float baseW = (k == r) ? 0.5 : 1.0;
+            float2 sN = gs_col[group_thread_id.x][ly - k];
+            float2 sP = gs_col[group_thread_id.x][ly + k];
+            float dN = (sN.g - c.g) * invDenom;
+            float dP = (sP.g - c.g) * invDenom;
+            float wN = baseW * exp2(-dN * dN * sigmaLog2);
+            float wP = baseW * exp2(-dP * dP * sigmaLog2);
+            sumAo += sN.r * wN + sP.r * wP;
+            sumW += wN + wP;
+          }
+          aoVal = saturate(sumAo / max(sumW, 1e-6));
+        }
+      } else {
+        float2 gPos = uv * float2(gtao_size) - 0.5;
+        int2 basePx = int2(floor(gPos));
+        float2 fPos = gPos - float2(basePx);
+        float invDenom = 1.0 / max(linZ * 0.03, 0.08);
+        float sumAo = 0.0;
+        float sumW = 0.0;
+        float bestAo = 1.0;
+        float bestDiff = 1e30;
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy) {
+          [unroll]
+          for (int dx = 0; dx <= 1; ++dx) {
+            int2 tp = ClampTexCoord(basePx + int2(dx, dy), gtao_size);
+            float2 s = g_GtaoBlurH.Load(int3(tp, 0));
+            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+            float diff = abs(s.g - linZ);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              bestAo = s.r;
+            }
+            if (s.g < 64000.0) {
+              float d = diff * invDenom;
+              float w = wB * exp2(-d * d * 2.5);
+              sumAo += s.r * w;
+              sumW += w;
+            }
+          }
+        }
+        aoVal = (sumW > 1e-4) ? saturate(sumAo / sumW) : bestAo;
+        aoZ = linZ;
+      }
+
+      if (aoZ < 64000.0) {
+        float ao = saturate(aoVal);
+        float aoShaped = lerp(1.0, pow(max(ao, 1e-6), power * max(strength, 1.0)), saturate(strength));
+        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(src.rgb * 2.5);
+        float3 mb = MultiBounceAO(aoShaped, mbAlbedo);
+        aoFactor = lerp(aoShaped.xxx, mb, saturate(multi_bounce));
+      }
+    }
+
+    float3 contactFactor = float3(1.0, 1.0, 1.0);
+    if (contactActive) {
+      float csVis = saturate(g_ContactShadow.Load(int3(px, 0)).r);
+      float csOcc = saturate(1.0 - csVis);
+      if (csOcc > 0.001) {
+        if (sky_ambient_rgb.w > 0.5 && depth_size.x > 0u && depth_size.y > 0u) {
+          if (!hasCachedNw) {
+            cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+            hasCachedNw = true;
+          }
+          float3 Nw = cachedNw;
+          float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+          float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
+          float3 baseLight = max(hemiAmb + fillLight, float3(0.03, 0.03, 0.03));
+          float ndlSun = max(saturate(dot(Nw, sun_dir_world.xyz)), 0.15);
+          float3 sunLight = sun_color_rgb.rgb * ndlSun;
+          float3 dirShadowRatio = (baseLight + sunLight * (1.0 - shadow_darkness_rgb.rgb)) /
+                                  max(baseLight + sunLight, float3(1e-4, 1e-4, 1e-4));
+          dirShadowRatio = clamp(dirShadowRatio, float3(0.08, 0.08, 0.08), float3(1.0, 1.0, 1.0));
+          contactFactor = lerp(float3(1.0, 1.0, 1.0), dirShadowRatio, saturate(csOcc * contact_strength));
+        } else {
+          float f = lerp(1.0, csVis, saturate(contact_strength * 0.5));
+          contactFactor = float3(f, f, f);
+        }
+      }
+    }
+
+    float3 combined = aoFactor * contactFactor;
+    float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
+    float3 finalMod = lerp(combined, float3(1.0, 1.0, 1.0), protect);
+    outRgb = src.rgb * finalMod;
+  }
+
+  if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
+    float2 gPos = uv * float2(gi_half_size) - 0.5;
+    int2 basePx = int2(floor(gPos));
+    float2 fPos = gPos - float2(basePx);
+    float invDenom = 1.0 / max(linZ * 0.04, 0.12);
+    float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
+    float sumW = 0.0;
+    float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
+    float bestDiff = 1e30;
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = 0; dx <= 1; ++dx) {
+        int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
+        float tz = g_GiHalfDepth.Load(int3(tp, 0));
+        float4 giTap = g_GiFinal.Load(int3(tp, 0));
+        float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                   ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+        float diff = abs(abs(tz) - linZ);
+        if (tz > 0.0 && diff < bestDiff) {
+          bestDiff = diff;
+          fallbackGi = giTap;
+        }
+        if (tz > 0.0) {
+          float d = diff * invDenom;
+          float w = wB * exp2(-d * d * 2.5);
+          sumGi += giTap * w;
+          sumW += w;
+        }
+      }
+    }
+    float4 gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
+    float3 giIrr = max(gi.rgb, float3(0.0, 0.0, 0.0));
+    float vSky = saturate(gi.a);
+
+    float giLuma = dot(giIrr, float3(0.2126, 0.7152, 0.0722));
+    giIrr = max(lerp(giLuma.xxx, giIrr, max(gi_saturation, 0.0)), float3(0.0, 0.0, 0.0));
+
+    float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float3 estDirect = float3(0.22, 0.22, 0.24);
+    float litRatio = saturate(srcLuma * 2.0);
+    if (sky_ambient_rgb.w > 0.5) {
+      if (!hasCachedNw) {
+        cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+        hasCachedNw = true;
+      }
+      float3 Nw = cachedNw;
+      float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
+      float ndlSun = saturate(dot(Nw, sun_dir_world.xyz));
+      float3 sunLight = sun_color_rgb.rgb * ndlSun;
+      float3 baseLight = max(hemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
+                             float3(0.06, 0.06, 0.06));
+      float3 fullLight = max(hemiAmb + fillLight + sunLight, baseLight + 0.08);
+      float baseLuma = dot(baseLight, float3(0.2126, 0.7152, 0.0722));
+      float fullLuma = dot(fullLight, float3(0.2126, 0.7152, 0.0722));
+      litRatio = saturate((srcLuma - baseLuma * 0.35) / max(fullLuma * 0.45 - baseLuma * 0.35, 0.08));
+      estDirect = lerp(baseLight, fullLight, litRatio);
+    }
+    float3 estAlbedo = float3(0.28, 0.28, 0.28);
+    if (hasValidTrueAlbedo) {
+      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.04, 0.04, 0.04), float3(0.95, 0.95, 0.95));
+    } else {
+      float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
+                               float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
+      estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
+    }
+    float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
+
+    float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
+    float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
+    float maxGi = max(gi_max_brightness, 0.05);
+    float giPeak = max(indirect.r, max(indirect.g, indirect.b));
+    if (giPeak > 1e-5) {
+      float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+      indirect *= (compPeak / giPeak);
+    }
+
+    float lumaOut = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
+    float protectGi = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaOut);
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
+             indirect * (1.0 - protectGi * 0.85);
+    if (isUnorm) {
+      outRgb = float3(SoftKneeChannel(outRgb.r),
+                      SoftKneeChannel(outRgb.g),
+                      SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  if (volfogActive && volfog_half_size.x > 0u && volfog_half_size.y > 0u) {
+    float vfZ = isSky ? depth_far : linZ;
+    float2 halfPos = uv * float2(volfog_half_size) - 0.5;
+    int2 basePx = int2(floor(halfPos));
+    float2 fracPos = halfPos - float2(basePx);
+    float depthSigma = max(vfZ * 0.04, 0.15);
+    float invDepthSigma = 1.44269504 / depthSigma;
+
+    float4 sumFog = float4(0.0, 0.0, 0.0, 0.0);
+    float sumW = 0.0;
+    float4 fallbackFog = float4(0.0, 0.0, 0.0, 1.0);
+    float bestDiff = 1e30;
+    bool foundSkyMatch = false;
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = 0; dx <= 1; ++dx) {
+        int2 tapPx = ClampTexCoord(basePx + int2(dx, dy), volfog_half_size);
+        float tapDepthEnc = g_VolFogHalfDepth.Load(int3(tapPx, 0));
+        bool tapSky = (tapDepthEnc < 0.0);
+        float tapZ = abs(tapDepthEnc);
+        float4 tapFog = g_VolFogHist.Load(int3(tapPx, 0));
+
+        float wBilin = ((dx == 0) ? (1.0 - fracPos.x) : fracPos.x) *
+                       ((dy == 0) ? (1.0 - fracPos.y) : fracPos.y);
+        float wDepth = (tapSky == isSky)
+                           ? (isSky ? 1.0 : exp2(-abs(tapZ - vfZ) * invDepthSigma))
+                           : 0.0;
+        float w = wBilin * wDepth;
+        sumFog += tapFog * w;
+        sumW += w;
+
+        float diff = abs(tapZ - vfZ);
+        if (tapSky == isSky && (!foundSkyMatch || diff < bestDiff)) {
+          fallbackFog = tapFog;
+          bestDiff = diff;
+          foundSkyMatch = true;
+        } else if (!foundSkyMatch && diff < bestDiff) {
+          fallbackFog = tapFog;
+          bestDiff = diff;
+        }
+      }
+    }
+
+    float4 fog = (sumW > 1e-4) ? (sumFog / sumW) : fallbackFog;
+    float3 inscatter = max(fog.rgb, float3(0.0, 0.0, 0.0));
+    float trans = saturate(fog.a);
+
+    if (isSky) {
+      float skyS = max(volfog_sky_strength, 0.0);
+      inscatter *= skyS;
+      trans = lerp(1.0, trans, saturate(skyS * 0.30));
+    }
+
+    float maxB = max(volfog_max_brightness, 0.02);
+    float inPeak = max(inscatter.r, max(inscatter.g, inscatter.b));
+    if (inPeak > 1e-5) {
+      float compressed = (inPeak * maxB) / (inPeak + maxB);
+      inscatter *= (compressed / inPeak);
+    }
+    float srcPeak = max(outRgb.r, max(outRgb.g, outRgb.b));
+    float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
+    inscatter *= lerp(0.25, 1.0, headroom);
+
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
+    if (isUnorm) {
+      outRgb = float3(SoftKneeChannel(outRgb.r),
+                      SoftKneeChannel(outRgb.g),
+                      SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  g_Output[px] = float4(outRgb, src.a);
+    }
+}
+
+schedule Main {
+    run LinearZHiz;
+    run GtaoTraceGi;
+    run ContactShadow;
+    run GtaoComposite;
+}

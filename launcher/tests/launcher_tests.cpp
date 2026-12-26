@@ -2,6 +2,7 @@
 #include "config_io.h"
 #include "game_validator.h"
 #include "gpu_probe.h"
+#include "shader_compiler_runner.h"
 #include "updater.h"
 
 #include <chrono>
@@ -1560,6 +1561,149 @@ void TestUpdaterCore(const std::filesystem::path& temp_dir) {
   }
 }
 
+void TestShaderPrecompilerRunner(const std::filesystem::path& temp_dir) {
+  using namespace acfa_launcher;
+
+  // 1. FormatDriverVersion
+  {
+    const uint64_t ver = (32ULL << 48) | (0ULL << 32) | (16ULL << 16) | 2101ULL;
+    Expect(FormatDriverVersion(ver) == "32.0.16.2101", "FormatDriverVersion 4-part string");
+  }
+
+  // 2. ParseCompilerLine & ParsePipelineVersionOutput
+  {
+    const auto st = ParseCompilerLine("STAGE Compiling D3D12 pipelines");
+    Expect(st.kind == CompilerEventKind::kStage && st.stage == "Compiling D3D12 pipelines",
+           "ParseCompilerLine STAGE");
+
+    const auto pr = ParseCompilerLine("PROGRESS 48 1087 116 XVUs, 336 XPUs");
+    Expect(pr.kind == CompilerEventKind::kProgress && pr.done == 48 && pr.total == 1087 &&
+               pr.detail == "116 XVUs, 336 XPUs",
+           "ParseCompilerLine PROGRESS");
+
+    const auto dn = ParseCompilerLine(
+        "DONE shaders=380 psos=1087 hits=1087 compiled=0 plib_mb=19.71 elapsed_ms=5400");
+    Expect(dn.kind == CompilerEventKind::kDone && dn.done_result.ok &&
+               dn.done_result.shaders == 380 && dn.done_result.psos == 1087 &&
+               dn.done_result.hits == 1087 && dn.done_result.compiled == 0 &&
+               dn.done_result.elapsed_ms == 5400,
+           "ParseCompilerLine DONE");
+
+    const auto er = ParseCompilerLine("ERROR Failed to initialize headless D3D12");
+    Expect(er.kind == CompilerEventKind::kError &&
+               er.error_message == "Failed to initialize headless D3D12",
+           "ParseCompilerLine ERROR");
+
+    const auto pv = ParsePipelineVersionOutput("foo\nPIPELINE_VERSION 0xb8a59485\nbar\n");
+    Expect(pv.has_value() && *pv == 0xb8a59485u, "ParsePipelineVersionOutput hex");
+  }
+
+  // 3. EvaluateShaderCacheStatusWithVersion (compiled + invalidation triggers)
+  {
+    const auto root = temp_dir / "shader_eval";
+    const auto game_dir = root / "game";
+    const auto bind_dir = game_dir / "bind";
+    const auto user_dir = root / "user";
+    const auto local_dir = user_dir / "cache" / "shaders" / "local";
+    std::filesystem::create_directories(bind_dir);
+    std::filesystem::create_directories(local_dir);
+
+    const auto compiler_exe = root / "acfa_shader_compiler.exe";
+    const auto catalog_xpso = root / "acfa_pso_catalog.xpso";
+    const auto boot2nd_bnd = bind_dir / "boot_2nd.bnd";
+    const auto plib_path = local_dir / "d3d12_pso_cache.plib";
+    const auto state_path = local_dir / "precompile_state.ini";
+
+    { std::ofstream(compiler_exe, std::ios::binary) << "MZ"; }
+    { std::ofstream(game_dir / "default.xex", std::ios::binary) << "XEX2\0\0\0\0"; }
+    { std::ofstream(boot2nd_bnd, std::ios::binary) << "BND3_BOOT2ND_V1"; }
+    { std::ofstream(catalog_xpso, std::ios::binary) << "XPSO_CAT_V1"; }
+    { std::ofstream(plib_path, std::ios::binary) << "PLIB_BYTES_DATA"; }
+
+    const uint64_t boot_hash = ComputeFileFnv1a64(boot2nd_bnd);
+    const uint64_t cat_hash = ComputeFileFnv1a64(catalog_xpso);
+
+    ResolvedPaths paths;
+    paths.shader_compiler_exe = compiler_exe;
+    paths.catalog_xpso = catalog_xpso;
+    paths.user_root = user_dir;
+
+    LauncherSettings settings;
+    settings.game_root = PathToUtf8ForwardSlash(game_dir);
+    settings.resolution_scale = ResolutionScale::k1440p_2x;
+    settings.aa_mode = AaMode::kSmaa;
+    settings.upscaler_backend = UpscalerBackend::kOff;
+
+    GpuAdapterInfo gpu;
+    gpu.valid = true;
+    gpu.name = "Test RTX GPU";
+    gpu.vendor_id = 0x10DEu;
+    gpu.device_id = 0x2803u;
+    gpu.subsys_id = 0x51741462u;
+    gpu.revision = 0xA1u;
+    gpu.umd_driver_version = 0x0020000000100835ULL;
+    gpu.driver_version_str = FormatDriverVersion(gpu.umd_driver_version);
+
+    auto write_state = [&](uint32_t dev_id, uint64_t drv, uint32_t pver, int sx, int msaa_off,
+                           uint64_t bhash, uint64_t chash) {
+      std::ofstream out(state_path, std::ios::binary | std::ios::trunc);
+      out << "version=1\n"
+          << "vendor_id=0x10de\n"
+          << "device_id=0x" << std::hex << dev_id << std::dec << "\n"
+          << "subsys_id=0x51741462\n"
+          << "revision=0xa1\n"
+          << "umd_driver_version=0x" << std::hex << drv << std::dec << "\n"
+          << "pipeline_storage_version=0x" << std::hex << pver << std::dec << "\n"
+          << "resolution_scale_x=" << sx << "\n"
+          << "resolution_scale_y=" << sx << "\n"
+          << "resolution_scale_x_denom=1\n"
+          << "resolution_scale_y_denom=1\n"
+          << "disable_2x_msaa=" << msaa_off << "\n"
+          << "catalog_hash=0x" << std::hex << chash << std::dec << "\n"
+          << "boot2nd_hash=0x" << std::hex << bhash << std::dec << "\n"
+          << "compiled_shaders=380\n"
+          << "compiled_psos=1087\n";
+    };
+
+    write_state(0x2803u, 0x0020000000100835ULL, 0xb8a59485u, 2, 1, boot_hash, cat_hash);
+    const auto ok_st = EvaluateShaderCacheStatusWithVersion(paths, settings, gpu, 0xb8a59485u);
+    Expect(ok_st.state == ShaderCacheState::kCompiled && ok_st.compiled_psos == 1087,
+           "Valid cache evaluates to kCompiled");
+
+    // Settings change (resolution) -> kNeedsCompile
+    LauncherSettings res_changed = settings;
+    res_changed.resolution_scale = ResolutionScale::k2160p_3x;
+    const auto res_st = EvaluateShaderCacheStatusWithVersion(paths, res_changed, gpu, 0xb8a59485u);
+    Expect(res_st.state == ShaderCacheState::kNeedsCompile,
+           "Resolution change invalidates shader cache");
+
+    // Engine pipeline version change -> kNeedsCompile
+    const auto ver_st = EvaluateShaderCacheStatusWithVersion(paths, settings, gpu, 0x11223344u);
+    Expect(ver_st.state == ShaderCacheState::kNeedsCompile,
+           "Pipeline storage version change invalidates shader cache");
+
+    // Driver update -> kNeedsCompile
+    GpuAdapterInfo drv_gpu = gpu;
+    drv_gpu.umd_driver_version += 1;
+    const auto drv_st = EvaluateShaderCacheStatusWithVersion(paths, settings, drv_gpu, 0xb8a59485u);
+    Expect(drv_st.state == ShaderCacheState::kNeedsCompile,
+           "Driver update invalidates shader cache");
+
+    // Archive hash change -> kNeedsCompile
+    write_state(0x2803u, 0x0020000000100835ULL, 0xb8a59485u, 2, 1, boot_hash ^ 1ULL, cat_hash);
+    const auto bnd_st = EvaluateShaderCacheStatusWithVersion(paths, settings, gpu, 0xb8a59485u);
+    Expect(bnd_st.state == ShaderCacheState::kNeedsCompile,
+           "boot_2nd.bnd hash change invalidates shader cache");
+
+    // Missing compiler -> kMissingCompiler
+    ResolvedPaths no_comp = paths;
+    no_comp.shader_compiler_exe = root / "missing_compiler.exe";
+    const auto mc_st = EvaluateShaderCacheStatusWithVersion(no_comp, settings, gpu, 0xb8a59485u);
+    Expect(mc_st.state == ShaderCacheState::kMissingCompiler,
+           "Missing compiler evaluates to kMissingCompiler");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1576,6 +1720,7 @@ int main() {
   TestUpscalingDlssAndReflexRoundTrip(temp_dir);
   TestSavePathsAndMigration(temp_dir);
   TestUpdaterCore(temp_dir);
+  TestShaderPrecompilerRunner(temp_dir);
 
   std::filesystem::remove_all(temp_dir, ec);
 

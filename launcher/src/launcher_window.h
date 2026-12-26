@@ -23,6 +23,7 @@
 #include "game_validator.h"
 #include "gpu_probe.h"
 #include "paths.h"
+#include "shader_compiler_runner.h"
 #include "updater.h"
 
 namespace acfa_launcher {
@@ -79,6 +80,7 @@ class LauncherWindow {
   LauncherSettings GatherSettingsFromControls() const;
 
   void RefreshValidation();
+  void RefreshShaderCacheStatus();
   void RefreshSaveStatus(bool attempt_auto_migrate);
   bool RunManualSaveImport(bool allow_replace_existing);
   void RefreshExtractButtonState();
@@ -90,11 +92,13 @@ class LauncherWindow {
   void SetUpdateFooterStatus(const std::wstring& text, double progress_fraction = -1.0,
                              bool is_success = false);
   void InvalidateCard1Status();
+  void InvalidateShaderCard();
   void InvalidateRectLogical(int x, int y, int w, int h);
 
   void OnBrowseIso();
   void OnBrowseFolder();
   void OnExtractOrCancel();
+  bool OnCompileShaders(bool from_play_prompt);
   void StartBackgroundUpdateCheck();
   void OnCheckOrCancelUpdate();
   bool ShowUpdateAvailableDialog(const UpdateCheckResult& result);
@@ -111,6 +115,7 @@ class LauncherWindow {
   std::wstring PickFileIso();
   std::wstring PickFolder(const std::filesystem::path& initial_dir, const wchar_t* title);
   void AddControlTooltip(HWND ctrl, const wchar_t* text);
+  void UpdateControlTooltip(HWND ctrl, const wchar_t* text);
   void AddRectTooltip(UINT_PTR id, const RECT& rect, const wchar_t* text);
   int Scale(int logical_px) const;
   RECT ScaleRect(int x, int y, int w, int h) const;
@@ -162,6 +167,7 @@ class LauncherWindow {
   HWND check_volfog_ = nullptr;
   HWND tooltip_hwnd_ = nullptr;
 
+  HWND btn_compile_shaders_ = nullptr;
   HWND btn_update_ = nullptr;
   HWND btn_save_ = nullptr;
   HWND btn_play_ = nullptr;
@@ -182,6 +188,8 @@ class LauncherWindow {
   LauncherSettings settings_;
   GpuAdapterInfo gpu_info_;
   ValidationResult validation_;
+  ShaderCacheStatus shader_status_;
+  std::wstring compile_tooltip_text_;
   IsoExtractor extractor_;
   LauncherUpdater updater_;
   bool updating_path_text_ = false;

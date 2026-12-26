@@ -1,0 +1,456 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Display-Referred Post-FX Cartridge
+// Single-source Cinder (.cnd) cartridge for Image Grade + Sharpen:
+//   Passes: ImageGrade, ImageGradeInPlace, SharpenCas, SharpenIntelligent
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_post_fx.gen.hpp
+//       (AcfaImageGradeConstants 64B + AcfaSharpenConstants 32B + static_asserts + IPC slots)
+//     - shaders/bytecode/d3d12_5_1/acfa_image_grade{_inplace}_cs.h
+//     - shaders/bytecode/d3d12_5_1/acfa_sharpen_{cas,intelligent}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaPostFx
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+float3 SrgbToLinear(float3 c) {
+  float3 lo = c * (1.0 / 12.92);
+  float3 hi = pow(max((c + 0.055) * (1.0 / 1.055), 0.0), 2.4);
+  return lerp(hi, lo, step(c, float3(0.04045, 0.04045, 0.04045)));
+}
+
+float3 LinearToSrgb(float3 c) {
+  float3 lo = c * 12.92;
+  float3 hi = 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055;
+  return lerp(hi, lo, step(c, float3(0.0031308, 0.0031308, 0.0031308)));
+}
+
+float3 SafeColor(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return saturate(c);
+}
+
+float Luma709(float3 c) {
+  return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 ToCasSpace(float3 c) {
+  c = SafeColor(c);
+  return c * c;
+}
+
+float3 FromCasSpace(float3 c) {
+  return sqrt(saturate(c));
+}
+}
+
+tunables {
+    sharpen_strength     : f32 = 0.35  range(0.0..1.0)  ini("ACFA_POST", "SharpenStrength")    ui("Sharpen Strength");
+    sharpen_noise_floor  : f32 = 0.012 range(0.002..0.1) ini("ACFA_POST", "SharpenNoiseFloor") ui("Sharpen Noise Floor");
+    sharpen_edge_protect : f32 = 0.55  range(0.0..1.0)  ini("ACFA_POST", "SharpenEdgeProtect") ui("Sharpen Edge Protect");
+    sharpen_halo_limit   : f32 = 0.045 range(0.0..0.3)  ini("ACFA_POST", "SharpenHaloLimit")   ui("Sharpen Halo Limit");
+}
+
+cbuffer AcfaImageGradeConstants layout(cbuffer16) {
+    size            : u32x2;
+    exposure        : f32;
+    brightness      : f32;
+    inv_gamma       : f32;
+    contrast        : f32;
+    log2_shadows    : f32;
+    log2_highlights : f32;
+    saturation      : f32;
+    vibrance        : f32;
+    flags           : u32;
+    pad0            : f32;
+    linear_scale    : f32x4;
+}
+
+cbuffer AcfaSharpenConstants layout(cbuffer16) {
+    width        : u32;
+    height       : u32;
+    flags        : u32;
+    strength     : f32 = tunables.sharpen_strength;
+    noise_floor  : f32 = tunables.sharpen_noise_floor;
+    edge_protect : f32 = tunables.sharpen_edge_protect;
+    halo_limit   : f32 = tunables.sharpen_halo_limit;
+    pad0         : f32;
+}
+
+resources {
+    import g_Input  : Tex2D<RGBA16F, Color<SRGB>> state(SRV, restore: SRV);
+    import g_Output : Tex2D<RGBA16F, Color<SRGB>> state(UAV, restore: SRV, allow_uav);
+}
+
+// ============================================================================
+// Pass 1: Image Grade (SRV -> UAV)
+// ============================================================================
+pass ImageGrade : compute(8, 8, 1) {
+    cbuf(AcfaImageGradeConstants);
+    reads(g_Input);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_image_grade_cs");
+    bytecode_sym("kAcfaImageGradeCS");
+    bytecode_file("acfa_image_grade_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_Input.Load(int3(px, 0));
+  float3 col = saturate(src.rgb);
+
+  bool hasLinearScale = any(abs(linear_scale.xyz - float3(1.0, 1.0, 1.0)) > 1e-4);
+  bool hasShHi = (flags & 1u) != 0u;
+  if (hasLinearScale || hasShHi) {
+    float3 lin = SrgbToLinear(col) * linear_scale.xyz;
+    if (hasShHi) {
+      float L = dot(max(lin, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+      float Lp = pow(saturate(L), 1.0 / 2.2);
+      float w_sh = 1.0 - smoothstep(0.0, 0.55, Lp);
+      float w_hi = smoothstep(0.45, 1.0, Lp);
+      lin *= exp2(log2_shadows * w_sh + log2_highlights * w_hi);
+    }
+    col = LinearToSrgb(saturate(lin));
+  }
+
+  if ((flags & 2u) != 0u) {
+    col = pow(max(col, float3(0.0, 0.0, 0.0)), inv_gamma);
+  }
+
+  col = saturate((col - 0.5) * contrast + 0.5);
+  col = saturate(col + (brightness - 1.0) * 0.5);
+
+  float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+  col = saturate(lerp(luma.xxx, col, saturation));
+
+  if (abs(vibrance - 1.0) > 1e-4) {
+    float maxC = max(col.r, max(col.g, col.b));
+    float minC = min(col.r, min(col.g, col.b));
+    float sat = maxC - minC;
+    float vf = max(1.0 + (vibrance - 1.0) * (1.0 - sat), 0.0);
+    float luma2 = dot(col, float3(0.2126, 0.7152, 0.0722));
+    col = saturate(lerp(luma2.xxx, col, vf));
+  }
+
+  g_Output[px] = float4(saturate(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 2: Image Grade In-Place (UAV RMW)
+// ============================================================================
+pass ImageGradeInPlace : compute(8, 8, 1) {
+    cbuf(AcfaImageGradeConstants);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_image_grade_inplace_cs");
+    bytecode_sym("kAcfaImageGradeInPlaceCS");
+    bytecode_file("acfa_image_grade_inplace_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_Output[px];
+  float3 col = saturate(src.rgb);
+
+  bool hasLinearScale = any(abs(linear_scale.xyz - float3(1.0, 1.0, 1.0)) > 1e-4);
+  bool hasShHi = (flags & 1u) != 0u;
+  if (hasLinearScale || hasShHi) {
+    float3 lin = SrgbToLinear(col) * linear_scale.xyz;
+    if (hasShHi) {
+      float L = dot(max(lin, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+      float Lp = pow(saturate(L), 1.0 / 2.2);
+      float w_sh = 1.0 - smoothstep(0.0, 0.55, Lp);
+      float w_hi = smoothstep(0.45, 1.0, Lp);
+      lin *= exp2(log2_shadows * w_sh + log2_highlights * w_hi);
+    }
+    col = LinearToSrgb(saturate(lin));
+  }
+
+  if ((flags & 2u) != 0u) {
+    col = pow(max(col, float3(0.0, 0.0, 0.0)), inv_gamma);
+  }
+
+  col = saturate((col - 0.5) * contrast + 0.5);
+  col = saturate(col + (brightness - 1.0) * 0.5);
+
+  float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+  col = saturate(lerp(luma.xxx, col, saturation));
+
+  if (abs(vibrance - 1.0) > 1e-4) {
+    float maxC = max(col.r, max(col.g, col.b));
+    float minC = min(col.r, min(col.g, col.b));
+    float sat = maxC - minC;
+    float vf = max(1.0 + (vibrance - 1.0) * (1.0 - sat), 0.0);
+    float luma2 = dot(col, float3(0.2126, 0.7152, 0.0722));
+    col = saturate(lerp(luma2.xxx, col, vf));
+  }
+
+  g_Output[px] = float4(saturate(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 3: AMD FidelityFX CAS (LDS 10x10 Tile)
+// ============================================================================
+pass SharpenCas : compute(8, 8, 1) {
+    cbuf(AcfaSharpenConstants);
+    reads(g_Input);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_sharpen_cas_cs");
+    bytecode_sym("kAcfaSharpenCasCS");
+    bytecode_file("acfa_sharpen_cas_cs.h");
+
+    preamble_hlsl {
+groupshared float4 gs_rgba[10][10];
+
+void PreloadTile(uint3 gid, uint3 gtid) {
+  int2 maxCoord = int2((int)max(width, 1u) - 1, (int)max(height, 1u) - 1);
+  int2 tileBase = int2((int)(gid.x * 8u) - 1, (int)(gid.y * 8u) - 1);
+  uint flat = gtid.y * 8u + gtid.x;
+  [unroll]
+  for (uint k = 0u; k < 2u; ++k) {
+    uint idx = flat + k * 64u;
+    if (idx < 100u) {
+      uint ly = idx / 10u;
+      uint lx = idx - ly * 10u;
+      int2 p = clamp(tileBase + int2((int)lx, (int)ly), int2(0, 0), maxCoord);
+      gs_rgba[ly][lx] = g_Input.Load(int3(p, 0));
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+}
+    }
+
+    raw_hlsl {
+  PreloadTile(group_id, group_thread_id);
+  if (dispatch_id.x >= width || dispatch_id.y >= height) {
+    return;
+  }
+
+  const uint lx = group_thread_id.x + 1u;
+  const uint ly = group_thread_id.y + 1u;
+  const int2 px = int2((int)dispatch_id.x, (int)dispatch_id.y);
+  const float4 eRaw = gs_rgba[ly][lx];
+  const float s = saturate(strength);
+  const bool debugMask = (flags & 1u) != 0u;
+  const bool splitAB = (flags & 2u) != 0u;
+
+  if (splitAB) {
+    const uint mid = width / 2u;
+    if (dispatch_id.x + 1u < mid) {
+      g_Output[px] = eRaw;
+      return;
+    }
+    if (dispatch_id.x + 1u >= mid && dispatch_id.x <= mid) {
+      g_Output[px] = float4(1.0, 0.35, 0.05, eRaw.a);
+      return;
+    }
+  }
+
+  if (s <= 1e-4 && !debugMask) {
+    g_Output[px] = eRaw;
+    return;
+  }
+
+  const float3 a = ToCasSpace(gs_rgba[ly - 1u][lx - 1u].rgb);
+  const float3 b = ToCasSpace(gs_rgba[ly - 1u][lx     ].rgb);
+  const float3 c = ToCasSpace(gs_rgba[ly - 1u][lx + 1u].rgb);
+  const float3 d = ToCasSpace(gs_rgba[ly     ][lx - 1u].rgb);
+  const float3 e = ToCasSpace(eRaw.rgb);
+  const float3 f = ToCasSpace(gs_rgba[ly     ][lx + 1u].rgb);
+  const float3 g = ToCasSpace(gs_rgba[ly + 1u][lx - 1u].rgb);
+  const float3 h = ToCasSpace(gs_rgba[ly + 1u][lx     ].rgb);
+  const float3 k = ToCasSpace(gs_rgba[ly + 1u][lx + 1u].rgb);
+
+  float3 mnRGB = min(min(d, e), min(f, min(b, h)));
+  float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, k)));
+  mnRGB += mnRGB2;
+
+  float3 mxRGB = max(max(d, e), max(f, max(b, h)));
+  float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, k)));
+  mxRGB += mxRGB2;
+
+  float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
+  float3 ampRGB = saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB);
+  ampRGB = sqrt(ampRGB);
+
+  const float peak = -rcp(lerp(8.0, 5.0, s));
+  float3 wRGB = ampRGB * peak;
+
+  if (debugMask) {
+    float m = saturate(Luma709(ampRGB) * max(s, 0.01) * 1.35);
+    g_Output[px] = float4(lerp(float3(0.03, 0.04, 0.08), float3(0.15, 0.92, 0.85), m), eRaw.a);
+    return;
+  }
+
+  float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
+  float3 outWork = ((b + d + f + h) * wRGB + e) * rcpWeightRGB;
+  g_Output[px] = float4(FromCasSpace(outWork), eRaw.a);
+    }
+}
+
+// ============================================================================
+// Pass 4: Scharr Structure-Tensor 5-Cue Intelligent Sharpen (LDS 10x10 Tile)
+// ============================================================================
+pass SharpenIntelligent : compute(8, 8, 1) {
+    cbuf(AcfaSharpenConstants);
+    reads(g_Input);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_sharpen_intelligent_cs");
+    bytecode_sym("kAcfaSharpenIntelligentCS");
+    bytecode_file("acfa_sharpen_intelligent_cs.h");
+
+    preamble_hlsl {
+groupshared float4 gs_rgba[10][10];
+
+void PreloadTile(uint3 gid, uint3 gtid) {
+  int2 maxCoord = int2((int)max(width, 1u) - 1, (int)max(height, 1u) - 1);
+  int2 tileBase = int2((int)(gid.x * 8u) - 1, (int)(gid.y * 8u) - 1);
+  uint flat = gtid.y * 8u + gtid.x;
+  [unroll]
+  for (uint k = 0u; k < 2u; ++k) {
+    uint idx = flat + k * 64u;
+    if (idx < 100u) {
+      uint ly = idx / 10u;
+      uint lx = idx - ly * 10u;
+      int2 p = clamp(tileBase + int2((int)lx, (int)ly), int2(0, 0), maxCoord);
+      gs_rgba[ly][lx] = g_Input.Load(int3(p, 0));
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+}
+    }
+
+    raw_hlsl {
+  PreloadTile(group_id, group_thread_id);
+  if (dispatch_id.x >= width || dispatch_id.y >= height) {
+    return;
+  }
+
+  const uint lx = group_thread_id.x + 1u;
+  const uint ly = group_thread_id.y + 1u;
+  const int2 px = int2((int)dispatch_id.x, (int)dispatch_id.y);
+  const float4 eRaw = gs_rgba[ly][lx];
+  const float s = saturate(strength);
+  const bool debugMask = (flags & 1u) != 0u;
+  const bool splitAB = (flags & 2u) != 0u;
+
+  if (splitAB) {
+    const uint mid = width / 2u;
+    if (dispatch_id.x + 1u < mid) {
+      g_Output[px] = eRaw;
+      return;
+    }
+    if (dispatch_id.x + 1u >= mid && dispatch_id.x <= mid) {
+      g_Output[px] = float4(0.15, 0.88, 0.95, eRaw.a);
+      return;
+    }
+  }
+
+  if (s <= 1e-4 && !debugMask) {
+    g_Output[px] = eRaw;
+    return;
+  }
+
+  const float3 a = SafeColor(gs_rgba[ly - 1u][lx - 1u].rgb);
+  const float3 b = SafeColor(gs_rgba[ly - 1u][lx     ].rgb);
+  const float3 c = SafeColor(gs_rgba[ly - 1u][lx + 1u].rgb);
+  const float3 d = SafeColor(gs_rgba[ly     ][lx - 1u].rgb);
+  const float3 e = SafeColor(eRaw.rgb);
+  const float3 f = SafeColor(gs_rgba[ly     ][lx + 1u].rgb);
+  const float3 g = SafeColor(gs_rgba[ly + 1u][lx - 1u].rgb);
+  const float3 h = SafeColor(gs_rgba[ly + 1u][lx     ].rgb);
+  const float3 k = SafeColor(gs_rgba[ly + 1u][lx + 1u].rgb);
+
+  const float yA = Luma709(a), yB = Luma709(b), yC = Luma709(c);
+  const float yD = Luma709(d), yE = Luma709(e), yF = Luma709(f);
+  const float yG = Luma709(g), yH = Luma709(h), yK = Luma709(k);
+
+  const float ringMin = min(min(min(yA, yB), min(yC, yD)), min(min(yF, yG), min(yH, yK)));
+  const float ringMax = max(max(max(yA, yB), max(yC, yD)), max(max(yF, yG), max(yH, yK)));
+  const float minY = min(ringMin, yE);
+  const float maxY = max(ringMax, yE);
+  const float localRange = maxY - minY;
+  const float ringRange = ringMax - ringMin;
+
+  const float gx = ((3.0 * yC + 10.0 * yF + 3.0 * yK) - (3.0 * yA + 10.0 * yD + 3.0 * yG)) * (1.0 / 32.0);
+  const float gy = ((3.0 * yG + 10.0 * yH + 3.0 * yK) - (3.0 * yA + 10.0 * yB + 3.0 * yC)) * (1.0 / 32.0);
+  const float gradSq = gx * gx + gy * gy + 1e-10;
+  const float invGrad = rsqrt(gradSq);
+  const float gradMag = gradSq * invGrad;
+
+  const float dH = (yD + yF) * 0.5 - yE;
+  const float dV = (yB + yH) * 0.5 - yE;
+  const float dD1 = (yA + yK) * 0.5 - yE;
+  const float dD2 = (yC + yG) * 0.5 - yE;
+
+  const float lapIso = (dH + dV) * 0.35 + (dD1 + dD2) * 0.15;
+
+  const float2 nDir = float2(gx, gy) * invGrad;
+  const float nx2 = nDir.x * nDir.x;
+  const float ny2 = nDir.y * nDir.y;
+  const float nDiag1 = (nDir.x + nDir.y) * 0.70710678;
+  const float nDiag2 = (nDir.x - nDir.y) * 0.70710678;
+  const float lapAcross = 0.5 * (nx2 * dH + ny2 * dV + (nDiag1 * nDiag1) * dD1 + (nDiag2 * nDiag2) * dD2);
+
+  const float coherence = saturate((gradMag * 2.2) / max(localRange + 0.02, 1e-4));
+  const float detailLap = lerp(lapIso, lapAcross, coherence * 0.75);
+
+  const float nFloor = max(noise_floor, 0.002);
+  const float gNoise = smoothstep(nFloor, nFloor * 4.5, localRange);
+  const float gShadow = smoothstep(0.012, 0.075, yE);
+  const float eProt = saturate(edge_protect);
+  const float gContrast = 1.0 - smoothstep(0.28, 0.72, localRange) * eProt;
+
+  const float overshootCenter = max(max(yE - ringMax, ringMin - yE), 0.0);
+  const float impulseRatio = overshootCenter / max(ringRange + 0.025, 1e-4);
+  const float gImpulse = 1.0 - smoothstep(0.25, 0.90, impulseRatio) * 0.85;
+  const float gHighlight = 1.0 - smoothstep(0.76, 0.96, maxY) * 0.85;
+
+  const float softDetailBoost = 1.0 + 0.30 * smoothstep(0.02, 0.14, localRange) * (1.0 - smoothstep(0.18, 0.45, localRange));
+  const float gate = saturate(gNoise * gShadow * gContrast * gImpulse * gHighlight * softDetailBoost);
+
+  if (debugMask) {
+    float sVis = max(s, 0.01);
+    float3 col = lerp(float3(0.02, 0.03, 0.07), float3(0.10, 0.88, 0.72), saturate(gate * sVis * 1.4));
+    col = lerp(col, float3(1.0, 0.82, 0.20), saturate((gate - 0.65) * 2.5 * sVis));
+    g_Output[px] = float4(col, eRaw.a);
+    return;
+  }
+
+  const float deltaY = (-detailLap) * (s * 2.10) * gate;
+  const float softOvershoot = lerp(halo_limit, 0.30, gContrast * gNoise * gImpulse * gHighlight);
+  const float haloPad = softOvershoot * localRange * s;
+  const float newY = clamp(yE + deltaY, max(0.0, minY - haloPad), min(1.0, maxY + haloPad));
+
+  float3 outWork;
+  if (yE > 0.02) {
+    const float ratio = clamp(newY / yE, 0.5, 1.85);
+    outWork = e * ratio;
+  } else {
+    outWork = max(e + (newY - yE), 0.0);
+  }
+
+  g_Output[px] = float4(saturate(outWork), eRaw.a);
+    }
+}
+
+schedule Main {
+    run ImageGrade;
+    run SharpenIntelligent;
+}

@@ -25,6 +25,7 @@ add_library(acfa_launcher_core STATIC
     src/config_io.cpp
     src/extractor.cpp
     src/gpu_probe.cpp
+    src/shader_compiler_runner.cpp
     src/updater.cpp
     ../src/acfa_save_paths.cpp
 )
@@ -51,6 +52,7 @@ endif()
 add_executable(acfa_launcher WIN32
     src/main.cpp
     src/launcher_window.cpp
+    src/shader_progress_dialog.cpp
 )
 target_link_libraries(acfa_launcher PRIVATE
     acfa_launcher_core

@@ -1,0 +1,966 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Unified 7-Pass RUBICON-GI Cartridge
+// Single-source Cinder (.cnd) graph for the 4 MiB World-Space Radiance Hash-Grid
+// + Bent-Normal Hybrid GI pipeline:
+//   Passes: GiInject -> GiCsmSeed -> GiHashResolve -> GiGather
+//           -> GiTemporal -> GiBlurH -> GiBlurV
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_rubicon_gi.gen.hpp
+//       (All 6 ABI-verified CB structs + static_asserts + rotating bank layout +
+//        exact 7-pass barrier schedule + IPC slot manifest)
+//     - 7 SM 5.1 bytecode headers in shaders/bytecode/d3d12_5_1/acfa_gi_*_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaRubiconGi
+    targets(dx12_sm51)
+    profile("acfa")
+
+include_hlsl("acfa_gi_common.hlsli");
+
+tunables {
+    csm_seed_strength     : f32 = 0.65 range(0.0..3.0)  ini("ACFA_GI", "CsmSeedStrength")     ui("GI CSM Seed Strength");
+    ema_alpha             : f32 = 0.04 range(0.02..1.0) ini("ACFA_GI", "HashEmaAlpha")        ui("GI Hash EMA Alpha");
+    near_bounce_strength  : f32 = 0.85 range(0.0..3.0)  ini("ACFA_GI", "NearBounceStrength")  ui("GI Near Bounce");
+    world_bounce_strength : f32 = 1.00 range(0.0..3.0)  ini("ACFA_GI", "WorldBounceStrength") ui("GI World Bounce");
+    temporal_blend        : f32 = 0.72 range(0.0..0.96) ini("ACFA_GI", "TemporalBlend")       ui("GI Temporal Blend");
+    blur_depth_sigma      : f32 = 2.00 range(0.5..8.0)  ini("ACFA_GI", "BlurDepthSigma")      ui("GI Blur Depth Sigma");
+}
+
+// --- All 6 ABI-verified RUBICON-GI Constant Buffers (single source of truth) ---
+
+cbuffer AcfaGiInjectConstants layout(cbuffer16) {
+    color_size     : u32x2;
+    depth_size     : u32x2;
+    inject_size    : u32x2;
+    frame_index    : u32;
+    flags          : u32;
+    depth_near     : f32;
+    depth_far      : f32;
+    inv_fx         : f32;
+    inv_fy         : f32;
+    cam_pos_world  : f32x4;
+    view_row0      : f32x4;
+    view_row1      : f32x4;
+    view_row2      : f32x4;
+    inv_view_proj  : f32x4x4;
+    prev_view_proj : f32x4x4;
+}
+
+cbuffer AcfaGiCsmSeedConstants layout(cbuffer16) {
+    shadow_size        : u32x2;
+    frame_index        : u32;
+    valid_cascade_mask : u32;
+    seed_strength      : f32 = tunables.csm_seed_strength;
+    pad0               : f32;
+    pad1               : f32;
+    pad2               : f32;
+    cam_pos_world      : f32x4;
+    sun_dir_world      : f32x4;
+    sun_color_rgb      : f32x4;
+    ground_tint_rgb    : f32x4;
+    csm_rects          : f32x4[4];
+    inv_csm_rows       : f32x4[16];
+}
+
+cbuffer AcfaGiHashResolveConstants layout(cbuffer16) {
+    frame_index : u32;
+    flags       : u32;
+    ema_alpha   : f32 = tunables.ema_alpha;
+    pad0        : u32;
+}
+
+cbuffer AcfaGiGatherConstants layout(cbuffer16) {
+    half_size             : u32x2;
+    depth_size            : u32x2;
+    frame_index           : u32;
+    flags                 : u32;
+    depth_near            : f32;
+    depth_far             : f32;
+    inv_fx                : f32;
+    inv_fy                : f32;
+    near_bounce_strength  : f32 = tunables.near_bounce_strength;
+    world_bounce_strength : f32 = tunables.world_bounce_strength;
+    cam_pos_world         : f32x4;
+    view_row0             : f32x4;
+    view_row1             : f32x4;
+    view_row2             : f32x4;
+    sky_ambient_rgb       : f32x4;
+    ground_ambient_rgb    : f32x4;
+    inv_view_proj         : f32x4x4;
+    cur_jitter_px         : f32x2;
+    pad_jit               : f32x2;
+}
+
+cbuffer AcfaGiTemporalConstants layout(cbuffer16) {
+    half_size      : u32x2;
+    depth_size     : u32x2;
+    flags          : u32;
+    depth_near     : f32;
+    depth_far      : f32;
+    temporal_blend : f32 = tunables.temporal_blend;
+    inv_view_proj  : f32x4x4;
+    prev_view_proj : f32x4x4;
+    cur_jitter_px  : f32x2;
+    prev_jitter_px : f32x2;
+}
+
+cbuffer AcfaGiBlurConstants layout(cbuffer16) {
+    half_size   : u32x2;
+    depth_sigma : f32 = tunables.blur_depth_sigma;
+    pad0        : u32;
+}
+
+// --- Resources & GPU Epoch Lifetimes ---
+
+resources {
+    // External host & upstream foundation inputs
+    import g_SceneColor    : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_LinearZ       : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_DynVel        : Tex2D<RG16F,            Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_GbufNormal    : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
+    import g_ShadowAtlas   : Tex2D<R32F,             Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_BentTex       : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_NearBounceTex : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+
+    // 4 MiB L2-resident world-space radiance hash-grid (Fixed size: survives resolution switches!)
+    persistent(key: Fixed)
+        g_HashBuf : RawBuffer<R32_TYPELESS>;
+
+    // Viewport-keyed persistent half-res GI outputs & ping-pong temporal history
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_GiRawOut : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_GiHalfDepth[2] : Tex2D<R32F, Depth<LinearZ>> size(HalfViewport);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_Hist[2] : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+
+    frame_local
+        g_GiBlurH : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+}
+
+// ============================================================================
+// Pass 1: Screen-Space Radiance Injection into 4 MiB World Hash-Grid
+// ============================================================================
+pass GiInject : compute(8, 8, 1) {
+    cbuf(AcfaGiInjectConstants);
+    reads(g_SceneColor, g_LinearZ, g_DynVel, g_GbufNormal);
+    writes(g_HashBuf);
+    dispatch(ceil_div(Viewport.x, 64), ceil_div(Viewport.y, 64), 1);
+    ipc_slot("acfa_gi_inject_cs");
+    bytecode_sym("kAcfaGiInjectCS");
+    bytecode_file("acfa_gi_inject_cs.h");
+
+    preamble_hlsl {
+void InjectCell(float3 worldPos, uint lvl, float3 rad, float3 nWorld, uint weight, uint frameIdx) {
+  float cellSize = GiCellSize(lvl);
+  int3 cell = int3(floor(worldPos / cellSize));
+  uint primary = 0u;
+  uint checksum = 0u;
+  GiHashKey(cell, lvl, primary, checksum);
+
+  uint baseOff = primary * kGiHashStrideBytes;
+  uint existing = 0u;
+  g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
+  if (existing == 0u || existing == checksum) {
+    uint rQ = (uint)round(rad.r * kGiFixedScale * float(weight));
+    uint gQ = (uint)round(rad.g * kGiFixedScale * float(weight));
+    uint bQ = (uint)round(rad.b * kGiFixedScale * float(weight));
+    g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
+    g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
+    g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
+    g_HashBuf.InterlockedAdd(baseOff + 16u, weight);
+    if (existing == 0u) {
+      // Lock cell normal on creation so multi-wall 20m/64m cells never race-flip normals each frame!
+      g_HashBuf.Store(baseOff + 28u, GiPackMeta(nWorld, frameIdx));
+    } else {
+      // Preserve locked normal bits (low 16 bits); refresh frame timestamp (high 16 bits) only.
+      uint oldMeta = g_HashBuf.Load(baseOff + 28u);
+      uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frameIdx & 0xFFFFu) << 16u);
+      g_HashBuf.Store(baseOff + 28u, refreshedMeta);
+    }
+  } else {
+    uint meta = g_HashBuf.Load(baseOff + 28u);
+    if (GiFrameAge(frameIdx, meta) > kGiHashStaleFrames) {
+      g_HashBuf.Store(baseOff + 0u, checksum);
+      g_HashBuf.Store(baseOff + 28u, GiPackMeta(nWorld, frameIdx));
+    }
+  }
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= inject_size.x || dispatch_id.y >= inject_size.y) {
+    return;
+  }
+
+  // Stratified 8x8 per-frame subpixel jitter (1/64 rate — 4x less L2 atomic contention).
+  uint jIdx = frame_index & 63u;
+  uint2 jitterPx = uint2(jIdx & 7u, (jIdx >> 3u) & 7u);
+  uint2 srcPxU = dispatch_id.xy * 8u + jitterPx;
+  if (srcPxU.x >= color_size.x || srcPxU.y >= color_size.y) {
+    return;
+  }
+
+  float2 invColorSize = 1.0 / max(float2(1.0, 1.0), float2(color_size));
+  float2 uv = (float2(srcPxU) + 0.5) * invColorSize;
+  int2 depthPx = GiClampCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZ = g_LinearZ.Load(int3(depthPx, 0));
+
+  // Skip sky and near-camera chase zone (player AC).
+  if (linZ >= 64000.0 || linZ < 3.5) {
+    return;
+  }
+
+  bool isReversed = (flags & kGiFlagIsReversedZ) != 0u;
+  float3 worldPos = GiWorldPosFromUvLinZ(uv, linZ, depth_near, depth_far, isReversed, inv_view_proj);
+
+  // Skip truly moving dynamic objects (comparing dynMv against static camera reprojection).
+  if ((flags & kGiFlagHasDynVelocity) != 0u) {
+    uint vw = 0u, vh = 0u;
+    g_DynVel.GetDimensions(vw, vh);
+    if (vw > 0u && vh > 0u) {
+      int2 vPx = GiClampCoord(int2(uv * float2(vw, vh)), uint2(vw, vh));
+      float2 dynMv = g_DynVel.Load(int3(vPx, 0));
+      if (abs(dynMv.x) > 100.0 || abs(dynMv.y) > 100.0) {
+        return;
+      }
+      if (dot(dynMv, dynMv) > 1e-8) {
+        float4 prevClip = mul(prev_view_proj, float4(worldPos, 1.0));
+        if (abs(prevClip.w) > 1e-6) {
+          float2 prevNdc = prevClip.xy / prevClip.w;
+          float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+          float2 staticMv = uv - prevUv;
+          float2 objMvPx = (dynMv - staticMv) * float2(color_size);
+          if (dot(objMvPx, objMvPx) > 1.0) {
+            return;
+          }
+        }
+      }
+    }
+  }
+  float3 nView = GiReconstructViewNormal(g_LinearZ, depthPx, depth_size, linZ, inv_fx, inv_fy);
+  float3 nWorld = GiViewToWorldDir(nView, view_row0.xyz, view_row1.xyz, view_row2.xyz);
+  if ((flags & kGiFlagHasGbufNormal) != 0u) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 nPx = GiClampCoord(int2(uv * float2(nw, nh)), uint2(nw, nh));
+      float4 gn = g_GbufNormal.Load(int3(nPx, 0));
+      if (gn.a > 0.15 && gn.a < 0.55) {
+        return;
+      } else if (gn.a > 0.55) {
+        float3 cand = gn.xyz * 2.0 - 1.0;
+        float lenSq = dot(cand, cand);
+        if (lenSq > 1e-4) {
+          cand *= rsqrt(lenSq);
+          if (dot(cand, nWorld) < -0.35) {
+            cand = -cand;
+          }
+          if (dot(cand, nWorld) > 0.15) {
+            nWorld = cand;
+          } else {
+            float3 blended = lerp(nWorld, cand, 0.5);
+            float bl2 = dot(blended, blended);
+            if (bl2 > 1e-4) {
+              nWorld = blended * rsqrt(bl2);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  float3 rad = GiSanitizeRgb(g_SceneColor.Load(int3(int2(srcPxU), 0)).rgb, 6.0);
+  float peak = max(rad.r, max(rad.g, rad.b));
+  if (peak > 1.2) {
+    float comp = 1.2 + (peak - 1.2) / (1.0 + (peak - 1.2));
+    rad *= (comp / peak);
+  }
+
+  float dist = length(worldPos - cam_pos_world.xyz);
+  uint lvl = GiCascadeLevel(dist);
+  InjectCell(worldPos, lvl, rad, nWorld, 16u, frame_index);
+  if (lvl < 3u) {
+    InjectCell(worldPos, lvl + 1u, rad, nWorld, 16u, frame_index);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 2: 360-Degree Depth-Only CSM Shadow Atlas Seeding (4,096 samples/frame)
+// ============================================================================
+pass GiCsmSeed : compute(8, 8, 1) {
+    cbuf(AcfaGiCsmSeedConstants);
+    reads(g_ShadowAtlas);
+    writes(g_HashBuf);
+    samplers(sClampPoint);
+    dispatch(8, 8, 1);
+    ipc_slot("acfa_gi_csm_seed_cs");
+    bytecode_sym("kAcfaGiCsmSeedCS");
+    bytecode_file("acfa_gi_csm_seed_cs.h");
+
+    preamble_hlsl {
+float3 UnprojectCsm(uint c, float2 atlasUv, float rawDepth, out bool ok) {
+  uint b = c * 4u;
+  float4 sH = float4(atlasUv.x, atlasUv.y, rawDepth, 1.0);
+  float4 wH = float4(dot(inv_csm_rows[b + 0u], sH),
+                     dot(inv_csm_rows[b + 1u], sH),
+                     dot(inv_csm_rows[b + 2u], sH),
+                     dot(inv_csm_rows[b + 3u], sH));
+  ok = (abs(wH.w) > 1e-5);
+  float invW = ok ? (1.0 / wH.w) : 0.0;
+  return wH.xyz * invW;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= 64u || dispatch_id.y >= 64u || seed_strength <= 1e-4) {
+    return;
+  }
+
+  uint c = (dispatch_id.x & 1u) + ((dispatch_id.y & 1u) << 1u);
+  if ((valid_cascade_mask & (1u << c)) == 0u) {
+    return;
+  }
+
+  uint2 sub = uint2(dispatch_id.x >> 1u, dispatch_id.y >> 1u);
+  float jx = GiIgn(float2(dispatch_id.xy) + 13.7, frame_index);
+  float jy = GiIgn(float2(dispatch_id.xy) + 41.3, frame_index + 7u);
+  float2 localUv = (float2(sub) + float2(jx, jy)) * (1.0 / 32.0);
+  localUv = clamp(localUv, float2(0.005, 0.005), float2(0.995, 0.995));
+
+  float4 rect = csm_rects[c];
+  float2 rectSpan = rect.zw - rect.xy;
+  if (rectSpan.x <= 1e-4 || rectSpan.y <= 1e-4) {
+    return;
+  }
+  float2 atlasUv = rect.xy + localUv * rectSpan;
+  if (atlasUv.x <= 0.0 || atlasUv.x >= 1.0 || atlasUv.y <= 0.0 || atlasUv.y >= 1.0) {
+    return;
+  }
+
+  float rawD = g_ShadowAtlas.SampleLevel(sClampPoint, atlasUv, 0.0);
+  if (rawD <= 1e-5 || rawD >= 0.99999) {
+    return;
+  }
+
+  bool okC = false, okX = false, okY = false;
+  float3 pC = UnprojectCsm(c, atlasUv, rawD, okC);
+  if (!okC) {
+    return;
+  }
+
+  float3 distVec = pC - cam_pos_world.xyz;
+  float dist = length(distVec);
+  if (dist < 2.0 || dist > 1200.0) {
+    return;
+  }
+
+  float2 eps = float2(0.0035, 0.0035);
+  float2 uvX = rect.xy + saturate(localUv + float2(eps.x, 0.0)) * rectSpan;
+  float2 uvY = rect.xy + saturate(localUv + float2(0.0, eps.y)) * rectSpan;
+  float rawX = g_ShadowAtlas.SampleLevel(sClampPoint, uvX, 0.0);
+  float rawY = g_ShadowAtlas.SampleLevel(sClampPoint, uvY, 0.0);
+  float3 pX = UnprojectCsm(c, uvX, rawX, okX);
+  float3 pY = UnprojectCsm(c, uvY, rawY, okY);
+
+  float3 nWorld = normalize(sun_dir_world.xyz);
+  if (okX && okY && rawX > 1e-5 && rawX < 0.99999 && rawY > 1e-5 && rawY < 0.99999) {
+    float3 dX = pX - pC;
+    float3 dY = pY - pC;
+    if (dot(dX, dX) < 144.0 && dot(dY, dY) < 144.0) {
+      float3 cr = cross(dX, dY);
+      float lenSq = dot(cr, cr);
+      if (lenSq > 1e-6) {
+        float3 cand = cr * rsqrt(lenSq);
+        nWorld = (dot(cand, sun_dir_world.xyz) >= 0.0) ? cand : -cand;
+      }
+    }
+  }
+
+  float ndl = max(dot(nWorld, normalize(sun_dir_world.xyz)), 0.25);
+  float3 seedRad = GiSanitizeRgb(sun_color_rgb.rgb * ground_tint_rgb.rgb * (ndl * seed_strength), 3.0);
+
+  uint lvl = GiCascadeLevel(dist);
+  uint rQ = (uint)round(seedRad.r * kGiFixedScale);
+  uint gQ = (uint)round(seedRad.g * kGiFixedScale);
+  uint bQ = (uint)round(seedRad.b * kGiFixedScale);
+  uint packedMeta = GiPackMeta(nWorld, frame_index);
+
+  [unroll]
+  for (uint o = 0u; o < 2u; ++o) {
+    uint targetLvl = min(lvl + o, 3u);
+    if (o == 0u || lvl < 3u) {
+      float cellSize = GiCellSize(targetLvl);
+      int3 cell = int3(floor(pC / cellSize));
+      uint primary = 0u;
+      uint checksum = 0u;
+      GiHashKey(cell, targetLvl, primary, checksum);
+
+      uint baseOff = primary * kGiHashStrideBytes;
+      uint existing = 0u;
+      g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
+      if (existing == 0u || existing == checksum) {
+        g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
+        g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
+        g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
+        g_HashBuf.InterlockedAdd(baseOff + 16u, 1u);
+        if (existing == 0u) {
+          g_HashBuf.Store(baseOff + 28u, packedMeta);
+        } else {
+          uint oldMeta = g_HashBuf.Load(baseOff + 28u);
+          uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frame_index & 0xFFFFu) << 16u);
+          g_HashBuf.Store(baseOff + 28u, refreshedMeta);
+        }
+      }
+    }
+  }
+    }
+}
+
+// ============================================================================
+// Pass 3: Hash-Grid EMA Temporal Resolve + Stale Eviction (131,072 buckets)
+// ============================================================================
+pass GiHashResolve : compute(64, 1, 1) {
+    cbuf(AcfaGiHashResolveConstants);
+    writes(g_HashBuf);
+    dispatch(2048, 1, 1);
+    ipc_slot("acfa_gi_hash_resolve_cs");
+    bytecode_sym("kAcfaGiHashResolveCS");
+    bytecode_file("acfa_gi_hash_resolve_cs.h");
+
+    raw_hlsl {
+  uint idx = dispatch_id.x;
+  if (idx >= kGiHashBucketCount) {
+    return;
+  }
+
+  uint baseOff = idx * kGiHashStrideBytes;
+
+  if ((flags & kGiFlagResetHash) != 0u) {
+    g_HashBuf.Store4(baseOff + 0u, uint4(0u, 0u, 0u, 0u));
+    g_HashBuf.Store4(baseOff + 16u, uint4(0u, 0u, 0u, 0u));
+    return;
+  }
+
+  uint checksum = g_HashBuf.Load(baseOff + 0u);
+  if (checksum == 0u) {
+    return;
+  }
+
+  uint meta = g_HashBuf.Load(baseOff + 28u);
+  uint age = GiFrameAge(frame_index, meta);
+  if (age > kGiHashStaleFrames) {
+    g_HashBuf.Store4(baseOff + 0u, uint4(0u, 0u, 0u, 0u));
+    g_HashBuf.Store4(baseOff + 16u, uint4(0u, 0u, 0u, 0u));
+    return;
+  }
+
+  uint w = g_HashBuf.Load(baseOff + 16u);
+  if (w == 0u) {
+    if (age > kGiHashFadeStartFrames) {
+      uint prevRG = g_HashBuf.Load(baseOff + 20u);
+      uint prevBC = g_HashBuf.Load(baseOff + 24u);
+      float prevConf = 0.0;
+      float3 prevRad = GiUnpackResolvedRgb(prevRG, prevBC, prevConf);
+      float fade = saturate(float(kGiHashStaleFrames - age) /
+                            float(kGiHashStaleFrames - kGiHashFadeStartFrames));
+      float outConf = prevConf * fade;
+      uint outBC = f32tof16(prevRad.b) | (f32tof16(saturate(outConf)) << 16u);
+      g_HashBuf.Store(baseOff + 24u, outBC);
+    }
+    return;
+  }
+
+  uint rQ = g_HashBuf.Load(baseOff + 4u);
+  uint gQ = g_HashBuf.Load(baseOff + 8u);
+  uint bQ = g_HashBuf.Load(baseOff + 12u);
+
+  g_HashBuf.Store4(baseOff + 4u, uint4(0u, 0u, 0u, 0u));
+
+  float invW = kGiInvFixedScale / float(w);
+  float3 newRad = GiSanitizeRgb(float3(float(rQ) * invW, float(gQ) * invW, float(bQ) * invW), 6.0);
+  float newConf = (w >= 8u) ? 1.0 : 0.65;
+
+  uint prevRG = g_HashBuf.Load(baseOff + 20u);
+  uint prevBC = g_HashBuf.Load(baseOff + 24u);
+  float prevConf = 0.0;
+  float3 prevRad = GiUnpackResolvedRgb(prevRG, prevBC, prevConf);
+
+  float3 outRad = prevRad;
+  float outConf = prevConf * 0.998;
+  if (!(prevConf >= 0.90 && newConf < 0.90)) {
+    float blend = (prevConf <= 1e-4) ? 1.0 : clamp(ema_alpha, 0.02, 1.0);
+    if (prevConf < 0.70 && newConf >= 0.99) {
+      blend = max(blend, 0.35);
+    }
+    outRad = lerp(prevRad, newRad, blend);
+    outConf = max(prevConf * 0.995, newConf);
+  }
+
+  uint outRG = f32tof16(outRad.r) | (f32tof16(outRad.g) << 16u);
+  uint outBC = f32tof16(outRad.b) | (f32tof16(saturate(outConf)) << 16u);
+  g_HashBuf.Store(baseOff + 20u, outRG);
+  g_HashBuf.Store(baseOff + 24u, outBC);
+    }
+}
+
+// ============================================================================
+// Pass 4: Half-Res 6-Ray x 6-Step Hash-Grid + Near-Bounce GI Gather
+// ============================================================================
+pass GiGather : compute(8, 8, 1) {
+    cbuf(AcfaGiGatherConstants);
+    reads(g_HashBuf, g_LinearZ, g_BentTex, g_NearBounceTex, g_GbufNormal);
+    writes(g_GiRawOut, g_GiHalfDepth[curr]);
+    dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
+    ipc_slot("acfa_gi_gather_cs");
+    bytecode_sym("kAcfaGiGatherCS");
+    bytecode_file("acfa_gi_gather_cs.h");
+
+    preamble_hlsl {
+bool QueryHashCell(float3 pos, float3 originPos, float3 originN, float3 rayDir, uint lvl,
+                   out float3 outRad, out float outWeight) {
+  outRad = float3(0.0, 0.0, 0.0);
+  outWeight = 0.0;
+  float cellSize = GiCellSize(lvl);
+  int3 cell = int3(floor(pos / cellSize));
+  int3 selfCell = int3(floor(originPos / cellSize));
+  bool found = false;
+  if (cell.x != selfCell.x || cell.y != selfCell.y || cell.z != selfCell.z) {
+    uint primary = 0u;
+    uint checksum = 0u;
+    GiHashKey(cell, lvl, primary, checksum);
+    uint baseOff = primary * kGiHashStrideBytes;
+    uint storedCs = g_HashBuf.Load(baseOff + 0u);
+    if (storedCs == checksum) {
+      uint2 rgbc = g_HashBuf.Load2(baseOff + 20u);
+      uint meta = g_HashBuf.Load(baseOff + 28u);
+      float3 cellN = GiUnpackOctNormal16(meta);
+      float opposing = dot(cellN, -rayDir);
+      float coplanarHeight = abs(dot(pos - originPos, originN));
+      float coplanarMask = (dot(cellN, originN) > 0.75)
+                               ? smoothstep(cellSize * 0.45, cellSize * 1.05, coplanarHeight)
+                               : 1.0;
+      float facingW = (lvl >= 2u) ? saturate(opposing * 0.35 + 0.65)
+                                  : smoothstep(-0.15, 0.35, opposing);
+      float conf = 0.0;
+      float3 rad = GiUnpackResolvedRgb(rgbc.x, rgbc.y, conf);
+      float totalW = conf * facingW * coplanarMask;
+      if (totalW > 0.02) {
+        outRad = rad;
+        outWeight = totalW;
+        found = true;
+      }
+    }
+  }
+  return found;
+}
+
+float3 BuildCosineHemisphereDir(float3 nWorld, float3 t, float3 b, float u1, float u2) {
+  float phi = u1 * 6.2831853;
+  float r = sqrt(saturate(u2));
+  float z = sqrt(max(0.0, 1.0 - r * r));
+  return normalize(t * (cos(phi) * r) + b * (sin(phi) * r) + nWorld * z);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  float2 invHalf = 1.0 / max(float2(1.0, 1.0), float2(half_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invHalf;
+  int2 depthPx = GiClampCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZ = g_LinearZ.Load(int3(depthPx, 0));
+
+  if (linZ >= 64000.0) {
+    g_GiRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    g_GiHalfDepth_curr[dispatch_id.xy] = -depth_far;
+    return;
+  }
+
+  g_GiHalfDepth_curr[dispatch_id.xy] = linZ;
+
+  if ((flags & kGiFlagCheckerboard) != 0u && (((dispatch_id.x ^ dispatch_id.y ^ frame_index) & 1u) != 0u)) {
+    if ((flags & kGiFlagHasGbufNormal) != 0u) {
+      uint nw = 0u, nh = 0u;
+      g_GbufNormal.GetDimensions(nw, nh);
+      if (nw > 0u && nh > 0u) {
+        int2 basePx = int2(uv * float2(nw, nh));
+        bool anyWater = false;
+        [unroll]
+        for (int oy = 0; oy <= 1; ++oy) {
+          [unroll]
+          for (int ox = 0; ox <= 1; ++ox) {
+            int2 nPx = GiClampCoord(basePx + int2(ox, oy), uint2(nw, nh));
+            float ga = g_GbufNormal.Load(int3(nPx, 0)).a;
+            if (ga > 0.15 && ga < 0.55) {
+              anyWater = true;
+            }
+          }
+        }
+        if (anyWater) {
+          g_GiRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+          g_GiHalfDepth_curr[dispatch_id.xy] = -depth_far;
+          return;
+        }
+      }
+    }
+    float vSkySkip = saturate(g_BentTex.Load(int3(int2(dispatch_id.xy), 0)).w);
+    g_GiRawOut[dispatch_id.xy] = float4(-1.0, 0.0, 0.0, vSkySkip);
+    return;
+  }
+
+  bool isReversed = (flags & kGiFlagIsReversedZ) != 0u;
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvUnjit = (float2(depthPx) + 0.5) * invDepthSize - cur_jitter_px * invDepthSize;
+  float3 worldPos = GiWorldPosFromUvLinZ(uvUnjit, linZ, depth_near, depth_far, isReversed, inv_view_proj);
+  float3 nView = GiReconstructViewNormal(g_LinearZ, depthPx, depth_size, linZ, inv_fx, inv_fy);
+  float3 nWorld = GiViewToWorldDir(nView, view_row0.xyz, view_row1.xyz, view_row2.xyz);
+  if ((flags & kGiFlagHasGbufNormal) != 0u) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 basePx = int2(uv * float2(nw, nh));
+      float3 nGbufSum = float3(0.0, 0.0, 0.0);
+      float gbufCount = 0.0;
+      float waterCount = 0.0;
+      bool centerIsWater = false;
+      [unroll]
+      for (int oy = 0; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = 0; ox <= 1; ++ox) {
+          int2 nPx = GiClampCoord(basePx + int2(ox, oy), uint2(nw, nh));
+          float4 gn = g_GbufNormal.Load(int3(nPx, 0));
+          if (gn.a > 0.15 && gn.a < 0.55) {
+            waterCount += 1.0;
+            if (ox == 0 && oy == 0) {
+              centerIsWater = true;
+            }
+          } else if (gn.a > 0.55) {
+            float3 cand = gn.xyz * 2.0 - 1.0;
+            float lenSq = dot(cand, cand);
+            if (lenSq > 1e-4) {
+              nGbufSum += cand * rsqrt(lenSq);
+              gbufCount += 1.0;
+            }
+          }
+        }
+      }
+      if (centerIsWater || waterCount >= 1.0) {
+        g_GiRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        g_GiHalfDepth_curr[dispatch_id.xy] = -depth_far;
+        return;
+      }
+      if (gbufCount > 0.5) {
+        float avgLenSq = dot(nGbufSum, nGbufSum);
+        if (avgLenSq > 1e-4) {
+          float3 nGbufAvg = nGbufSum * rsqrt(avgLenSq);
+          if (dot(nGbufAvg, nWorld) < -0.35) {
+            nGbufAvg = -nGbufAvg;
+          }
+          float3 blended = lerp(nWorld, nGbufAvg, 0.65);
+          float bLenSq = dot(blended, blended);
+          if (bLenSq > 1e-4) {
+            nWorld = blended * rsqrt(bLenSq);
+          }
+        }
+      }
+    }
+  }
+
+  float4 bentData = g_BentTex.Load(int3(int2(dispatch_id.xy), 0));
+  float vSky = saturate(bentData.w);
+
+  float4 nearData = g_NearBounceTex.Load(int3(int2(dispatch_id.xy), 0));
+  float3 nearBounce = GiSanitizeRgb(nearData.rgb, 4.0) * max(near_bounce_strength, 0.0);
+
+  float ign = GiIgn(float2(dispatch_id.xy), 0u);
+  static const float kSteps[6] = { 1.8, 3.8, 7.5, 15.0, 30.0, 62.0 };
+  static const uint kStepLvl[6] = { 0u, 0u, 1u, 1u, 2u, 3u };
+  static const float kStepFade[6] = { 1.00, 0.88, 0.72, 0.56, 0.40, 0.26 };
+
+  float3 worldSum = float3(0.0, 0.0, 0.0);
+  float originBias = clamp(linZ * 0.015, 0.75, 2.5);
+  float3 up = (abs(nWorld.y) < 0.92) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  float3 t = normalize(cross(up, nWorld));
+  float3 b = cross(nWorld, t);
+
+  [unroll]
+  for (uint r = 0u; r < 6u; ++r) {
+    float u1 = frac(ign + float(r) * (1.0 / 6.0) + 0.0833333);
+    float u2 = frac(ign * 1.6180339 + float(r) * 0.381966 + 0.07);
+    float3 dirW = BuildCosineHemisphereDir(nWorld, t, b, u1, u2);
+    float jitter = 0.85 + 0.30 * frac(ign * 2.13 + float(r) * 0.37);
+    float3 rayRad = float3(0.0, 0.0, 0.0);
+
+    [loop]
+    for (uint s = 0u; s < 6u; ++s) {
+      float d = kSteps[s] * jitter;
+      float3 qPos = worldPos + nWorld * originBias + dirW * d;
+      float3 cellRad = float3(0.0, 0.0, 0.0);
+      float w = 0.0;
+      uint lvl = kStepLvl[s];
+      bool found = QueryHashCell(qPos, worldPos, nWorld, dirW, lvl, cellRad, w);
+      if (!found && lvl < 3u && d >= GiCellSize(lvl + 1u) * 0.90) {
+        found = QueryHashCell(qPos, worldPos, nWorld, dirW, lvl + 1u, cellRad, w);
+      }
+      if (found) {
+        rayRad = cellRad * (kStepFade[s] * (0.55 + 0.45 * w));
+        break;
+      }
+    }
+    worldSum += rayRad * (1.0 / 6.0);
+  }
+
+  float3 totalGi = nearBounce + worldSum * max(world_bounce_strength, 0.0);
+  totalGi = GiSanitizeRgb(totalGi, 6.0);
+  g_GiRawOut[dispatch_id.xy] = float4(totalGi, vSky);
+    }
+}
+
+// ============================================================================
+// Pass 5: Temporal Reprojection + 3x3 Variance Clamp (ping-pong g_Hist[prev->curr])
+// ============================================================================
+pass GiTemporal : compute(8, 8, 1) {
+    cbuf(AcfaGiTemporalConstants);
+    reads(g_GiRawOut, g_GiHalfDepth[curr], g_Hist[prev], g_GiHalfDepth[prev]);
+    writes(g_Hist[curr]);
+    samplers(sClampLinear);
+    dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
+    ipc_slot("acfa_gi_temporal_cs");
+    bytecode_sym("kAcfaGiTemporalCS");
+    bytecode_file("acfa_gi_temporal_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  float curZ = g_GiHalfDepth_curr.Load(int3(int2(dispatch_id.xy), 0));
+  if (curZ < 0.0) {
+    g_Hist_curr[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float4 curVal = g_GiRawOut.Load(int3(int2(dispatch_id.xy), 0));
+  bool isSkipped = (curVal.x < -0.5);
+  bool hasHistory = ((flags & kGiFlagHasPrevHistory) != 0u) && ((flags & kGiFlagCameraCut) == 0u);
+
+  float3 m1 = float3(0.0, 0.0, 0.0);
+  float3 m2 = float3(0.0, 0.0, 0.0);
+  float nCount = 0.0;
+  float depthThresh = max(curZ * 0.15, 0.5);
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      int2 np = GiClampCoord(int2(dispatch_id.xy) + int2(dx, dy), half_size);
+      float nz = g_GiHalfDepth_curr.Load(int3(np, 0));
+      if (nz > 0.0 && abs(nz - curZ) <= depthThresh) {
+        float3 s = g_GiRawOut.Load(int3(np, 0)).rgb;
+        if (s.x >= -0.25) {
+          m1 += s;
+          m2 += s * s;
+          nCount += 1.0;
+        }
+      }
+    }
+  }
+  float invCount = 1.0 / max(nCount, 1.0);
+  float3 spatialRgb = (nCount > 0.5) ? (m1 * invCount) : (isSkipped ? float3(0.0, 0.0, 0.0) : curVal.rgb);
+  float3 effectiveCurRgb = isSkipped ? spatialRgb : lerp(curVal.rgb, spatialRgb, 0.55);
+
+  if (!hasHistory) {
+    g_Hist_curr[dispatch_id.xy] = float4(effectiveCurRgb, curVal.a);
+    return;
+  }
+
+  float2 invHalf = 1.0 / max(float2(1.0, 1.0), float2(half_size));
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invHalf;
+  int2 depthPx = GiClampCoord(int2(uv * float2(depth_size)), depth_size);
+  float2 depthUv = (float2(depthPx) + 0.5) * invDepthSize;
+  float2 uvUnjit = depthUv - cur_jitter_px * invDepthSize;
+  bool isReversed = (flags & kGiFlagIsReversedZ) != 0u;
+
+  float3 worldPos = GiWorldPosFromUvLinZ(uvUnjit, curZ, depth_near, depth_far, isReversed, inv_view_proj);
+  float4 prevClip = mul(prev_view_proj, float4(worldPos, 1.0));
+  bool validReproj = false;
+  float2 prevUv = uv;
+  if (prevClip.w > 1e-5) {
+    float2 prevNdc = prevClip.xy / prevClip.w;
+    float2 prevDepthUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+    float2 motionUv = prevDepthUv - uvUnjit;
+    if (dot(motionUv * float2(half_size), motionUv * float2(half_size)) < 0.0025) {
+      prevUv = uv;
+    } else {
+      prevUv = uv + motionUv;
+    }
+    if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+      float2 pF = prevUv * float2(half_size) - 0.5;
+      int2 pBase = int2(floor(pF));
+      float minErr = 1e30;
+      [unroll]
+      for (int oy = 0; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = 0; ox <= 1; ++ox) {
+          int2 pPx = GiClampCoord(pBase + int2(ox, oy), half_size);
+          float prevZ = g_GiHalfDepth_prev.Load(int3(pPx, 0));
+          if (prevZ > 0.0) {
+            minErr = min(minErr, abs(prevZ - curZ));
+          }
+        }
+      }
+      if (minErr <= max(curZ * 0.08, 0.35)) {
+        validReproj = true;
+      }
+    }
+  }
+
+  if (!validReproj) {
+    g_Hist_curr[dispatch_id.xy] = float4(effectiveCurRgb, curVal.a);
+    return;
+  }
+
+  float3 mean = (nCount > 0.5) ? (m1 * invCount) : effectiveCurRgb;
+  float3 sigma = (nCount > 0.5)
+                     ? sqrt(max(m2 * invCount - mean * mean, float3(0.0, 0.0, 0.0)))
+                     : float3(0.0, 0.0, 0.0);
+  float3 cMin = max(float3(0.0, 0.0, 0.0), mean - sigma * 2.6 - 0.04);
+  float3 cMax = mean + sigma * 2.6 + 0.04;
+
+  float4 prevHist = g_Hist_prev.SampleLevel(sClampLinear, prevUv, 0.0);
+  float3 prevClamped = clamp(GiSanitizeRgb(prevHist.rgb, 6.0), cMin, cMax);
+  float baseAlpha = clamp(temporal_blend, 0.0, 0.96);
+  float alpha = isSkipped ? max(baseAlpha, 0.92) : max(baseAlpha, 0.88);
+
+  float3 outRgb = lerp(effectiveCurRgb, prevClamped, alpha);
+  float outA = lerp(curVal.a, saturate(prevHist.a), baseAlpha);
+  g_Hist_curr[dispatch_id.xy] = float4(outRgb, outA);
+    }
+}
+
+// ============================================================================
+// Pass 6: Horizontal 9-Tap Depth-Aware Bilateral Blur
+// ============================================================================
+pass GiBlurH : compute(8, 8, 1) {
+    cbuf(AcfaGiBlurConstants);
+    reads(g_Hist[curr], g_GiHalfDepth[curr]);
+    writes(g_GiBlurH);
+    dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
+    ipc_slot("acfa_gi_blur_h_cs");
+    bytecode_sym("kAcfaGiBlurHCS");
+    bytecode_file("acfa_gi_blur_h_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  float cZ = g_GiHalfDepth_curr.Load(int3(int2(dispatch_id.xy), 0));
+  float4 cVal = g_Hist_curr.Load(int3(int2(dispatch_id.xy), 0));
+  if (cZ < 0.0) {
+    g_GiBlurH[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float invDenom = 1.0 / max(cZ * 0.04, 0.15);
+  float sigmaLog2 = max(depth_sigma, 0.5) * 1.44269504;
+  static const float kGauss[5] = { 1.0, 0.88, 0.61, 0.32, 0.13 };
+
+  float4 sum = cVal;
+  float sumW = 1.0;
+
+  [unroll]
+  for (int k = 1; k <= 4; ++k) {
+    int2 pN = GiClampCoord(int2(dispatch_id.xy) + int2(-k, 0), half_size);
+    int2 pP = GiClampCoord(int2(dispatch_id.xy) + int2(k, 0), half_size);
+    float zN = g_GiHalfDepth_curr.Load(int3(pN, 0));
+    float zP = g_GiHalfDepth_curr.Load(int3(pP, 0));
+    if (zN > 0.0) {
+      float d = (zN - cZ) * invDenom;
+      float w = kGauss[k] * exp2(-d * d * sigmaLog2);
+      sum += g_Hist_curr.Load(int3(pN, 0)) * w;
+      sumW += w;
+    }
+    if (zP > 0.0) {
+      float d = (zP - cZ) * invDenom;
+      float w = kGauss[k] * exp2(-d * d * sigmaLog2);
+      sum += g_Hist_curr.Load(int3(pP, 0)) * w;
+      sumW += w;
+    }
+  }
+
+  g_GiBlurH[dispatch_id.xy] = sum / max(sumW, 1e-4);
+    }
+}
+
+// ============================================================================
+// Pass 7: Vertical 9-Tap Depth-Aware Bilateral Blur -> g_GiRawOut
+// ============================================================================
+pass GiBlurV : compute(8, 8, 1) {
+    cbuf(AcfaGiBlurConstants);
+    reads(g_GiBlurH, g_GiHalfDepth[curr]);
+    writes(g_GiRawOut);
+    dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
+    ipc_slot("acfa_gi_blur_v_cs");
+    bytecode_sym("kAcfaGiBlurVCS");
+    bytecode_file("acfa_gi_blur_v_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  float cZ = g_GiHalfDepth_curr.Load(int3(int2(dispatch_id.xy), 0));
+  float4 cVal = g_GiBlurH.Load(int3(int2(dispatch_id.xy), 0));
+  if (cZ < 0.0) {
+    g_GiRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float invDenom = 1.0 / max(cZ * 0.04, 0.15);
+  float sigmaLog2 = max(depth_sigma, 0.5) * 1.44269504;
+  static const float kGauss[5] = { 1.0, 0.88, 0.61, 0.32, 0.13 };
+
+  float4 sum = cVal;
+  float sumW = 1.0;
+
+  [unroll]
+  for (int k = 1; k <= 4; ++k) {
+    int2 pN = GiClampCoord(int2(dispatch_id.xy) + int2(0, -k), half_size);
+    int2 pP = GiClampCoord(int2(dispatch_id.xy) + int2(0, k), half_size);
+    float zN = g_GiHalfDepth_curr.Load(int3(pN, 0));
+    float zP = g_GiHalfDepth_curr.Load(int3(pP, 0));
+    if (zN > 0.0) {
+      float d = (zN - cZ) * invDenom;
+      float w = kGauss[k] * exp2(-d * d * sigmaLog2);
+      sum += g_GiBlurH.Load(int3(pN, 0)) * w;
+      sumW += w;
+    }
+    if (zP > 0.0) {
+      float d = (zP - cZ) * invDenom;
+      float w = kGauss[k] * exp2(-d * d * sigmaLog2);
+      sum += g_GiBlurH.Load(int3(pP, 0)) * w;
+      sumW += w;
+    }
+  }
+
+  g_GiRawOut[dispatch_id.xy] = sum / max(sumW, 1e-4);
+    }
+}
+
+schedule Main {
+    run GiInject;
+    run GiCsmSeed;
+    run GiHashResolve;
+    run GiGather;
+    run GiTemporal;
+    run GiBlurH;
+    run GiBlurV;
+}

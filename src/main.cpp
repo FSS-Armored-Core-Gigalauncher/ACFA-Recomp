@@ -75,6 +75,7 @@ class AcfaApp : public rex::app::TitleApp {
 
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
+    acfa::InitializeVisualSettingsAndPresets();
     REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
     acfa::StartWorkbenchIpc(GetUI());
     return rex::Ok();

@@ -55,8 +55,10 @@ $RequiredDlls = @(
 $RequiredInputs = @(
     (Join-Path $LauncherBinDir "acfa_launcher.exe"),
     (Join-Path $AcfaBinDir "acfa.exe"),
+    (Join-Path $AcfaBinDir "acfa_shader_compiler.exe"),
     $RexGlueExe,
     (Join-Path $RepoRoot "config\acfa.toml"),
+    (Join-Path $RepoRoot "config\acfa_pso_catalog.xpso"),
     (Join-Path $RepoRoot "config\gamecontrollerdb.txt"),
     (Join-Path $RepoRoot "LICENSE"),
     (Join-Path $RepoRoot "THIRD_PARTY_LICENSES.md"),
@@ -88,6 +90,7 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 # Copy executables.
 Copy-Item (Join-Path $LauncherBinDir "acfa_launcher.exe") $StageDir
 Copy-Item (Join-Path $AcfaBinDir "acfa.exe") $StageDir
+Copy-Item (Join-Path $AcfaBinDir "acfa_shader_compiler.exe") $StageDir
 Copy-Item $RexGlueExe $StageDir
 
 # Copy required runtime DLLs.
@@ -236,6 +239,7 @@ if ($XessSrc) {
 
 # Copy clean config templates (NEVER copy out/build/.../acfa.toml).
 Copy-Item (Join-Path $RepoRoot "config\acfa.toml") $StageDir
+Copy-Item (Join-Path $RepoRoot "config\acfa_pso_catalog.xpso") $StageDir
 Copy-Item (Join-Path $RepoRoot "config\gamecontrollerdb.txt") $StageDir
 
 # Copy licenses and GPLv2+ rexglue notice at root and full licenses/ tree.

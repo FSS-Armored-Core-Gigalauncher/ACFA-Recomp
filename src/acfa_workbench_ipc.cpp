@@ -1,6 +1,7 @@
 // acfa - FSS GPU Workbench Live IPC Bridge, WIC PNG Capture & Pin-Artifact Handoff
 
 #include "acfa_workbench_ipc.h"
+#include "acfa_mission_presets.h"
 
 #ifdef _WIN32
 
@@ -579,13 +580,23 @@ struct WorkbenchState {
       {"ggx_water_enabled", &AcfaFoundationBridge::ggx_water_enabled, "GGX water sun specular"},
       {"synth_normal_enabled", &AcfaFoundationBridge::synth_normal_enabled, "Synthetic normal maps (Auto-BC5)"},
       {"synth_normal_neural_enabled", &AcfaFoundationBridge::synth_normal_neural_enabled, "DirectML neural normal refiner"},
+      {"synth_spec_neural_enabled", &AcfaFoundationBridge::synth_spec_neural_enabled, "DirectML neural GGX specular refiner"},
       {"smaa_enabled", &AcfaFoundationBridge::smaa_enabled, "SMAA 1x morphological AA"},
       {"image_grade_enabled", &AcfaFoundationBridge::image_grade_enabled, "Post-tonemap image grading"},
       {"zprepass_enabled", &AcfaFoundationBridge::zprepass_enabled, "Host Z-Prepass"},
       {"shadow_mask_enabled", &AcfaFoundationBridge::shadow_mask_enabled, "8x8 compute shadow mask"},
+      {"rt_shadow_dynamic_actors", &AcfaFoundationBridge::rt_shadow_dynamic_actors, "DXR dynamic actors (NEXT/MT/turrets)"},
+      {"rt_shadow_denoise_enabled", &AcfaFoundationBridge::rt_shadow_denoise_enabled, "DXR spatiotemporal shadow denoiser"},
+      {"rt_shadow_flip_sun", &AcfaFoundationBridge::rt_shadow_flip_sun, "DXR invert sun direction"},
+      {"rt_shadow_bypass_guest_csm", &AcfaFoundationBridge::rt_shadow_bypass_guest_csm, "Bypass guest 4-cascade CSM when DXR/VSM active"},
+      {"vsm_static_cache_enabled", &AcfaFoundationBridge::vsm_static_cache_enabled, "VSM cache static shadow pages across frames"},
+      {"vsm_debug_page_grid", &AcfaFoundationBridge::vsm_debug_page_grid, "VSM draw page borders in Debug View 35"},
       {"planar_reflection_half_res", &AcfaFoundationBridge::planar_reflection_half_res, "640x360 half-res planar water reflection"},
       {"perf_show_mini_hud", &AcfaFoundationBridge::perf_show_mini_hud, "Corner mini perf HUD"},
       {"request_frame_dump", &AcfaFoundationBridge::request_frame_dump, "Trigger 1-frame dump to out/acfa_frame_dump.txt"},
+      {"terrain_tess_enabled", &AcfaFoundationBridge::terrain_tess_enabled, "Hardware landscape tessellation enable"},
+      {"terrain_tess_wireframe", &AcfaFoundationBridge::terrain_tess_wireframe, "Wireframe overlay on tessellated terrain"},
+      {"terrain_tess_shadow_subdiv", &AcfaFoundationBridge::terrain_tess_shadow_subdiv, "2x Phong shadow caster alignment for terrain"},
   };
 
   std::vector<IntBind> ints = {
@@ -594,6 +605,12 @@ struct WorkbenchState {
        "0=Off,1=LinZ,2=Normals,3=Grid,4=MV,5=Shadows,8/9=GTAO,14=VolFog,19/20=GI,22=Albedo,23=BumpedN,24=SynthClass,25=WaterRefl,26=UpscalerWipe"},
       {"shadow_filter_mode", &AcfaFoundationBridge::shadow_filter_mode, 0, 2,
        "0=Native3x3,1=HW 5x5 Tent PCF,2=NVIDIA PCSS"},
+      {"shadow_backend_mode", &AcfaFoundationBridge::shadow_backend_mode, 0, 2,
+       "0=CSM,1=VSM (Raster Clipmap),2=DXR 1.1 RT Shadows"},
+      {"vsm_pcf_taps", &AcfaFoundationBridge::vsm_pcf_taps, 1, 12,
+       "VSM Vogel disk HW PCF tap count (4/8/12)"},
+      {"vsm_max_dirty_pages", &AcfaFoundationBridge::vsm_max_dirty_pages, 16, 256,
+       "VSM max dirty physical pages rasterized per frame"},
       {"upscaler_backend", &AcfaFoundationBridge::upscaler_backend, 0, 4,
        "0=Off,1=RUBICON-SR,2=DLSS,3=FSR,4=XeSS"},
       {"upscaler_mode", &AcfaFoundationBridge::upscaler_mode, 0, 3,
@@ -602,10 +619,17 @@ struct WorkbenchState {
        "0=Off,1=AMD CAS,2=Intelligent"},
       {"volfog_debug_mode", &AcfaFoundationBridge::volfog_debug_mode, 0, 5,
        "0=Final,1=CsmCov,2=Raw3dVis,3=DepthOcc,4=SSOnly,5=WorldGrid"},
+      {"synth_spec_mode", &AcfaFoundationBridge::synth_spec_mode, 0, 2,
+       "0=Off (Vanilla),1=GGX Neural (World),2=GGX Neural (All)"},
   };
 
   std::vector<FloatBind> floats = {
       {"split_pos", &AcfaFoundationBridge::split_pos, 0.0f, 1.0f, "Debug split wipe position"},
+      {"synth_spec_rough_blend", &AcfaFoundationBridge::synth_spec_rough_blend, 0.0f, 1.0f, "Neural GGX roughness blend"},
+      {"synth_spec_f0_blend", &AcfaFoundationBridge::synth_spec_f0_blend, 0.0f, 1.0f, "Neural GGX specular F0 blend"},
+      {"synth_spec_f0_gain", &AcfaFoundationBridge::synth_spec_f0_gain, 0.25f, 2.5f, "Neural GGX specular F0 gain"},
+      {"synth_spec_rough_scale", &AcfaFoundationBridge::synth_spec_rough_scale, 0.25f, 2.0f, "Neural GGX roughness scale"},
+      {"synth_spec_rough_bias", &AcfaFoundationBridge::synth_spec_rough_bias, -0.4f, 0.4f, "Neural GGX roughness bias"},
       {"gtao_strength", &AcfaFoundationBridge::gtao_strength, 0.0f, 3.0f, "GTAO strength"},
       {"gtao_radius", &AcfaFoundationBridge::gtao_radius, 0.5f, 32.0f, "GTAO world radius"},
       {"gtao_power", &AcfaFoundationBridge::gtao_power, 0.25f, 4.0f, "GTAO power curve"},
@@ -614,6 +638,11 @@ struct WorkbenchState {
       {"shadow_c0_split_scale", &AcfaFoundationBridge::shadow_c0_split_scale, 0.25f, 3.0f, "Cascade 0 split scale"},
       {"shadow_darkness_scale", &AcfaFoundationBridge::shadow_darkness_scale, 0.5f, 3.0f, "Shadow darkness scale"},
       {"shadow_pcss_light_size", &AcfaFoundationBridge::shadow_pcss_light_size, 0.001f, 0.05f, "PCSS light size"},
+      {"rt_shadow_bias_normal", &AcfaFoundationBridge::rt_shadow_bias_normal, 0.001f, 0.50f, "DXR normal origin bias (m)"},
+      {"rt_shadow_bias_dist_scale", &AcfaFoundationBridge::rt_shadow_bias_dist_scale, 0.0f, 0.02f, "DXR distance origin bias"},
+      {"vsm_pcf_radius", &AcfaFoundationBridge::vsm_pcf_radius, 0.0f, 4.0f, "VSM Vogel PCF filter radius (texels)"},
+      {"vsm_normal_bias", &AcfaFoundationBridge::vsm_normal_bias, 0.05f, 4.0f, "VSM normal bias (texels)"},
+      {"vsm_slope_bias", &AcfaFoundationBridge::vsm_slope_bias, 0.0f, 4.0f, "VSM slope bias (texels)"},
       {"gi_intensity", &AcfaFoundationBridge::gi_intensity, 0.0f, 3.0f, "RUBICON-GI intensity"},
       {"gi_near_bounce", &AcfaFoundationBridge::gi_near_bounce, 0.0f, 3.0f, "GI near bounce"},
       {"gi_world_bounce", &AcfaFoundationBridge::gi_world_bounce, 0.0f, 3.0f, "GI world hash bounce"},
@@ -630,6 +659,12 @@ struct WorkbenchState {
       {"image_exposure", &AcfaFoundationBridge::image_exposure, 0.25f, 2.5f, "Image exposure"},
       {"image_contrast", &AcfaFoundationBridge::image_contrast, 0.25f, 2.5f, "Image contrast"},
       {"image_saturation", &AcfaFoundationBridge::image_saturation, 0.0f, 2.5f, "Image saturation"},
+      {"terrain_tess_max_factor", &AcfaFoundationBridge::terrain_tess_max_factor, 2.0f, 32.0f, "Max terrain tessellation factor"},
+      {"terrain_tess_target_px", &AcfaFoundationBridge::terrain_tess_target_px, 6.0f, 32.0f, "Terrain target screen-space tri size (px)"},
+      {"terrain_tess_phong_alpha", &AcfaFoundationBridge::terrain_tess_phong_alpha, 0.0f, 1.0f, "Terrain Phong curvature alpha"},
+      {"terrain_tess_disp_amp", &AcfaFoundationBridge::terrain_tess_disp_amp, 0.0f, 3.0f, "Terrain world relief amplitude (m)"},
+      {"terrain_tess_tex_relief", &AcfaFoundationBridge::terrain_tess_tex_relief, 0.0f, 1.0f, "Terrain texture micro-relief blend"},
+      {"terrain_tess_min_extent", &AcfaFoundationBridge::terrain_tess_min_extent, 100.0f, 1000.0f, "Min extent (m) for geometric terrain tier"},
   };
 
   void PullFromBridge(const AcfaFoundationBridge& b) {
@@ -713,10 +748,15 @@ fss::ipc::PixelInfo BuildPixelInfo(int x, int y, const AcfaPixelProbeResult* pro
     const uint32_t dv = b->debug_view.load(std::memory_order_relaxed);
     const uint32_t sh = b->shadow_filter_mode.load(std::memory_order_relaxed);
     const uint32_t up = b->upscaler_backend.load(std::memory_order_relaxed);
-    char pbuf[192];
-    std::snprintf(pbuf, sizeof(pbuf), "AcfaFoundation (View=%u, Shadow=%s, Upscaler=%s, NormClass=%s)",
+    const auto msnap = GetLiveMissionSnapshot();
+    char pbuf[320];
+    std::snprintf(pbuf, sizeof(pbuf),
+                  "AcfaFoundation (View=%u, Shadow=%s, Upscaler=%s, NormClass=%s, Stage=%s[%s], Preset=%s)",
                   dv, ShadowFilterName(sh), UpscalerBackendName(up),
-                  probe ? NormalClassName(probe->normal_class) : "N/A");
+                  probe ? NormalClassName(probe->normal_class) : "N/A",
+                  msnap.in_mission ? msnap.mission_id.c_str() : "garage",
+                  msnap.in_mission ? msnap.map_id.c_str() : "global",
+                  msnap.loaded_file_label.c_str());
     info.pass_name = pbuf;
   }
 
@@ -788,6 +828,16 @@ constexpr const char* kAcfaShaderSlots[] = {
     "acfa_volfog_integrate_cs",
     "acfa_volfog_composite_cs",
     "acfa_froxel_inject_cs",
+    "acfa_froxel_inject_rt_cs",
+    "acfa_froxel_inject_vsm_cs",
+    "acfa_gi_rt_seed_cs",
+    "acfa_gi_vsm_seed_cs",
+    "acfa_vsm_dyn_bounds_cs",
+    "acfa_vsm_mark_cs",
+    "acfa_vsm_alloc_cs",
+    "acfa_vsm_cull_inst_cs",
+    "acfa_vsm_bin_tris_cs",
+    "acfa_vsm_sample_cs",
     "acfa_froxel_integrate_cs",
     "acfa_froxel_sample_cs",
     "acfa_image_grade_cs",

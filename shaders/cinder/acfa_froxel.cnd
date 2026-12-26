@@ -1,0 +1,399 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — 3D Froxel Volumetric Fog (160x90x64)
+// Single-source Cinder (.cnd) cartridge:
+//   Passes: FroxelInject -> FroxelIntegrate -> FroxelSample
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_froxel.gen.hpp
+//       (AcfaFroxelInjectConstants 656B, AcfaFroxelIntegrateConstants 32B,
+//        AcfaFroxelSampleConstants 48B + static_asserts + rotating banks + barriers)
+//     - shaders/bytecode/d3d12_5_1/acfa_froxel_{inject,integrate,sample}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaFroxel
+    targets(dx12_sm51)
+    profile("acfa")
+
+import_cnd("acfa_common.cnd");
+
+shared_hlsl {
+static const uint kFlagIsReversedZ = (1u << 0);
+static const uint kFlagHasShadowAtlas = (1u << 1);
+static const uint kFlagHasHistory = (1u << 2);
+static const uint kFlagCheckerboard = (1u << 3);
+static const float kLog2E = 1.44269504;
+static const float kUncoveredSunVis = 0.0;
+
+float Ign(float2 px, uint frameIdx) {
+  float f = float(frameIdx & 15u);
+  return frac(52.9829189 * frac(dot(px + 5.588238 * f, float2(0.06711056, 0.00583715))));
+}
+
+int2 ClampCoord(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(int(max(1u, sz.x) - 1u), int(max(1u, sz.y) - 1u)));
+}
+}
+
+tunables {
+    temporal_weight   : f32 = 0.85 range(0.0..0.94)  ini("ACFA_VOLFOG", "TemporalWeight")   ui("Froxel Temporal Weight");
+    density           : f32 = 0.006 range(0.0..0.1)  ini("ACFA_VOLFOG", "Density")          ui("Fog Density");
+    sun_intensity     : f32 = 1.60 range(0.0..8.0)   ini("ACFA_VOLFOG", "SunIntensity")     ui("Sun Shaft Intensity");
+    anisotropy        : f32 = 0.72 range(0.0..0.88)  ini("ACFA_VOLFOG", "Anisotropy")       ui("Mie Anisotropy");
+    ambient_intensity : f32 = 0.45 range(0.0..4.0)   ini("ACFA_VOLFOG", "AmbientIntensity") ui("Ambient Fog Intensity");
+    noise_strength    : f32 = 0.35 range(0.0..1.0)   ini("ACFA_VOLFOG", "NoiseStrength")    ui("3D Wispy Noise");
+}
+
+cbuffer AcfaFroxelIntegrateConstants layout(cbuffer16) {
+    grid_size : u32x3;
+    vol_near  : f32;
+    vol_far   : f32;
+    inv_fx    : f32;
+    inv_fy    : f32;
+    pad0      : f32;
+}
+
+cbuffer AcfaFroxelSampleConstants layout(cbuffer16) {
+    half_size     : u32x2;
+    depth_size    : u32x2;
+    grid_size     : u32x3;
+    frame_index   : u32;
+    vol_near      : f32;
+    vol_far       : f32;
+    inv_log_ratio : f32;
+    pad0          : f32;
+}
+
+resources {
+    import g_ShadowAtlas : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_LinearZ     : Tex2D<R32F, Depth<LinearZ>>   state(SRV, restore: SRV);
+
+    // Fixed 160x90x64 3D froxel volumes (ping-pong temporal inject + analytical integrated)
+    persistent(key: Fixed)
+        g_Inject[2]  : Tex3D<RGBA16F, Color<LinearHDR>>;
+    persistent(key: Fixed)
+        g_Integrated : Tex3D<RGBA16F, Color<LinearHDR>>;
+
+    // Half-res viewport-keyed fog output + half-res depth (auto-banked, 3-frame retire)
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_VolFogOut    : Tex2D<RGBA16F, Color<LinearHDR>> size(HalfViewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_HalfDepthOut : Tex2D<R32F,    Depth<LinearZ>>   size(HalfViewport);
+}
+
+// ============================================================================
+// Pass 1: 160x90x64 Froxel Inject (Temporal Reproj + 4-Cascade CSM + Mie + 3D Noise)
+// ============================================================================
+pass FroxelInject : compute(8, 8, 1) {
+    cbuf(AcfaFroxelInjectConstants);
+    reads(g_Inject[prev], g_ShadowAtlas);
+    writes(g_Inject[curr]);
+    samplers(sLinearClamp);
+    cmp_samplers(sShadowCmp);
+    dispatch(20, 12, 64);
+    ipc_slot("acfa_froxel_inject_cs");
+    bytecode_sym("kAcfaFroxelInjectCS");
+    bytecode_file("acfa_froxel_inject_cs.h");
+
+    preamble_hlsl {
+float RawDepthFromLinear(float linZ, bool isReversed) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float invZ = (depth_near * depth_far) / max(linZ, 1e-4);
+  return saturate(isReversed ? ((invZ - depth_near) / span) : ((depth_far - invZ) / span));
+}
+
+float HgNorm(float cosTheta, float g) {
+  float g2 = g * g;
+  float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
+  return (1.0 - g2) / (denom * sqrt(denom));
+}
+
+float ShaftPhase(float cosTheta, float aniso) {
+  float g1 = clamp(aniso, 0.0, 0.88);
+  float g2 = g1 * 0.35;
+  return 0.35 * min(HgNorm(cosTheta, g1), 6.0) +
+         0.40 * HgNorm(cosTheta, g2) +
+         0.25;
+}
+
+float Hash31(float3 p) {
+  float3 q = frac(p * float3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yxz + 33.33);
+  return frac((q.x + q.y) * q.z);
+}
+
+float ValueNoise3D(float3 p) {
+  float3 i = floor(p);
+  float3 f = p - i;
+  float3 u = f * f * (3.0 - 2.0 * f);
+
+  float n000 = Hash31(i + float3(0.0, 0.0, 0.0));
+  float n100 = Hash31(i + float3(1.0, 0.0, 0.0));
+  float n010 = Hash31(i + float3(0.0, 1.0, 0.0));
+  float n110 = Hash31(i + float3(1.0, 1.0, 0.0));
+  float n001 = Hash31(i + float3(0.0, 0.0, 1.0));
+  float n101 = Hash31(i + float3(1.0, 0.0, 1.0));
+  float n011 = Hash31(i + float3(0.0, 1.0, 1.0));
+  float n111 = Hash31(i + float3(1.0, 1.0, 1.0));
+
+  float nx00 = lerp(n000, n100, u.x);
+  float nx10 = lerp(n010, n110, u.x);
+  float nx01 = lerp(n001, n101, u.x);
+  float nx11 = lerp(n011, n111, u.x);
+
+  float nxy0 = lerp(nx00, nx10, u.y);
+  float nxy1 = lerp(nx01, nx11, u.y);
+
+  return lerp(nxy0, nxy1, u.z);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= grid_size.x || dispatch_id.y >= grid_size.y || dispatch_id.z >= grid_size.z) {
+    return;
+  }
+
+  const bool isRev = (flags & kFlagIsReversedZ) != 0u;
+  const bool hasShadow = (flags & kFlagHasShadowAtlas) != 0u && shadow_size.x > 0u && shadow_size.y > 0u;
+  const bool hasHistory = (flags & kFlagHasHistory) != 0u;
+  const bool checkerHalf = (flags & kFlagCheckerboard) != 0u;
+
+  float3 invGrid = 1.0 / max(float3(1.0, 1.0, 1.0), float3(grid_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invGrid.xy;
+
+  float jz = (Ign(float2(dispatch_id.xy) + float2(dispatch_id.z * 7u, dispatch_id.z * 13u), frame_index) - 0.5) * 0.85;
+  float sliceF = clamp((float(dispatch_id.z) + 0.5 + jz) * invGrid.z, 0.0, 1.0);
+  float sliceCenterUnjit = (float(dispatch_id.z) + 0.5) * invGrid.z;
+  float ratio = max(vol_far / max(vol_near, 0.1), 1.01);
+  float linZ = vol_near * pow(ratio, sliceF);
+  float linZUnjit = vol_near * pow(ratio, sliceCenterUnjit);
+
+  float rawDUnjit = RawDepthFromLinear(linZUnjit, isRev);
+  float4 clipUnjit = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawDUnjit, 1.0);
+  float4 wUnjitH = mul(inv_view_proj, clipUnjit);
+  float3 worldPosUnjit = (abs(wUnjitH.w) > 1e-6) ? (wUnjitH.xyz / wUnjitH.w) : cam_pos_world.xyz;
+
+  bool prevValid = false;
+  float4 prevVal = float4(0.0, 0.0, 0.0, 0.0);
+  float reprojDist2 = 100.0;
+  if (hasHistory) {
+    float4 prevClip = mul(prev_view_proj, float4(worldPosUnjit, 1.0));
+    if (prevClip.w > 1e-4) {
+      float2 prevNdc = prevClip.xy / prevClip.w;
+      float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      float prevLinZ = prevClip.w;
+      float prevW = log2(max(prevLinZ, vol_near) / max(vol_near, 0.1)) * inv_log_ratio;
+      if (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
+          prevUv.y >= 0.001 && prevUv.y <= 0.999 &&
+          prevW >= 0.001 && prevW <= 0.999) {
+        prevVal = g_Inject_prev.SampleLevel(sLinearClamp, float3(prevUv, prevW), 0.0);
+        float2 dCell = (prevUv - uv) * float2(grid_size.xy);
+        float dSlice = (prevW - sliceCenterUnjit) * float(grid_size.z);
+        reprojDist2 = dot(dCell, dCell) + dSlice * dSlice;
+        prevValid = true;
+      }
+    }
+  }
+
+  bool isParityEval = (((dispatch_id.x ^ dispatch_id.y ^ dispatch_id.z ^ frame_index) & 1u) == 0u);
+  if (checkerHalf && !isParityEval && prevValid && reprojDist2 < 2.25) {
+    g_Inject_curr[dispatch_id] = prevVal;
+    return;
+  }
+
+  float rawD = RawDepthFromLinear(linZ, isRev);
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  if (abs(worldH.w) <= 1e-6) {
+    g_Inject_curr[dispatch_id] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+  float3 worldPos = worldH.xyz / worldH.w;
+  float3 toPos = worldPos - cam_pos_world.xyz;
+  float toLen = max(length(toPos), 1e-4);
+  float3 rayDirWorld = toPos / toLen;
+
+  float vis = kUncoveredSunVis;
+  if (hasShadow) {
+    uint startC = (linZ > csm_splits.y ? 1u : 0u) +
+                  (linZ > csm_splits.z ? 1u : 0u) +
+                  (linZ > csm_splits.w ? 1u : 0u);
+    startC = min(startC, 3u);
+    float2 inset = 1.5 / max(float2(1.0, 1.0), float2(shadow_size));
+    float4 wp = float4(worldPos, 1.0);
+    float bias = max(shadow_bias, 0.0);
+    float fadeEnd = max(csm_fade.y, csm_splits.w + 50.0);
+    float invFadeLen = max(csm_fade.z, 1e-6);
+    bool found = false;
+
+    [unroll]
+    for (uint ci = 0u; ci < 4u; ++ci) {
+      if (ci >= startC && !found) {
+        float sw = dot(csm_rows[4u * ci + 3u], wp);
+        if (abs(sw) > 1e-6) {
+          float invW = 1.0 / sw;
+          float su = dot(csm_rows[4u * ci + 0u], wp) * invW;
+          float sv = dot(csm_rows[4u * ci + 1u], wp) * invW;
+          float sz = max(dot(csm_rows[4u * ci + 2u], wp) * invW, 0.0);
+          float4 rect = csm_rects[ci];
+          if (su >= rect.x + inset.x && su <= rect.z - inset.x &&
+              sv >= rect.y + inset.y && sv <= rect.w - inset.y) {
+            float sampleVis = g_ShadowAtlas.SampleCmpLevelZero(sShadowCmp, float2(su, sv), saturate(sz + bias));
+            sampleVis = smoothstep(0.12, 0.88, sampleVis);
+            if (ci == 3u) {
+              float2 rectSize = max(rect.zw - rect.xy, float2(1e-4, 1e-4));
+              float2 distEdge = min(float2(su, sv) - rect.xy, rect.zw - float2(su, sv)) / rectSize;
+              float rectFade = saturate(min(distEdge.x, distEdge.y) * 10.0);
+              float distFade = saturate((fadeEnd - linZ) * invFadeLen);
+              sampleVis = lerp(kUncoveredSunVis, sampleVis, rectFade * distFade);
+            }
+            vis = sampleVis;
+            found = true;
+          }
+        }
+      }
+    }
+  }
+
+  float sunLen = max(length(sun_dir_world.xyz), 1e-6);
+  float3 sunDir = sun_dir_world.xyz / sunLen;
+  float phase = ShaftPhase(dot(rayDirWorld, sunDir), anisotropy);
+  float hemiT = saturate(rayDirWorld.y * 0.5 + 0.5);
+  float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, hemiT);
+  float3 sunTerm = sun_color_rgb.rgb * (phase * max(sun_intensity, 0.0));
+  float3 ambTerm = hemiAmb * max(ambient_intensity, 0.0);
+
+  float nearMask = smoothstep(vol_near, vol_near + max(3.0, vol_near * 0.25), linZ);
+  float relH = worldPos.y - (cam_pos_world.y + height_offset);
+  float hFall = max(height_falloff, 0.0);
+  float heightFactor = (relH >= 0.0)
+                           ? exp2(-relH * hFall * kLog2E)
+                           : min(1.0 + saturate(-relH * 0.004) * 0.35, 1.35);
+
+  float noiseMod = 1.0;
+  float nStr = saturate(noise_strength);
+  if (nStr > 0.001) {
+    float3 np = worldPos * 0.025;
+    float3 nWrap = np - floor(np / 256.0) * 256.0;
+    noiseMod = lerp(1.0, lerp(0.55, 1.45, ValueNoise3D(nWrap)), nStr);
+  }
+
+  float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
+  float3 scatter = localDensity * (sunTerm * vis + ambTerm);
+  float sigmaT = localDensity * max(extinction_scale, 0.0);
+  float4 curVal = float4(clamp(scatter, 0.0, 100.0), clamp(sigmaT, 0.0, 100.0));
+
+  if (prevValid) {
+    float motionDecay = exp2(-reprojDist2 * 0.20);
+    float w = clamp(temporal_weight, 0.0, 0.94) * motionDecay;
+    curVal = lerp(curVal, prevVal, w);
+  }
+
+  g_Inject_curr[dispatch_id] = curVal;
+    }
+}
+
+// ============================================================================
+// Pass 2: Analytical Beer-Lambert + Hillaire Front-to-Back 64-Slice Integration
+// ============================================================================
+pass FroxelIntegrate : compute(8, 8, 1) {
+    cbuf(AcfaFroxelIntegrateConstants);
+    reads(g_Inject[curr]);
+    writes(g_Integrated);
+    dispatch(20, 12, 1);
+    ipc_slot("acfa_froxel_integrate_cs");
+    bytecode_sym("kAcfaFroxelIntegrateCS");
+    bytecode_file("acfa_froxel_integrate_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= grid_size.x || dispatch_id.y >= grid_size.y) {
+    return;
+  }
+
+  float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(grid_size.xy));
+  float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  float rayLenPerZ = length(float3(ndc.x * inv_fx, ndc.y * inv_fy, 1.0));
+
+  uint zCount = max(grid_size.z, 1u);
+  float zNear = max(vol_near, 0.1);
+  float ratio = max(vol_far / zNear, 1.01);
+  float sliceStepMul = pow(ratio, 1.0 / float(zCount));
+
+  float z0 = zNear;
+  float3 accumScatter = float3(0.0, 0.0, 0.0);
+  float accumTrans = 1.0;
+
+  [loop]
+  for (uint z = 0u; z < zCount; ++z) {
+    float z1 = z0 * sliceStepMul;
+    float ds = (z1 - z0) * rayLenPerZ;
+    z0 = z1;
+
+    float4 v = g_Inject_curr.Load(int4(int2(dispatch_id.xy), int(z), 0));
+    float3 scatter = max(v.rgb, float3(0.0, 0.0, 0.0));
+    float sigmaT = max(v.a, 0.0);
+
+    float sliceTrans = exp2(-sigmaT * ds * kLog2E);
+    float3 sliceScatter = (sigmaT > 1e-5)
+                              ? (scatter * ((1.0 - sliceTrans) / sigmaT))
+                              : (scatter * ds);
+
+    accumScatter += accumTrans * sliceScatter;
+    accumTrans *= sliceTrans;
+
+    g_Integrated[uint3(dispatch_id.xy, z)] = float4(min(accumScatter, float3(100.0, 100.0, 100.0)),
+                                                    saturate(accumTrans));
+  }
+    }
+}
+
+// ============================================================================
+// Pass 3: Half-Res Trilinear Volume Sample with Z-Only Sub-Slice IGN Dither
+// ============================================================================
+pass FroxelSample : compute(8, 8, 1) {
+    cbuf(AcfaFroxelSampleConstants);
+    reads(g_Integrated, g_LinearZ);
+    writes(g_VolFogOut, g_HalfDepthOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
+    ipc_slot("acfa_froxel_sample_cs");
+    bytecode_sym("kAcfaFroxelSampleCS");
+    bytecode_file("acfa_froxel_sample_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+
+  float2 invHalf = 1.0 / max(float2(1.0, 1.0), float2(half_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invHalf;
+  int2 dpx = ClampCoord(int2(uv * float2(depth_size)), depth_size);
+  float linZ = g_LinearZ.Load(int3(dpx, 0));
+
+  bool isSky = (linZ >= 64000.0);
+  g_HalfDepthOut[dispatch_id.xy] = isSky ? -vol_far : linZ;
+
+  float zNear = max(vol_near, 0.1);
+  float sampleZ = isSky ? vol_far : clamp(linZ, zNear, vol_far);
+  if (!isSky && linZ <= zNear) {
+    g_VolFogOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float invZCount = 1.0 / max(float(grid_size.z), 1.0);
+  float wNorm = saturate(log2(sampleZ / zNear) * inv_log_ratio);
+  float dither = (Ign(float2(dispatch_id.xy), frame_index) - 0.5) * (0.70 * invZCount);
+  float w = clamp(wNorm + dither, 0.5 * invZCount, 1.0 - 0.5 * invZCount);
+
+  float4 fog = g_Integrated.SampleLevel(sLinearClamp, float3(uv, w), 0.0);
+  float nearFade = saturate((sampleZ - zNear) / max(zNear * 0.5, 1.0));
+  fog.rgb *= nearFade;
+  fog.a = lerp(1.0, saturate(fog.a), nearFade);
+  g_VolFogOut[dispatch_id.xy] = float4(max(fog.rgb, float3(0.0, 0.0, 0.0)), saturate(fog.a));
+    }
+}
+
+schedule Main {
+    run FroxelInject;
+    run FroxelIntegrate;
+    run FroxelSample;
+}

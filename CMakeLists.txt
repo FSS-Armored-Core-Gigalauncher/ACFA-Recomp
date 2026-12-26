@@ -13,10 +13,24 @@ if (REXSDK_DIR)
 else ()
   find_package(rexglue 0.15.0 REQUIRED CONFIG)
 endif ()
+
+option(ACFA_CINDER_AUTO_COMPILE "Run incremental Cinder (.cnd) shader compilation before build" ON)
+if (WIN32 AND ACFA_CINDER_AUTO_COMPILE)
+  add_custom_target(acfa_cinder_shaders
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_cinder.ps1" -Quiet
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Cinder incremental shader & ABI check/compile"
+    VERBATIM
+  )
+  if (TARGET rexgpu-xenos-d3d12)
+    add_dependencies(rexgpu-xenos-d3d12 acfa_cinder_shaders)
+  endif ()
+endif ()
+
 rexglue_project(acfa OUTPUT_DIR generated/default)
 
 # Host sources. src/main.cpp stays on the executable.
-set(ACFA_HOST_SOURCES src/acfa_hooks.cpp src/acfa_smd4_synth.cpp)
+set(ACFA_HOST_SOURCES src/acfa_hooks.cpp src/acfa_smd4_synth.cpp src/acfa_mesh_cache.cpp src/acfa_mission_presets.cpp)
 
 # OBJECT and never STATIC, an archive drops the REX_EXPORT symbols.
 add_library(acfa_common OBJECT ${ACFA_HOST_SOURCES})
@@ -53,6 +67,14 @@ add_custom_command(TARGET acfa POST_BUILD
   COMMAND ${CMAKE_COMMAND}
     "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/models/deepbump256.onnx"
     "-DDST=$<TARGET_FILE_DIR:acfa>/models/deepbump256.onnx"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/models/1x-PBRify_RoughnessV2.onnx"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/models/1x-PBRify_RoughnessV2.onnx"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/models/1x-PBRify_Height.onnx"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/models/1x-PBRify_Height.onnx"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_missing.cmake"
   COMMAND ${CMAKE_COMMAND}
     "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/streamline/bin/x64/sl.interposer.dll"
@@ -97,3 +119,33 @@ add_custom_command(TARGET acfa POST_BUILD
   COMMENT "Deploying runtime config files for acfa"
   VERBATIM
 )
+
+# Offline D3D12 full shader & terrain-tessellation PSO precompiler CLI (deployed next to acfa.exe).
+if (WIN32 AND TARGET rexgpu-xenos-d3d12)
+  add_executable(acfa_shader_compiler
+    src/acfa_shader_compiler_main.cpp
+    src/acfa_shader_precompiler.cpp
+    src/acfa_save_paths.cpp
+  )
+  set_target_properties(acfa_shader_compiler PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:acfa>"
+  )
+  target_include_directories(acfa_shader_compiler PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk/thirdparty/stb"
+  )
+  target_link_libraries(acfa_shader_compiler PRIVATE
+    rex::gpu-xenos-d3d12
+    tomlplusplus
+    shell32
+    ole32
+  )
+  add_custom_command(TARGET acfa_shader_compiler POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/config/acfa_pso_catalog.xpso"
+      "$<TARGET_FILE_DIR:acfa_shader_compiler>/acfa_pso_catalog.xpso"
+    COMMENT "Deploying acfa_pso_catalog.xpso for acfa_shader_compiler"
+    VERBATIM
+  )
+endif ()

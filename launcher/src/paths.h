@@ -7,10 +7,13 @@ namespace acfa_launcher {
 
 struct ResolvedPaths {
   std::filesystem::path launcher_dir;
-  std::filesystem::path repo_root;         // empty if not inside repo tree
-  std::filesystem::path acfa_exe;          // empty if not found
-  std::filesystem::path rexglue_exe;       // empty if not found
-  std::filesystem::path config_dir;        // dir containing acfa.toml
+  std::filesystem::path repo_root;            // empty if not inside repo tree
+  std::filesystem::path acfa_exe;             // empty if not found
+  std::filesystem::path rexglue_exe;          // empty if not found
+  std::filesystem::path shader_compiler_exe;  // empty if not found
+  std::filesystem::path catalog_xpso;         // empty if not found
+  std::filesystem::path user_root;            // %APPDATA%\ACFA-Recomp\user
+  std::filesystem::path config_dir;           // dir containing acfa.toml
   std::filesystem::path acfa_toml;
   std::filesystem::path f6_settings_ini;
 };

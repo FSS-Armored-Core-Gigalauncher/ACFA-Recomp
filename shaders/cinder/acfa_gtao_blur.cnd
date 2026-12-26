@@ -1,0 +1,165 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Separable LDS GTAO Bilateral Blur
+// Single-source Cinder (.cnd) cartridge wired directly into AcfaRenderFoundation:
+//   - Generates: thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_gtao_blur.gen.hpp
+//   - Generates: thirdparty/rexglue-sdk/src/gpu/xenos/shaders/bytecode/d3d12_5_1/
+//                acfa_gtao_blur_cs.h (kAcfaGtaoBlurCS) & acfa_gtao_blur_v_cs.h (kAcfaGtaoBlurVCS)
+//   - Live IPC hot-reload slots: "acfa_gtao_blur_cs", "acfa_gtao_blur_v_cs"
+//   - Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaGtaoBlur
+    targets(dx12_sm51)
+    profile("acfa")
+
+tunables {
+    depth_sigma : f32 = 2.50 range(0.25..10.0) ini("ACFA_GTAO", "BlurDepthSigma") ui("GTAO Blur Depth Sigma");
+    radius      : i32 = 4    range(1..4)       ini("ACFA_GTAO", "BlurRadius")     ui("GTAO Blur Radius");
+}
+
+cbuffer AcfaGtaoBlurConstants layout(cbuffer16) {
+    size        : u32x2;
+    is_vertical : u32;
+    depth_sigma : f32 = tunables.depth_sigma;
+    radius      : i32 = tunables.radius;
+    pad0        : u32;
+    pad1        : u32;
+    pad2        : u32;
+}
+
+resources {
+    // Raw GTAO (R = visibility, G = Linear-Z; >= 64000.0 isolates sky 65000 & water 64500)
+    import g_Input  : Tex2D<RG16F, Color<LinearHDR>> state(SRV, restore: SRV);
+
+    // Separable horizontal scratch + final vertical output (reuses g_Output binding per pass)
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_BlurH     : Tex2D<RG16F, Color<LinearHDR>> size(Viewport);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_Output    : Tex2D<RG16F, Color<LinearHDR>> size(Viewport);
+}
+
+// Pass 1: 2D coalesced horizontal LDS blur ([16, 8, 1] + 4-px apron each side = 24 elements/row)
+pass BlurH : compute(16, 8, 1) {
+    cbuf(AcfaGtaoBlurConstants);
+    reads(g_Input);
+    writes(g_BlurH);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_gtao_blur_cs");
+    bytecode_sym("kAcfaGtaoBlurCS");
+    bytecode_file("acfa_gtao_blur_cs.h");
+
+    preamble_hlsl {
+groupshared float2 gs_row[8][24];
+    }
+
+    raw_hlsl {
+        int2 rowBase = int2((int)(group_id.x * 16u) - 4, (int)dispatch_id.y);
+        int yClamped = clamp(rowBase.y, 0, (int)max(1u, size.y) - 1);
+        int xMax = (int)max(1u, size.x) - 1;
+        gs_row[group_thread_id.y][group_thread_id.x] =
+            g_Input.Load(int3(clamp(rowBase.x + (int)group_thread_id.x, 0, xMax), yClamped, 0));
+        if (group_thread_id.x < 8u) {
+            gs_row[group_thread_id.y][group_thread_id.x + 16u] =
+                g_Input.Load(int3(clamp(rowBase.x + (int)group_thread_id.x + 16, 0, xMax), yClamped, 0));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+            return;
+        }
+
+        int lx = (int)group_thread_id.x + 4;
+        float2 c = gs_row[group_thread_id.y][lx];
+        if (c.g >= 64000.0) {
+            g_BlurH[dispatch_id.xy] = float2(1.0, c.g);
+            return;
+        }
+
+        float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+        float sigmaLog2 = depth_sigma * 1.44269504;
+        float sumAo = c.r;
+        float sumW = 1.0;
+
+        int r = clamp(radius, 1, 4);
+        [loop]
+        for (int k = 1; k <= r; ++k) {
+            float baseW = (k == r) ? 0.5 : 1.0;
+            float2 sN = gs_row[group_thread_id.y][lx - k];
+            float2 sP = gs_row[group_thread_id.y][lx + k];
+            float dN = (sN.g - c.g) * invDenom;
+            float dP = (sP.g - c.g) * invDenom;
+            float wN = baseW * exp2(-dN * dN * sigmaLog2);
+            float wP = baseW * exp2(-dP * dP * sigmaLog2);
+            sumAo += sN.r * wN + sP.r * wP;
+            sumW += wN + wP;
+        }
+
+        g_BlurH[dispatch_id.xy] = float2(saturate(sumAo / max(sumW, 1e-6)), c.g);
+    }
+}
+
+// Pass 2: 2D coalesced vertical LDS blur ([8, 16, 1] + 4-px apron top/bottom = 24 elements/col)
+pass BlurV : compute(8, 16, 1) {
+    cbuf(AcfaGtaoBlurConstants);
+    reads(g_BlurH);
+    writes(g_Output);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_gtao_blur_v_cs");
+    bytecode_sym("kAcfaGtaoBlurVCS");
+    bytecode_file("acfa_gtao_blur_v_cs.h");
+
+    preamble_hlsl {
+groupshared float2 gs_col[8][24];
+    }
+
+    raw_hlsl {
+        int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, size.x) - 1);
+        int yBase = (int)(group_id.y * 16u) - 4;
+        int yMax = (int)max(1u, size.y) - 1;
+        gs_col[group_thread_id.x][group_thread_id.y] =
+            g_BlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y, 0, yMax), 0));
+        if (group_thread_id.y < 8u) {
+            gs_col[group_thread_id.x][group_thread_id.y + 16u] =
+                g_BlurH.Load(int3(xC, clamp(yBase + (int)group_thread_id.y + 16, 0, yMax), 0));
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (dispatch_id.x >= size.x || dispatch_id.y >= size.y) {
+            return;
+        }
+
+        int ly = (int)group_thread_id.y + 4;
+        float2 c = gs_col[group_thread_id.x][ly];
+        if (c.g >= 64000.0) {
+            g_Output[dispatch_id.xy] = float2(1.0, c.g);
+            return;
+        }
+
+        float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+        float sigmaLog2 = depth_sigma * 1.44269504;
+        float sumAo = c.r;
+        float sumW = 1.0;
+
+        int r = clamp(radius, 1, 4);
+        [loop]
+        for (int k = 1; k <= r; ++k) {
+            float baseW = (k == r) ? 0.5 : 1.0;
+            float2 sN = gs_col[group_thread_id.x][ly - k];
+            float2 sP = gs_col[group_thread_id.x][ly + k];
+            float dN = (sN.g - c.g) * invDenom;
+            float dP = (sP.g - c.g) * invDenom;
+            float wN = baseW * exp2(-dN * dN * sigmaLog2);
+            float wP = baseW * exp2(-dP * dP * sigmaLog2);
+            sumAo += sN.r * wN + sP.r * wP;
+            sumW += wN + wP;
+        }
+
+        g_Output[dispatch_id.xy] = float2(saturate(sumAo / max(sumW, 1e-6)), c.g);
+    }
+}
+
+schedule Main {
+    run BlurH;
+    run BlurV;
+}
