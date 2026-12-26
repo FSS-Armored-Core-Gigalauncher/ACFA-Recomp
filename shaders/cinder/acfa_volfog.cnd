@@ -78,6 +78,10 @@ cbuffer AcfaVolFogRaymarchConstants layout(cbuffer16) {
     csm_splits          : f32x4;
     csm_rects           : f32x4[4];
     csm_fade            : f32x4;
+    fplus_light_count   : u32;
+    fplus_volfog_gain   : f32;
+    fplus_pad0          : u32;
+    fplus_pad1          : u32;
 }
 
 cbuffer AcfaVolFogDenoiseConstants layout(cbuffer16) {
@@ -112,6 +116,7 @@ resources {
     import g_ShadowAtlas : Tex2D<R32F>                  state(SRV, restore: SRV);
     import g_SceneColor  : Tex2D<RGBA16F>               state(SRV, restore: SRV);
     import g_SceneDepth  : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_FplusLights : Tex2D<RGBA32F>               state(SRV, restore: SRV);
     import g_Output      : Tex2D<RGBA16F>               state(UAV, restore: SRV, allow_uav);
 
     frame_local g_RawOut : Tex2D<RGBA16F> size(Viewport / 2);
@@ -125,7 +130,7 @@ resources {
 // ============================================================================
 pass VolFogInject : compute(8, 8, 1) {
     cbuf(AcfaVolFogRaymarchConstants);
-    reads(g_LinearZ, g_ShadowAtlas, g_SceneColor);
+    reads(g_LinearZ, g_ShadowAtlas, g_SceneColor, g_FplusLights);
     writes(g_RawOut, g_HalfDepth[curr]);
     samplers(sClampPoint @s1);
     cmp_samplers(sShadowCmp @s0);
@@ -515,6 +520,37 @@ float ValueNoise3D(float3 p) {
     float3 scatter = localDensity * (sunTerm * vis + ambTerm);
     float sigmaT = localDensity * extScale;
 
+    uint ptCount = min(fplus_light_count, 96u);
+    if (ptCount > 0u && fplus_volfog_gain > 1e-4) {
+      float ptSigmaFloor = max(localDensity, 0.0045 * noiseMod);
+      [loop]
+      for (uint li = 0u; li < ptCount; ++li) {
+        float4 lr0 = g_FplusLights.Load(int3(int(li), 0, 0));
+        float4 lr1 = g_FplusLights.Load(int3(int(li), 1, 0));
+        float4 lr2 = g_FplusLights.Load(int3(int(li), 2, 0));
+        float vfAmt = lr2.y * fplus_volfog_gain;
+        float rad = lr1.w;
+        if (vfAmt > 1e-4 && rad > 1e-3) {
+          float3 toLight = lr0.xyz - worldPos;
+          float dist2 = dot(toLight, toLight);
+          if (dist2 < rad * rad) {
+            float dist = sqrt(max(dist2, 1e-6));
+            float r = saturate(dist * lr0.w);
+            float r2 = r * r;
+            float win = saturate(1.0 - r2 * r2);
+            win *= win;
+            float fallCurve = clamp(lr2.x, 0.25, 4.0);
+            float invSqK = 16.0 * fallCurve * fallCurve;
+            float atten = win / (1.0 + invSqK * r2);
+            float3 lightDir = toLight / dist;
+            float cosL = dot(rayDirWorld, lightDir);
+            float ptPhase = 0.65 + 0.35 * min(HgNorm(cosL, 0.45), 3.0);
+            scatter += lr1.rgb * (atten * ptPhase * vfAmt * ptSigmaFloor * 3.5);
+          }
+        }
+      }
+    }
+
     float sliceTrans = exp2(-sigmaT * ds * kLog2E);
     float3 sliceScatter = (sigmaT > 1e-5)
                               ? (scatter * ((1.0 - sliceTrans) / sigmaT))
@@ -828,6 +864,7 @@ pass VolFogComposite : compute(8, 8, 1) {
 static const uint kFlagIsReversedZ = (1u << 0);
 static const uint kFlagIsUnormTarget = (1u << 1);
 static const uint kFlagDiagBypass = (1u << 2);
+static const uint kFlagSwapRbTarget = (1u << 3);
 
 bool IsSkyDepth(float rawZ, bool isReversed) {
   return isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
@@ -869,6 +906,16 @@ float SoftKneeChannel(float x) {
   }
   return saturate(result);
 }
+
+float3 SoftKneeRgb(float3 c) {
+  float3 p = max(c, float3(0.0, 0.0, 0.0));
+  float peak = max(p.r, max(p.g, p.b));
+  float3 res = saturate(p);
+  if (peak > 0.85) {
+    res = saturate(p * (SoftKneeChannel(peak) / max(peak, 0.001)));
+  }
+  return res;
+}
     }
 
     raw_hlsl {
@@ -896,6 +943,7 @@ float SoftKneeChannel(float x) {
 
   bool isReversed = (flags & kFlagIsReversedZ) != 0u;
   bool isUnorm = (flags & kFlagIsUnormTarget) != 0u;
+  bool swapRb = (flags & kFlagSwapRbTarget) != 0u;
 
   int2 depthPx = VfClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float rawZ = LoadDepthSeamSafe(depthPx, isReversed);
@@ -966,11 +1014,13 @@ float SoftKneeChannel(float x) {
   float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
   inscatter *= lerp(0.25, 1.0, headroom);
 
+  if (swapRb) {
+    inscatter = inscatter.bgr;
+  }
+
   float3 outRgb = max(src.rgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
   if (isUnorm) {
-    outRgb = float3(SoftKneeChannel(outRgb.r),
-                    SoftKneeChannel(outRgb.g),
-                    SoftKneeChannel(outRgb.b));
+    outRgb = SoftKneeRgb(outRgb);
   }
 
   g_Output[dispatch_id.xy] = float4(outRgb, src.a);

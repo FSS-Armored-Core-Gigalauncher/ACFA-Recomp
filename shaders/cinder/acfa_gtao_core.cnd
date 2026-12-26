@@ -60,6 +60,16 @@ float SoftKneeChannel(float x) {
   }
   return saturate(result);
 }
+
+float3 SoftKneeRgb(float3 c) {
+  float3 p = max(c, float3(0.0, 0.0, 0.0));
+  float peak = max(p.r, max(p.g, p.b));
+  float3 res = saturate(p);
+  if (peak > 0.85) {
+    res = saturate(p * (SoftKneeChannel(peak) / max(peak, 0.001)));
+  }
+  return res;
+}
 }
 
 tunables {
@@ -1199,6 +1209,7 @@ static const uint kFlagIsUnormTarget = (1u << 5);
 static const uint kFlagGiActive = (1u << 6);
 static const uint kFlagHasGbufAlbedo = (1u << 7);
 static const uint kFlagHasGbufNormal = (1u << 8);
+static const uint kFlagSwapRbTarget = (1u << 9);
 groupshared float2 gs_col[8][24];
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
@@ -1257,6 +1268,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   bool giActive = (flags & kFlagGiActive) != 0u;
   bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
   bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
+  bool swapRb = (flags & kFlagSwapRbTarget) != 0u;
 
   if (gtaoActive && !halfResGtao) {
     int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
@@ -1330,22 +1342,30 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float2 c = gs_col[group_thread_id.x][ly];
         aoZ = c.g;
         if (aoZ < 64000.0) {
-          float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+          float invDenom = 1.0 / max(c.g * 0.010, 0.035);
           float sigmaLog2 = gtao_depth_sigma * 1.44269504;
           float sumAo = c.r;
           float sumW = 1.0;
           int r = clamp(gtao_blur_radius, 1, 4);
+          float sigmaS = max(float(r) * 0.55, 0.65);
+          float invTwoSigmaS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
           [loop]
           for (int k = 1; k <= r; ++k) {
-            float baseW = (k == r) ? 0.5 : 1.0;
+            float baseW = exp2(-float(k * k) * invTwoSigmaS2);
             float2 sN = gs_col[group_thread_id.x][ly - k];
             float2 sP = gs_col[group_thread_id.x][ly + k];
-            float dN = (sN.g - c.g) * invDenom;
-            float dP = (sP.g - c.g) * invDenom;
-            float wN = baseW * exp2(-dN * dN * sigmaLog2);
-            float wP = baseW * exp2(-dP * dP * sigmaLog2);
-            sumAo += sN.r * wN + sP.r * wP;
-            sumW += wN + wP;
+            if (sN.g < 64000.0) {
+              float dN = (sN.g - c.g) * invDenom;
+              float wN = baseW * exp2(-dN * dN * sigmaLog2);
+              sumAo += sN.r * wN;
+              sumW += wN;
+            }
+            if (sP.g < 64000.0) {
+              float dP = (sP.g - c.g) * invDenom;
+              float wP = baseW * exp2(-dP * dP * sigmaLog2);
+              sumAo += sP.r * wP;
+              sumW += wP;
+            }
           }
           aoVal = saturate(sumAo / max(sumW, 1e-6));
         }
@@ -1353,7 +1373,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float2 gPos = uv * float2(gtao_size) - 0.5;
         int2 basePx = int2(floor(gPos));
         float2 fPos = gPos - float2(basePx);
-        float invDenom = 1.0 / max(linZ * 0.03, 0.08);
+        float invDenom = 1.0 / max(linZ * 0.015, 0.05);
         float sumAo = 0.0;
         float sumW = 0.0;
         float bestAo = 1.0;
@@ -1580,11 +1600,13 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
     inscatter *= lerp(0.25, 1.0, headroom);
 
+    if (swapRb) {
+      inscatter = inscatter.bgr;
+    }
+
     outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
     if (isUnorm) {
-      outRgb = float3(SoftKneeChannel(outRgb.r),
-                      SoftKneeChannel(outRgb.g),
-                      SoftKneeChannel(outRgb.b));
+      outRgb = SoftKneeRgb(outRgb);
     }
   }
 
@@ -1614,6 +1636,7 @@ static const uint kFlagIsUnormTarget = (1u << 5);
 static const uint kFlagGiActive = (1u << 6);
 static const uint kFlagHasGbufAlbedo = (1u << 7);
 static const uint kFlagHasGbufNormal = (1u << 8);
+static const uint kFlagSwapRbTarget = (1u << 9);
 groupshared float2 gs_col[8][24];
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
@@ -1672,6 +1695,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   bool giActive = (flags & kFlagGiActive) != 0u;
   bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
   bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
+  bool swapRb = (flags & kFlagSwapRbTarget) != 0u;
 
   if (gtaoActive && !halfResGtao) {
     int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
@@ -1744,22 +1768,30 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float2 c = gs_col[group_thread_id.x][ly];
         aoZ = c.g;
         if (aoZ < 64000.0) {
-          float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+          float invDenom = 1.0 / max(c.g * 0.010, 0.035);
           float sigmaLog2 = gtao_depth_sigma * 1.44269504;
           float sumAo = c.r;
           float sumW = 1.0;
           int r = clamp(gtao_blur_radius, 1, 4);
+          float sigmaS = max(float(r) * 0.55, 0.65);
+          float invTwoSigmaS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
           [loop]
           for (int k = 1; k <= r; ++k) {
-            float baseW = (k == r) ? 0.5 : 1.0;
+            float baseW = exp2(-float(k * k) * invTwoSigmaS2);
             float2 sN = gs_col[group_thread_id.x][ly - k];
             float2 sP = gs_col[group_thread_id.x][ly + k];
-            float dN = (sN.g - c.g) * invDenom;
-            float dP = (sP.g - c.g) * invDenom;
-            float wN = baseW * exp2(-dN * dN * sigmaLog2);
-            float wP = baseW * exp2(-dP * dP * sigmaLog2);
-            sumAo += sN.r * wN + sP.r * wP;
-            sumW += wN + wP;
+            if (sN.g < 64000.0) {
+              float dN = (sN.g - c.g) * invDenom;
+              float wN = baseW * exp2(-dN * dN * sigmaLog2);
+              sumAo += sN.r * wN;
+              sumW += wN;
+            }
+            if (sP.g < 64000.0) {
+              float dP = (sP.g - c.g) * invDenom;
+              float wP = baseW * exp2(-dP * dP * sigmaLog2);
+              sumAo += sP.r * wP;
+              sumW += wP;
+            }
           }
           aoVal = saturate(sumAo / max(sumW, 1e-6));
         }
@@ -1767,7 +1799,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float2 gPos = uv * float2(gtao_size) - 0.5;
         int2 basePx = int2(floor(gPos));
         float2 fPos = gPos - float2(basePx);
-        float invDenom = 1.0 / max(linZ * 0.03, 0.08);
+        float invDenom = 1.0 / max(linZ * 0.015, 0.05);
         float sumAo = 0.0;
         float sumW = 0.0;
         float bestAo = 1.0;
@@ -1994,11 +2026,13 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
     inscatter *= lerp(0.25, 1.0, headroom);
 
+    if (swapRb) {
+      inscatter = inscatter.bgr;
+    }
+
     outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
     if (isUnorm) {
-      outRgb = float3(SoftKneeChannel(outRgb.r),
-                      SoftKneeChannel(outRgb.g),
-                      SoftKneeChannel(outRgb.b));
+      outRgb = SoftKneeRgb(outRgb);
     }
   }
 

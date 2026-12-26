@@ -930,6 +930,12 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
     }
   }
 
+  if (const auto it = ini.find("added_dynamic_pointlights"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.added_dynamic_pointlights = *b;
+    }
+  }
+
   if (const auto it = ini.find("shadow_resolution_scale"); it != ini.end()) {
     if (const auto v = ParseInt(it->second)) {
       settings.shadow_resolution =
@@ -1193,6 +1199,8 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        }},
       {"volumetric_fog",
        {{"volfog_enabled", settings.volumetric_fog ? "1" : "0"}}},
+      {"point_lights",
+       {{"added_dynamic_pointlights", settings.added_dynamic_pointlights ? "1" : "0"}}},
       {"motion_blur",
        {{"disable_dof", settings.depth_of_field ? "0" : "1"}}},
       {"ssaa", std::move(ssaa_entries)},

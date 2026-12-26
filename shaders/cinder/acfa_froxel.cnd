@@ -66,6 +66,7 @@ cbuffer AcfaFroxelSampleConstants layout(cbuffer16) {
 resources {
     import g_ShadowAtlas : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
     import g_LinearZ     : Tex2D<R32F, Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_FplusLights : Tex2D<RGBA32F>                state(SRV, restore: SRV);
 
     // Fixed 160x90x64 3D froxel volumes (ping-pong temporal inject + analytical integrated)
     persistent(key: Fixed)
@@ -85,7 +86,7 @@ resources {
 // ============================================================================
 pass FroxelInject : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
-    reads(g_Inject[prev], g_ShadowAtlas);
+    reads(g_Inject[prev], g_ShadowAtlas, g_FplusLights);
     writes(g_Inject[curr]);
     samplers(sLinearClamp);
     cmp_samplers(sShadowCmp);
@@ -280,6 +281,38 @@ float ValueNoise3D(float3 p) {
   float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
   float3 scatter = localDensity * (sunTerm * vis + ambTerm);
   float sigmaT = localDensity * max(extinction_scale, 0.0);
+
+  uint ptCount = min(fplus_light_count, 96u);
+  if (ptCount > 0u && fplus_volfog_gain > 1e-4) {
+    float ptSigmaFloor = max(localDensity, 0.0045 * noiseMod);
+    [loop]
+    for (uint li = 0u; li < ptCount; ++li) {
+      float4 lr0 = g_FplusLights.Load(int3(int(li), 0, 0));
+      float4 lr1 = g_FplusLights.Load(int3(int(li), 1, 0));
+      float4 lr2 = g_FplusLights.Load(int3(int(li), 2, 0));
+      float vfAmt = lr2.y * fplus_volfog_gain;
+      float rad = lr1.w;
+      if (vfAmt > 1e-4 && rad > 1e-3) {
+        float3 toLight = lr0.xyz - worldPos;
+        float dist2 = dot(toLight, toLight);
+        if (dist2 < rad * rad) {
+          float dist = sqrt(max(dist2, 1e-6));
+          float r = saturate(dist * lr0.w);
+          float r2 = r * r;
+          float win = saturate(1.0 - r2 * r2);
+          win *= win;
+          float fallCurve = clamp(lr2.x, 0.25, 4.0);
+          float invSqK = 16.0 * fallCurve * fallCurve;
+          float atten = win / (1.0 + invSqK * r2);
+          float3 lightDir = toLight / dist;
+          float cosL = dot(rayDirWorld, lightDir);
+          float ptPhase = 0.65 + 0.35 * min(HgNorm(cosL, 0.45), 3.0);
+          scatter += lr1.rgb * (atten * ptPhase * vfAmt * ptSigmaFloor * 3.5);
+        }
+      }
+    }
+  }
+
   float4 curVal = float4(clamp(scatter, 0.0, 100.0), clamp(sigmaT, 0.0, 100.0));
 
   if (prevValid) {

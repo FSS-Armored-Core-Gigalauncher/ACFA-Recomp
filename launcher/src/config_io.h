@@ -98,6 +98,7 @@ struct LauncherSettings {
   ShadingModel shading_model = ShadingModel::kGgx;
   bool nvidia_pcss = false;     // [shadows] shadow_pcss_enabled=0|1
   bool volumetric_fog = false;  // [volumetric_fog] volfog_enabled=0|1
+  bool added_dynamic_pointlights = true;  // [point_lights] added_dynamic_pointlights=0|1
   int ssaa_calibrated_step = 0;           // [ssaa] 0=none, 1=1.25x, 2=1.5x, 3=2.0x
   float ssaa_calibrated_gpu_p95_ms = 0.0f;
   AaMode ssaa_auto_resolved_step = AaMode::kSsaa150x;

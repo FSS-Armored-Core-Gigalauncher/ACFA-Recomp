@@ -192,6 +192,8 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
     Expect(defaults.nvidia_pcss == false, "default nvidia_pcss should be false");
     Expect(defaults.volumetric_fog == false,
            "default volumetric_fog should be false");
+    Expect(defaults.added_dynamic_pointlights == true,
+           "default added_dynamic_pointlights should be true");
   }
 
   // Case 1: SMAA + 2x Shadows + DoF Off + Original Phong + GTAO + PCSS + Volumetric Fog
@@ -207,6 +209,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   s1.shading_model = acfa_launcher::ShadingModel::kOriginalPhong;
   s1.nvidia_pcss = true;
   s1.volumetric_fog = true;
+  s1.added_dynamic_pointlights = false;
 
   Expect(acfa_launcher::SaveSettings(s1, acfa_toml, f6_ini).ok,
          "SaveSettings s1 failed");
@@ -224,6 +227,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(l1.shading_model == acfa_launcher::ShadingModel::kOriginalPhong, "s1 shading");
   Expect(l1.nvidia_pcss == true, "s1 nvidia_pcss");
   Expect(l1.volumetric_fog == true, "s1 volumetric_fog");
+  Expect(l1.added_dynamic_pointlights == false, "s1 added_dynamic_pointlights");
 
   const std::string toml1 = ReadAllText(acfa_toml);
   Expect(toml1.find("# Top comment preserved") != std::string::npos,
@@ -264,6 +268,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(ini1.find("shadow_filter_mode=2") != std::string::npos, "s1 shadow_filter_mode=2");
   Expect(ini1.find("shadow_pcss_enabled=1") != std::string::npos, "s1 shadow_pcss_enabled=1");
   Expect(ini1.find("volfog_enabled=1") != std::string::npos, "s1 volfog_enabled=1");
+  Expect(ini1.find("added_dynamic_pointlights=0") != std::string::npos, "s1 added_dynamic_pointlights=0");
   Expect(ini1.find("disable_dof=1") != std::string::npos, "s1 disable_dof=1");
   Expect(ini1.find("smaa_enabled=1") != std::string::npos, "s1 smaa_enabled=1");
   Expect(ini1.find("ggx_enabled=0") != std::string::npos, "s1 ggx_enabled=0");
@@ -281,6 +286,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   s2.shading_model = acfa_launcher::ShadingModel::kGgx;
   s2.nvidia_pcss = false;
   s2.volumetric_fog = false;
+  s2.added_dynamic_pointlights = true;
 
   Expect(acfa_launcher::SaveSettings(s2, acfa_toml, f6_ini).ok,
          "SaveSettings s2 failed");
@@ -295,6 +301,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(l2.shading_model == acfa_launcher::ShadingModel::kGgx, "s2 shading");
   Expect(l2.nvidia_pcss == false, "s2 nvidia_pcss");
   Expect(l2.volumetric_fog == false, "s2 volumetric_fog");
+  Expect(l2.added_dynamic_pointlights == true, "s2 added_dynamic_pointlights");
 
   const std::string toml2 = ReadAllText(acfa_toml);
   Expect(toml2.find("swap_post_effect = \"fxaa\"") != std::string::npos,
@@ -310,6 +317,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(ini2.find("shadow_filter_mode=1") != std::string::npos, "s2 shadow_filter_mode=1");
   Expect(ini2.find("shadow_pcss_enabled=0") != std::string::npos, "s2 shadow_pcss_enabled=0");
   Expect(ini2.find("volfog_enabled=0") != std::string::npos, "s2 volfog_enabled=0");
+  Expect(ini2.find("added_dynamic_pointlights=1") != std::string::npos, "s2 added_dynamic_pointlights=1");
   Expect(ini2.find("disable_dof=0") != std::string::npos, "s2 disable_dof=0");
   Expect(ini2.find("ggx_enabled=1") != std::string::npos, "s2 ggx_enabled=1");
 

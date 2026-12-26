@@ -1,0 +1,183 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Forward+ 16x16 Tile Dynamic Point Light Culler
+// Single-source Cinder (.cnd) cartridge:
+//   Pass: FplusTileCull (16x16 screen tiles, up to 96 world-space point lights)
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_fplus.gen.hpp
+//     - shaders/bytecode/d3d12_5_1/acfa_fplus_tile_cull_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaForwardPlus
+    targets(dx12_sm51)
+    profile("acfa")
+
+cbuffer AcfaFplusTileCullConstants layout(cbuffer16) {
+    screen_size : u32x2;
+    tile_count  : u32x2;
+    depth_near  : f32;
+    depth_far   : f32;
+    inv_fx      : f32;
+    inv_fy      : f32;
+    light_count : u32;
+    flags       : u32;
+    pad0        : u32;
+    pad1        : u32;
+    cam_pos     : f32x4;
+    cam_right   : f32x4;
+    cam_up      : f32x4;
+    cam_forward : f32x4;
+}
+
+resources {
+    import g_DepthTex    : Tex2D<R32F>    state(SRV, restore: SRV);
+    import g_LightsTex   : Tex2D<RGBA32F> state(SRV, restore: SRV);
+    import g_OutTileGrid : Tex2D<RGBA32F> state(UAV, restore: SRV, allow_uav);
+}
+
+// ============================================================================
+// Pass 1: 16x16 Tile Frustum + Optional Z-Prepass Depth Light Culler (96 lights)
+// Packs 96-bit active-light mask into 4 exact 24-bit FP32 integer lanes.
+// ============================================================================
+pass FplusTileCull : compute(8, 8, 1) {
+    cbuf(AcfaFplusTileCullConstants);
+    reads(g_DepthTex @t0, g_LightsTex @t1);
+    writes(g_OutTileGrid @u0);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_fplus_tile_cull_cs");
+    bytecode_sym("kAcfaFplusTileCullCS");
+    bytecode_file("acfa_fplus_tile_cull_cs.h");
+
+    preamble_hlsl {
+static const uint kFlagIsD24FS8 = (1u << 0);
+static const uint kFlagIsReversedZ = (1u << 1);
+static const uint kFlagHasDepth = (1u << 2);
+
+groupshared uint gs_max_z_bits;
+groupshared uint gs_mask0;
+groupshared uint gs_mask1;
+groupshared uint gs_mask2;
+groupshared uint gs_mask3;
+
+float DecodeRawDepth(float d, bool isD24FS8, bool isReversed) {
+  float z = isD24FS8 ? (d * 2.0) : d;
+  float fallback = isReversed ? 0.0 : 1.0;
+  if (!(z >= 0.0 && z <= 1e6)) {
+    z = fallback;
+  }
+  return saturate(z);
+}
+
+float LinearizeDepth(float rawZ, bool isReversed) {
+  bool isSky = isReversed ? (rawZ <= 1e-6) : (rawZ >= 0.999999);
+  float linZ = depth_far;
+  if (!isSky) {
+    float denom = isReversed
+                      ? (depth_near + rawZ * (depth_far - depth_near))
+                      : (depth_far - rawZ * (depth_far - depth_near));
+    linZ = (depth_near * depth_far) / max(1e-6, denom);
+    if (!(linZ >= depth_near && linZ <= depth_far)) {
+      linZ = depth_far;
+    }
+  }
+  return linZ;
+}
+    }
+
+    raw_hlsl {
+  if (group_id.x >= tile_count.x || group_id.y >= tile_count.y) {
+    return;
+  }
+
+  bool isD24FS8 = (flags & kFlagIsD24FS8) != 0u;
+  bool isReversed = (flags & kFlagIsReversedZ) != 0u;
+  bool hasDepth = (flags & kFlagHasDepth) != 0u;
+
+  uint gidx = group_thread_id.y * 8u + group_thread_id.x;
+  if (gidx == 0u) {
+    gs_max_z_bits = hasDepth ? asuint(depth_near) : asuint(depth_far);
+    gs_mask0 = 0u;
+    gs_mask1 = 0u;
+    gs_mask2 = 0u;
+    gs_mask3 = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (hasDepth) {
+    uint2 basePx = group_id.xy * 16u + group_thread_id.xy * 2u;
+    int2 maxCoord = int2(int(max(1u, screen_size.x) - 1u), int(max(1u, screen_size.y) - 1u));
+    float localMaxZ = depth_near;
+
+    [unroll]
+    for (uint dy = 0u; dy < 2u; ++dy) {
+      [unroll]
+      for (uint dx = 0u; dx < 2u; ++dx) {
+        int2 px = clamp(int2(int(basePx.x + dx), int(basePx.y + dy)), int2(0, 0), maxCoord);
+        float rawD = g_DepthTex.Load(int3(px, 0));
+        float rawZ = DecodeRawDepth(rawD, isD24FS8, isReversed);
+        localMaxZ = max(localMaxZ, LinearizeDepth(rawZ, isReversed));
+      }
+    }
+    InterlockedMax(gs_max_z_bits, asuint(localMaxZ));
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  float tileMaxZ = asfloat(gs_max_z_bits);
+  if (!(tileMaxZ >= depth_near && tileMaxZ <= depth_far)) {
+    tileMaxZ = depth_far;
+  }
+
+  float invW = 1.0 / max(1.0, float(screen_size.x));
+  float invH = 1.0 / max(1.0, float(screen_size.y));
+  float px0 = max(0.0, float(group_id.x * 16u) - 1.0);
+  float px1 = min(float(screen_size.x), float((group_id.x + 1u) * 16u) + 1.0);
+  float py0 = max(0.0, float(group_id.y * 16u) - 1.0);
+  float py1 = min(float(screen_size.y), float((group_id.y + 1u) * 16u) + 1.0);
+
+  float tanX0 = (px0 * invW * 2.0 - 1.0) * inv_fx;
+  float tanX1 = (px1 * invW * 2.0 - 1.0) * inv_fx;
+  float tanYTop = (1.0 - py0 * invH * 2.0) * inv_fy;
+  float tanYBot = (1.0 - py1 * invH * 2.0) * inv_fy;
+
+  float3 nLeft = normalize(float3(1.0, 0.0, -tanX0));
+  float3 nRight = normalize(float3(-1.0, 0.0, tanX1));
+  float3 nBot = normalize(float3(0.0, 1.0, -tanYBot));
+  float3 nTop = normalize(float3(0.0, -1.0, tanYTop));
+
+  uint clampedCount = min(light_count, 96u);
+  for (uint idx = gidx; idx < clampedCount; idx += 64u) {
+    float4 p0 = g_LightsTex.Load(int3(int(idx), 0, 0));
+    float4 p1 = g_LightsTex.Load(int3(int(idx), 1, 0));
+    float radius = p1.w;
+    if (radius > 1e-3) {
+      float3 rel = p0.xyz - cam_pos.xyz;
+      float3 pv = float3(dot(rel, cam_right.xyz), dot(rel, cam_up.xyz), dot(rel, cam_forward.xyz));
+
+      bool inDepth = ((pv.z + radius) >= depth_near) && ((pv.z - radius) <= tileMaxZ);
+      bool inFrustum = (dot(pv, nLeft) >= -radius) && (dot(pv, nRight) >= -radius) &&
+                       (dot(pv, nBot) >= -radius) && (dot(pv, nTop) >= -radius);
+      if (inDepth && inFrustum) {
+        if (idx < 24u) {
+          InterlockedOr(gs_mask0, 1u << idx);
+        } else if (idx < 48u) {
+          InterlockedOr(gs_mask1, 1u << (idx - 24u));
+        } else if (idx < 72u) {
+          InterlockedOr(gs_mask2, 1u << (idx - 48u));
+        } else {
+          InterlockedOr(gs_mask3, 1u << (idx - 72u));
+        }
+      }
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gidx == 0u) {
+    g_OutTileGrid[group_id.xy] =
+        float4(float(gs_mask0), float(gs_mask1), float(gs_mask2), float(gs_mask3));
+  }
+    }
+}
+
+schedule Main {
+    run FplusTileCull;
+}

@@ -76,23 +76,31 @@ groupshared float2 gs_row[8][24];
             return;
         }
 
-        float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+        float invDenom = 1.0 / max(c.g * 0.010, 0.035);
         float sigmaLog2 = depth_sigma * 1.44269504;
         float sumAo = c.r;
         float sumW = 1.0;
 
         int r = clamp(radius, 1, 4);
+        float sigmaS = max(float(r) * 0.55, 0.65);
+        float invTwoSigmaS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
         [loop]
         for (int k = 1; k <= r; ++k) {
-            float baseW = (k == r) ? 0.5 : 1.0;
+            float baseW = exp2(-float(k * k) * invTwoSigmaS2);
             float2 sN = gs_row[group_thread_id.y][lx - k];
             float2 sP = gs_row[group_thread_id.y][lx + k];
-            float dN = (sN.g - c.g) * invDenom;
-            float dP = (sP.g - c.g) * invDenom;
-            float wN = baseW * exp2(-dN * dN * sigmaLog2);
-            float wP = baseW * exp2(-dP * dP * sigmaLog2);
-            sumAo += sN.r * wN + sP.r * wP;
-            sumW += wN + wP;
+            if (sN.g < 64000.0) {
+                float dN = (sN.g - c.g) * invDenom;
+                float wN = baseW * exp2(-dN * dN * sigmaLog2);
+                sumAo += sN.r * wN;
+                sumW += wN;
+            }
+            if (sP.g < 64000.0) {
+                float dP = (sP.g - c.g) * invDenom;
+                float wP = baseW * exp2(-dP * dP * sigmaLog2);
+                sumAo += sP.r * wP;
+                sumW += wP;
+            }
         }
 
         g_BlurH[dispatch_id.xy] = float2(saturate(sumAo / max(sumW, 1e-6)), c.g);
@@ -136,23 +144,31 @@ groupshared float2 gs_col[8][24];
             return;
         }
 
-        float invDenom = 1.0 / max(c.g * 0.015, 0.05);
+        float invDenom = 1.0 / max(c.g * 0.010, 0.035);
         float sigmaLog2 = depth_sigma * 1.44269504;
         float sumAo = c.r;
         float sumW = 1.0;
 
         int r = clamp(radius, 1, 4);
+        float sigmaS = max(float(r) * 0.55, 0.65);
+        float invTwoSigmaS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
         [loop]
         for (int k = 1; k <= r; ++k) {
-            float baseW = (k == r) ? 0.5 : 1.0;
+            float baseW = exp2(-float(k * k) * invTwoSigmaS2);
             float2 sN = gs_col[group_thread_id.x][ly - k];
             float2 sP = gs_col[group_thread_id.x][ly + k];
-            float dN = (sN.g - c.g) * invDenom;
-            float dP = (sP.g - c.g) * invDenom;
-            float wN = baseW * exp2(-dN * dN * sigmaLog2);
-            float wP = baseW * exp2(-dP * dP * sigmaLog2);
-            sumAo += sN.r * wN + sP.r * wP;
-            sumW += wN + wP;
+            if (sN.g < 64000.0) {
+                float dN = (sN.g - c.g) * invDenom;
+                float wN = baseW * exp2(-dN * dN * sigmaLog2);
+                sumAo += sN.r * wN;
+                sumW += wN;
+            }
+            if (sP.g < 64000.0) {
+                float dP = (sP.g - c.g) * invDenom;
+                float wP = baseW * exp2(-dP * dP * sigmaLog2);
+                sumAo += sP.r * wP;
+                sumW += wP;
+            }
         }
 
         g_Output[dispatch_id.xy] = float2(saturate(sumAo / max(sumW, 1e-6)), c.g);

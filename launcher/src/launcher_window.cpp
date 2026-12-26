@@ -64,6 +64,7 @@ enum ControlId : WORD {
   kIdCheckVsync = 1108,
   kIdCheckPcss = 1109,
   kIdCheckVolfog = 1110,
+  kIdCheckAddedPointlights = 1111,
   kIdBtnSave = 1201,
   kIdBtnPlay = 1202,
   kIdBtnUpdate = 1203,
@@ -813,9 +814,9 @@ void LauncherWindow::CreateCompositedBackground() {
   {
     Gdiplus::Pen div_pen(Gdiplus::Color(135, 62, 74, 92), 1.0f);
     g.DrawLine(&div_pen, static_cast<Gdiplus::REAL>(Scale(442)),
-               static_cast<Gdiplus::REAL>(Scale(460)),
+               static_cast<Gdiplus::REAL>(Scale(454)),
                static_cast<Gdiplus::REAL>(Scale(888)),
-               static_cast<Gdiplus::REAL>(Scale(460)));
+               static_cast<Gdiplus::REAL>(Scale(454)));
   }
 
   // Static crisp GDI text painted onto the cached background.
@@ -1397,9 +1398,11 @@ void LauncherWindow::BuildControls() {
     }
   }
 
-  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 468, 68, 22);
-  check_pcss_ = make_check(kIdCheckPcss, L"NVIDIA PCSS Shadows", 516, 468, 160, 22);
-  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Experimental)", 682, 468, 208, 22);
+  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 457, 68, 20);
+  check_pcss_ = make_check(kIdCheckPcss, L"NVIDIA PCSS Shadows", 516, 457, 160, 20);
+  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Experimental)", 682, 457, 208, 20);
+  check_added_pointlights_ =
+      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 442, 478, 220, 20);
 
   // --- Hover Tooltips for all Graphics Options ---
   tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -1475,6 +1478,9 @@ void LauncherWindow::BuildControls() {
     constexpr const wchar_t* kTipVolfog =
         L"Experimental volumetric atmosphere with real-time sun light shafts and aerial depth. "
         L"Higher GPU cost and still under active development.";
+    constexpr const wchar_t* kTipAddedPointlights =
+        L"Enables custom per-map Forward+ dynamic point lights (including volumetric fog glow) "
+        L"created and saved via the in-game F6 Mod Menu (config/pointlights/<map>.ini).";
 
     AddControlTooltip(combo_resolution_, kTipResolution);
     AddControlTooltip(combo_upscaling_, kTipUpscaling);
@@ -1500,6 +1506,7 @@ void LauncherWindow::BuildControls() {
     AddControlTooltip(check_vsync_, kTipVsync);
     AddControlTooltip(check_pcss_, kTipPcss);
     AddControlTooltip(check_volfog_, kTipVolfog);
+    AddControlTooltip(check_added_pointlights_, kTipAddedPointlights);
   }
 
   // --- Card 3: Shader Cache Button ---
@@ -1659,9 +1666,11 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   vsync_checked_ = settings.vsync;
   pcss_checked_ = settings.nvidia_pcss;
   volfog_checked_ = settings.volumetric_fog;
+  added_pointlights_checked_ = settings.added_dynamic_pointlights;
   InvalidateRect(check_vsync_, nullptr, FALSE);
   InvalidateRect(check_pcss_, nullptr, FALSE);
   InvalidateRect(check_volfog_, nullptr, FALSE);
+  InvalidateRect(check_added_pointlights_, nullptr, FALSE);
 }
 
 LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
@@ -1797,6 +1806,7 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
   out.vsync = vsync_checked_;
   out.nvidia_pcss = pcss_checked_;
   out.volumetric_fog = volfog_checked_;
+  out.added_dynamic_pointlights = added_pointlights_checked_;
   return out;
 }
 
@@ -2053,6 +2063,7 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(check_vsync_, !any_busy);
   set_enabled(check_pcss_, !any_busy);
   set_enabled(check_volfog_, !any_busy);
+  set_enabled(check_added_pointlights_, !any_busy);
   set_enabled(btn_compile_shaders_, !any_busy);
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
@@ -2404,14 +2415,17 @@ void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
   // Custom dark-mode checkbox toggles.
-  if (dis->CtlID == kIdCheckVsync || dis->CtlID == kIdCheckPcss || dis->CtlID == kIdCheckVolfog) {
+  if (dis->CtlID == kIdCheckVsync || dis->CtlID == kIdCheckPcss || dis->CtlID == kIdCheckVolfog ||
+      dis->CtlID == kIdCheckAddedPointlights) {
     bool is_checked = false;
     if (dis->CtlID == kIdCheckVsync) {
       is_checked = vsync_checked_;
     } else if (dis->CtlID == kIdCheckPcss) {
       is_checked = pcss_checked_;
-    } else {
+    } else if (dis->CtlID == kIdCheckVolfog) {
       is_checked = volfog_checked_;
+    } else {
+      is_checked = added_pointlights_checked_;
     }
 
     const Gdiplus::REAL box_sz = static_cast<Gdiplus::REAL>(Scale(16));
@@ -2702,6 +2716,10 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
     case kIdCheckVolfog:
       volfog_checked_ = !volfog_checked_;
       InvalidateRect(check_volfog_, nullptr, FALSE);
+      break;
+    case kIdCheckAddedPointlights:
+      added_pointlights_checked_ = !added_pointlights_checked_;
+      InvalidateRect(check_added_pointlights_, nullptr, FALSE);
       break;
     case kIdBtnCompileShaders:
       OnCompileShaders(/*from_play_prompt=*/false);

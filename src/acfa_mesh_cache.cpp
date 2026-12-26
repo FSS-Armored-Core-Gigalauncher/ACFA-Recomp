@@ -1024,8 +1024,13 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
     }
   }
 
-  // Only walk the scene object table when DXR or VSM backend is selected (zero overhead in CSM mode).
-  if (!bridge || bridge->shadow_backend_mode.load(std::memory_order_relaxed) == 0u) {
+  // Only walk the scene object table when DXR/VSM shadows OR DXR RTAO is selected.
+  const bool need_rt_scene =
+      bridge &&
+      (bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u ||
+       (bridge->gtao_enabled.load(std::memory_order_relaxed) != 0u &&
+        bridge->ao_backend_mode.load(std::memory_order_relaxed) == 1u));
+  if (!need_rt_scene) {
     uint32_t count = 0u;
     {
       std::shared_lock<std::shared_mutex> lk(g_scene_objs_mtx);

@@ -32,8 +32,8 @@ cbuffer AcfaFroxelInjectConstants layout(cbuffer16) {
     noise_strength     : f32;
     shadow_bias        : f32;
     inv_log_ratio      : f32;
-    pad0               : f32;
-    pad1               : f32;
+    fplus_light_count  : u32;
+    fplus_volfog_gain  : f32;
     cam_pos_world      : f32x4;
     sun_dir_world      : f32x4;
     sun_color_rgb      : f32x4;

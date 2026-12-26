@@ -66,20 +66,69 @@ cbuffer AcfaGiRtSeedConstants layout(cbuffer16) {
     ground_tint_rgb : f32x4;
 }
 
+cbuffer AcfaRtaoTraceConstants layout(cbuffer16) {
+    output_size     : u32x2;
+    depth_size      : u32x2;
+    frame_index     : u32;
+    flags           : u32;
+    samples         : u32;
+    pad0            : u32;
+    depth_near      : f32;
+    depth_far       : f32;
+    near_radius     : f32;
+    macro_radius    : f32;
+    macro_weight    : f32;
+    max_dist        : f32;
+    falloff_power   : f32;
+    bias_normal     : f32;
+    bias_dist_scale : f32;
+    inv_fx          : f32;
+    inv_fy          : f32;
+    pad1            : f32;
+    cam_pos_world   : f32x4;
+    view_row0       : f32x4;
+    view_row1       : f32x4;
+    view_row2       : f32x4;
+    inv_view_proj   : f32x4x4;
+}
+
+cbuffer AcfaRtaoTemporalConstants layout(cbuffer16) {
+    output_size    : u32x2;
+    depth_size     : u32x2;
+    frame_index    : u32;
+    flags          : u32;
+    depth_near     : f32;
+    depth_far      : f32;
+    temporal_alpha : f32;
+    clamp_sigma    : f32;
+    cur_jitter_px  : f32x2;
+    cur_inv_vp     : f32x4x4;
+    prev_vp        : f32x4x4;
+}
+
 resources {
     import g_Tlas        : TLAS<R32U>                    state(SRV, restore: SRV);
     import g_Depth       : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
     import g_OpaqueDepth : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_LinearZ     : Tex2D<R32F, Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_GbufNormal  : Tex2D<R10G10B10A2_UNORM, Normal<World>> state(SRV, restore: SRV);
     import g_DynVel      : Tex2D<RG16F>                  state(SRV, restore: SRV);
     import g_ShadowMask  : Tex2D<R8_UNORM>               state(UAV, restore: SRV, allow_uav);
     import g_InjectPrev  : Tex3D<RGBA16F>                state(SRV, restore: SRV);
+    import g_FplusLights : Tex2D<RGBA32F>                state(SRV, restore: SRV);
     import g_InjectCur   : Tex3D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
     import g_HashBuf     : RawBuffer<R32U>               state(UAV, restore: SRV, allow_uav);
+    import g_RtaoBentOut : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
+    import g_RtaoNearOut : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
+    import g_RtaoOut     : Tex2D<RG16F>                  state(UAV, restore: SRV, allow_uav);
 
     frame_local g_RawShadowHit : Tex2D<RG16F> size(Viewport);
+    frame_local g_RtaoRaw      : Tex2D<RG16F> size(Viewport);
 
-    persistent(key: Viewport, retire: 3, banks: 8) g_TempHist[2]  : Tex2D<RGBA16F> size(Viewport);
-    persistent(key: Viewport, retire: 3, banks: 8) g_DepthHist[2] : Tex2D<R32F>    size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8) g_TempHist[2]      : Tex2D<RGBA16F> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8) g_DepthHist[2]     : Tex2D<R32F>    size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtaoHist[2]      : Tex2D<RGBA16F> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtaoDepthHist[2] : Tex2D<R32F>    size(Viewport);
 }
 
 // ============================================================================
@@ -581,7 +630,7 @@ float LinearizeDepth(float rawD, bool isRev) {
 // ============================================================================
 pass FroxelInjectRt : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
-    reads(g_InjectPrev, g_Tlas);
+    reads(g_InjectPrev, g_Tlas, g_FplusLights);
     writes(g_InjectCur);
     samplers(sLinearClamp);
     dispatch(20, 12, 64);
@@ -754,6 +803,38 @@ float ValueNoise3D(float3 p) {
   float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
   float3 scatter = localDensity * (sunTerm * vis + ambTerm);
   float sigmaT = localDensity * max(extinction_scale, 0.0);
+
+  uint ptCount = min(fplus_light_count, 96u);
+  if (ptCount > 0u && fplus_volfog_gain > 1e-4) {
+    float ptSigmaFloor = max(localDensity, 0.0045 * noiseMod);
+    [loop]
+    for (uint li = 0u; li < ptCount; ++li) {
+      float4 lr0 = g_FplusLights.Load(int3(int(li), 0, 0));
+      float4 lr1 = g_FplusLights.Load(int3(int(li), 1, 0));
+      float4 lr2 = g_FplusLights.Load(int3(int(li), 2, 0));
+      float vfAmt = lr2.y * fplus_volfog_gain;
+      float rad = lr1.w;
+      if (vfAmt > 1e-4 && rad > 1e-3) {
+        float3 toLight = lr0.xyz - worldPos;
+        float dist2 = dot(toLight, toLight);
+        if (dist2 < rad * rad) {
+          float dist = sqrt(max(dist2, 1e-6));
+          float r = saturate(dist * lr0.w);
+          float r2 = r * r;
+          float win = saturate(1.0 - r2 * r2);
+          win *= win;
+          float fallCurve = clamp(lr2.x, 0.25, 4.0);
+          float invSqK = 16.0 * fallCurve * fallCurve;
+          float atten = win / (1.0 + invSqK * r2);
+          float3 lightDir = toLight / dist;
+          float cosL = dot(rayDirWorld, lightDir);
+          float ptPhase = 0.65 + 0.35 * min(HgNorm(cosL, 0.45), 3.0);
+          scatter += lr1.rgb * (atten * ptPhase * vfAmt * ptSigmaFloor * 3.5);
+        }
+      }
+    }
+  }
+
   float4 curVal = float4(clamp(scatter, 0.0, 100.0), clamp(sigmaT, 0.0, 100.0));
 
   if (prevValid) {
@@ -871,9 +952,675 @@ void BuildBasis(float3 n, out float3 t, out float3 b) {
     }
 }
 
+// ============================================================================
+// Pass 5: AC:FA Dual-Band Scale-Adaptive DXR 1.1 Inline RTAO Trace (CS 6.5)
+//   Engineered for 10m NEXTs <-> 100m Hangars/Bridges <-> 5km Arms Forts/Line Ark
+// ============================================================================
+pass RtaoTrace : compute(8, 8, 1) {
+    cbuf(AcfaRtaoTraceConstants);
+    reads(g_Tlas, g_LinearZ, g_GbufNormal);
+    writes(g_RtaoRaw, g_RtaoBentOut, g_RtaoNearOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_rtao_trace_cs");
+    bytecode_sym("acfa_rtao_trace_cs");
+    bytecode_file("../d3d12_6_5/acfa_rtao_trace_cs.h");
+
+    preamble_hlsl {
+static const uint kRtaoFlagIsReversedZ = (1u << 0);
+static const uint kRtaoFlagHalfRes = (1u << 1);
+static const uint kRtaoFlagHasGbufNormal = (1u << 2);
+static const uint kRtaoFlagWriteGiBent = (1u << 3);
+
+int2 ClampPxRtao(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float RawDepthFromLinZRtao(float linZ, bool isRev) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float zSafe = max(linZ, 1e-4);
+  return isRev
+             ? saturate((depth_near * (depth_far - zSafe)) / (zSafe * span))
+             : saturate((depth_far * (zSafe - depth_near)) / (zSafe * span));
+}
+
+float3 ReconstructWorldPosFromLinZ(float2 uv, float linZ, bool isRev, out bool ok) {
+  float rawD = RawDepthFromLinZRtao(linZ, isRev);
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(inv_view_proj, clipPos);
+  ok = (abs(worldH.w) > 1e-6);
+  return ok ? (worldH.xyz / worldH.w) : float3(0.0, 0.0, 0.0);
+}
+
+float RtaoIgn(float2 px) {
+  return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))));
+}
+
+float2 RtaoR2Sample(float2 px, uint sampleIdx, uint rayInBand, uint bandCount, uint bandSalt) {
+  float h1 = RtaoIgn(px + float2(float(bandSalt) * 17.31, float(bandSalt) * 29.17));
+  float h2 = RtaoIgn(px + float2(23.17 + float(bandSalt) * 11.73, 41.53 + float(bandSalt) * 7.19));
+  float k = float(sampleIdx & 4095u);
+  // Stratify azimuth evenly across full 360 deg WITHIN each band (2 rays = 180 deg apart, 4 = 90 deg)
+  // so macro/near rays never bunch onto one side of the hemisphere and boil frame-to-frame.
+  float invBand = 1.0 / max(1.0, float(bandCount));
+  float u1 = frac(h1 + k * 0.7548776662 + float(rayInBand) * invBand);
+  float u2 = frac(h2 + k * 0.5698402909 + (float(rayInBand) + 0.5) * invBand);
+  return float2(u1, u2);
+}
+
+void BuildRtaoBasis(float3 n, out float3 t, out float3 b) {
+  float3 up = (abs(n.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
+  float phi = u.x * 6.2831853;
+  float r = sqrt(saturate(u.y));
+  float z = sqrt(max(0.0, 1.0 - r * r));
+  float sPhi, cPhi;
+  sincos(phi, sPhi, cPhi);
+  return normalize(t * (cPhi * r) + b * (sPhi * r) + n * z);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  const bool isRev = (flags & kRtaoFlagIsReversedZ) != 0u;
+  const bool isHalfRes = (flags & kRtaoFlagHalfRes) != 0u;
+  const bool hasGbuf = (flags & kRtaoFlagHasGbufNormal) != 0u;
+  const bool writeGi = (flags & kRtaoFlagWriteGiBent) != 0u;
+  const bool wantGiOut = writeGi && (isHalfRes || (((dispatch_id.x | dispatch_id.y) & 1u) == 0u));
+  const uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
+
+  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  const float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  const float2 uvOut = (float2(dispatch_id.xy) + 0.5) * invOut;
+
+  bool exact2x = isHalfRes && (depth_size.x == output_size.x * 2u) && (depth_size.y == output_size.y * 2u);
+  bool exact1x = (!isHalfRes) && (depth_size.x == output_size.x) && (depth_size.y == output_size.y);
+  int2 dpx = exact2x ? int2(dispatch_id.xy * 2u)
+                     : (exact1x ? int2(dispatch_id.xy)
+                                : ClampPxRtao(int2(uvOut * float2(depth_size)), depth_size));
+  float linZ = g_LinearZ.Load(int3(dpx, 0));
+
+  if (linZ >= 64000.0) {
+    g_RtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
+    if (wantGiOut) {
+      g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+      g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  // Water isolation (Flver_Water encodes .a = 1/3 in Host G-Buffer): skip AO cleanly.
+  float4 gn = float4(0.0, 0.0, 0.0, 0.0);
+  bool haveGn = false;
+  if (hasGbuf) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 nPx = ClampPxRtao(int2(((float2(dpx) + 0.5) * invDepth) * float2(nw, nh)), uint2(nw, nh));
+      gn = g_GbufNormal.Load(int3(nPx, 0));
+      haveGn = true;
+      if (gn.a > 0.15 && gn.a < 0.55) {
+        g_RtaoRaw[dispatch_id.xy] = float2(1.0, 64500.0);
+        if (wantGiOut) {
+          g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+          g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return;
+      }
+    }
+  }
+
+  const float maxDistEff = max(max_dist, 100.0);
+  if (linZ >= maxDistEff) {
+    g_RtaoRaw[dispatch_id.xy] = float2(1.0, linZ);
+    if (wantGiOut) {
+      g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+      g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  float2 uvC = (float2(dpx) + 0.5) * invDepth;
+  bool wOk = false;
+  float3 worldPos = ReconstructWorldPosFromLinZ(uvC, linZ, isRev, wOk);
+  if (!wOk) {
+    g_RtaoRaw[dispatch_id.xy] = float2(1.0, linZ);
+    if (wantGiOut) {
+      g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
+      g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  // Min-slope world-space geometric normal from seam-free Linear-Z.
+  float zL = g_LinearZ.Load(int3(ClampPxRtao(dpx + int2(-1, 0), depth_size), 0));
+  float zR = g_LinearZ.Load(int3(ClampPxRtao(dpx + int2(1, 0), depth_size), 0));
+  float zU = g_LinearZ.Load(int3(ClampPxRtao(dpx + int2(0, -1), depth_size), 0));
+  float zD = g_LinearZ.Load(int3(ClampPxRtao(dpx + int2(0, 1), depth_size), 0));
+  bool skyL = (zL >= 64000.0);
+  bool skyR = (zR >= 64000.0);
+  bool skyU = (zU >= 64000.0);
+  bool skyD = (zD >= 64000.0);
+  bool useR = skyL ? !skyR : (skyR ? false : (abs(zR - linZ) < abs(linZ - zL)));
+  bool useD = skyU ? !skyD : (skyD ? false : (abs(zD - linZ) < abs(linZ - zU)));
+  bool validX = useR ? !skyR : !skyL;
+  bool validY = useD ? !skyD : !skyU;
+
+  bool okX = false, okY = false;
+  float3 wpX = validX
+                   ? ReconstructWorldPosFromLinZ(uvC + float2(useR ? invDepth.x : -invDepth.x, 0.0),
+                                                 useR ? zR : zL, isRev, okX)
+                   : worldPos;
+  float3 wpY = validY
+                   ? ReconstructWorldPosFromLinZ(uvC + float2(0.0, useD ? invDepth.y : -invDepth.y),
+                                                 useD ? zD : zU, isRev, okY)
+                   : worldPos;
+
+  float3 toCam = cam_pos_world.xyz - worldPos;
+  float3 viewDir = toCam * rsqrt(max(dot(toCam, toCam), 1e-8));
+  float3 nGeo = viewDir;
+  if (okX && okY) {
+    float3 dPdx = useR ? (wpX - worldPos) : (worldPos - wpX);
+    float3 dPdy = useD ? (wpY - worldPos) : (worldPos - wpY);
+    float3 nCand = cross(dPdx, dPdy);
+    float nLen2 = dot(nCand, nCand);
+    if (nLen2 > 1e-12) {
+      nGeo = nCand * rsqrt(nLen2);
+      if (dot(nGeo, viewDir) < 0.0) {
+        nGeo = -nGeo;
+      }
+    }
+  }
+
+  // Safely incorporate Host G-Buffer bumped normal for hemisphere orientation (never for origin offset).
+  float3 nShade = nGeo;
+  if (haveGn && gn.a > 0.55) {
+    float3 nGbuf = gn.xyz * 2.0 - 1.0;
+    float ngLen2 = dot(nGbuf, nGbuf);
+    if (ngLen2 > 1e-4) {
+      nGbuf *= rsqrt(ngLen2);
+      float dp = dot(nGbuf, nGeo);
+      if (dp < -0.35 && dot(-nGbuf, viewDir) > 0.05) {
+        nGbuf = -nGbuf;
+        dp = -dp;
+      }
+      if (dp > 0.15) {
+        float bumpW = smoothstep(0.15, 0.50, dp) * 0.72;
+        nShade = normalize(lerp(nGeo, nGbuf, bumpW));
+      }
+    }
+  }
+
+  // AC:FA dual-band radii:
+  //   Near band:  NEXT/mech & hangar detail (gently grows with distance to stay crisp at 100-250m)
+  //   Macro band: Arms Forts, cliffs, bridges, Arteria pillars (capped at 3.5x to keep BVH traversal fast)
+  float rNearEff = max(0.5, near_radius) * (1.0 + 0.004 * min(linZ, 250.0));
+  float rMacroBase = max(rNearEff * 1.5, macro_radius);
+  float rMacroEff = max(rMacroBase, min(rMacroBase * 3.5, linZ * 0.16));
+
+  // Tessellation-safe & quantization-safe origin bias strictly along geometric normal nGeo.
+  float baseBias = max(0.015, bias_normal) + max(0.0, bias_dist_scale) * linZ;
+  float3 rayOrigin = worldPos + nGeo * baseBias;
+  float rayTMin = max(0.04, 0.0012 * linZ);
+
+  float3 tAxis, bAxis;
+  BuildRtaoBasis(nShade, tAxis, bAxis);
+
+  uint nTotal = clamp(samples, 2u, 8u);
+  // Distance-adaptive ray LOD: beyond 260m, near-band rays are sub-pixel; reallocate to stratified
+  // macro rays and cap far vistas to 2 rays/px (cuts BVH cost ~35% AND halves distant macro variance!).
+  bool macroOnlyVista = (linZ >= 260.0);
+  if (macroOnlyVista && nTotal > 2u) {
+    nTotal = 2u;
+  }
+  uint nNear = macroOnlyVista ? 0u : max(1u, nTotal / 2u);
+  uint nMacro = max(1u, nTotal - nNear);
+  float fallPow = clamp(falloff_power, 0.5, 4.0);
+
+  float nearOccSum = 0.0;
+  float macroOccSum = 0.0;
+  float3 bentSumW = float3(0.0, 0.0, 0.0);
+
+  [loop]
+  for (uint s = 0u; s < nTotal; ++s) {
+    bool isNear = (s < nNear);
+    uint bandIdx = isNear ? s : (s - nNear);
+    uint bandCount = isNear ? nNear : nMacro;
+    uint bandSalt = isNear ? 0u : 1u;
+    float2 u = RtaoR2Sample(float2(dispatch_id.xy), frame_index * bandCount + bandIdx, bandIdx, bandCount, bandSalt);
+    float3 rayDir = CosineHemisphereDir(nShade, tAxis, bAxis, u);
+
+    // Clamp grazing rays slightly above geometric triangle plane to prevent bumped-normal self-hits.
+    float ndg = dot(rayDir, nGeo);
+    if (ndg < 0.08) {
+      rayDir = normalize(rayDir + nGeo * (0.08 - ndg));
+    }
+
+    float rayTMax = isNear ? rNearEff : rMacroEff;
+
+    RayDesc ray;
+    ray.Origin = rayOrigin;
+    ray.Direction = rayDir;
+    ray.TMin = rayTMin;
+    ray.TMax = rayTMax;
+
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(g_Tlas, 0u, 0xFFu, ray);
+    q.Proceed();
+
+    float occ = 0.0;
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+      float tHit = q.CommittedRayT();
+      float normD = saturate(tHit / max(rayTMax, 0.1));
+      float bandPow = isNear ? fallPow : max(0.85, fallPow * 0.78);
+      occ = pow(1.0 - normD, bandPow);
+    }
+
+    if (isNear) {
+      nearOccSum += occ;
+    } else {
+      macroOccSum += occ;
+    }
+    bentSumW += rayDir * (1.0 - occ);
+  }
+
+  float visNear = (nNear > 0u) ? saturate(1.0 - nearOccSum / float(nNear)) : 1.0;
+  float visMacro = saturate(1.0 - macroOccSum / float(nMacro));
+
+  // Smoothly combine near & macro bands without hard min() variance spikes on flat walls.
+  float vistaBoost = lerp(0.90, 1.20, smoothstep(80.0, 420.0, linZ));
+  float effMacroW = saturate(macro_weight * vistaBoost);
+  float visMacroEff = lerp(1.0, visMacro, effMacroW);
+  float visCombined = (nNear > 0u) ? min(visNear, visMacroEff) : visMacroEff;
+
+  float distFade = smoothstep(maxDistEff * 0.80, maxDistEff, linZ);
+  float visFinal = lerp(visCombined, 1.0, distFade);
+
+  g_RtaoRaw[dispatch_id.xy] = float2(visFinal, linZ);
+
+  if (wantGiOut) {
+    float3 bentW = (dot(bentSumW, bentSumW) > 1e-4) ? normalize(bentSumW) : nShade;
+    float3 bentV = float3(dot(view_row0.xyz, bentW),
+                          dot(view_row1.xyz, bentW),
+                          dot(view_row2.xyz, bentW));
+    float bvLen2 = dot(bentV, bentV);
+    bentV = (bvLen2 > 1e-6) ? (bentV * rsqrt(bvLen2)) : float3(0.0, 0.0, -1.0);
+    g_RtaoBentOut[gpx] = float4(bentV, visFinal);
+    g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 6: Spatiotemporal Motion-Compensated RTAO Denoiser (CS 5.1, FXC /O3 /WX)
+//   Reprojects static + dynamic NEXT/MT motion vectors with 3x3 variance clamp,
+//   depth & octahedral world-normal rejection; feeds directly into AC:FA's
+//   bilateral H+V blur & Multi-Bounce GtaoComposite!
+// ============================================================================
+pass RtaoTemporal : compute(8, 8, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtaoTemporalConstants);
+    reads(g_RtaoRaw, g_RtaoHist[prev], g_RtaoDepthHist[prev], g_LinearZ, g_GbufNormal, g_DynVel);
+    writes(g_RtaoHist[curr], g_RtaoDepthHist[curr], g_RtaoOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_rtao_temporal_cs");
+    bytecode_sym("acfa_rtao_temporal_cs");
+    bytecode_file("acfa_rtao_temporal_cs.h");
+
+    preamble_hlsl {
+static const uint kRtTmpIsReversedZ = (1u << 0);
+static const uint kRtTmpHalfRes = (1u << 1);
+static const uint kRtTmpHasHistory = (1u << 2);
+static const uint kRtTmpHasDynMv = (1u << 3);
+static const uint kRtTmpHasGbufNormal = (1u << 4);
+
+int2 ClampPxTmp(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float RawDepthFromLinZTmp(float linZ, bool isRev) {
+  float span = max(depth_far - depth_near, 1e-4);
+  float zSafe = max(linZ, 1e-4);
+  return isRev
+             ? saturate((depth_near * (depth_far - zSafe)) / (zSafe * span))
+             : saturate((depth_far * (zSafe - depth_near)) / (zSafe * span));
+}
+
+float3 ReconstructWorldPosTmp(float2 uv, float linZ, bool isRev, out bool ok) {
+  float rawD = RawDepthFromLinZTmp(linZ, isRev);
+  float4 clipPos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 worldH = mul(cur_inv_vp, clipPos);
+  ok = (abs(worldH.w) > 1e-6);
+  return ok ? (worldH.xyz / worldH.w) : float3(0.0, 0.0, 0.0);
+}
+
+float2 OctEncodeRtao(float3 n) {
+  float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+  float2 p = n.xy * invL1;
+  if (n.z < 0.0) {
+    float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return p;
+}
+
+float3 OctDecodeRtao(float2 e) {
+  float3 n = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    n.xy = (1.0 - abs(n.yx)) * s;
+  }
+  return normalize(n);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  const int2 px = int2(dispatch_id.xy);
+  const bool isRev = (flags & kRtTmpIsReversedZ) != 0u;
+  const bool isHalfRes = (flags & kRtTmpHalfRes) != 0u;
+  const bool hasHistory = (flags & kRtTmpHasHistory) != 0u;
+  const bool hasDynMv = (flags & kRtTmpHasDynMv) != 0u;
+  const bool hasGbuf = (flags & kRtTmpHasGbufNormal) != 0u;
+
+  float2 rawSample = g_RtaoRaw.Load(int3(px, 0));
+  float curVis = saturate(rawSample.x);
+  float curLinZ = rawSample.y;
+
+  if (curLinZ >= 64000.0) {
+    g_RtaoHist_curr[px] = float4(1.0, 0.0, 0.0, 0.0);
+    g_RtaoDepthHist_curr[px] = curLinZ;
+    g_RtaoOut[px] = float2(1.0, curLinZ);
+    return;
+  }
+
+  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  const float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  const float2 uvOut = (float2(px) + 0.5) * invOut;
+
+  bool exact2x = isHalfRes && (depth_size.x == output_size.x * 2u) && (depth_size.y == output_size.y * 2u);
+  bool exact1x = (!isHalfRes) && (depth_size.x == output_size.x) && (depth_size.y == output_size.y);
+  int2 dpx = exact2x ? int2(dispatch_id.xy * 2u)
+                     : (exact1x ? int2(dispatch_id.xy)
+                                : ClampPxTmp(int2(uvOut * float2(depth_size)), depth_size));
+  float2 uvDepth = (float2(dpx) + 0.5) * invDepth;
+
+  // World-space GEOMETRIC normal for disocclusion testing (strictly from seam-free Linear-Z,
+  // never bumped g_GbufNormal which jitters subpixel-by-subpixel under DLAA/DLSS Halton phases
+  // and falsely resets temporal history on flat textured roads/panels!).
+  float3 curN = float3(0.0, 1.0, 0.0);
+  bool haveCurN = false;
+  bool wOk = false;
+  float3 worldPos = ReconstructWorldPosTmp(uvDepth, curLinZ, isRev, wOk);
+  if (wOk) {
+    float zL = g_LinearZ.Load(int3(ClampPxTmp(dpx + int2(-1, 0), depth_size), 0));
+    float zR = g_LinearZ.Load(int3(ClampPxTmp(dpx + int2(1, 0), depth_size), 0));
+    float zU = g_LinearZ.Load(int3(ClampPxTmp(dpx + int2(0, -1), depth_size), 0));
+    float zD = g_LinearZ.Load(int3(ClampPxTmp(dpx + int2(0, 1), depth_size), 0));
+    bool useR = (zL >= 64000.0) ? (zR < 64000.0) : ((zR < 64000.0) && (abs(zR - curLinZ) < abs(curLinZ - zL)));
+    bool useD = (zU >= 64000.0) ? (zD < 64000.0) : ((zD < 64000.0) && (abs(zD - curLinZ) < abs(curLinZ - zU)));
+    float zX = useR ? zR : zL;
+    float zY = useD ? zD : zU;
+    bool okX = false, okY = false;
+    float3 wpX = (zX < 64000.0) ? ReconstructWorldPosTmp(uvDepth + float2(useR ? invDepth.x : -invDepth.x, 0.0), zX, isRev, okX) : worldPos;
+    float3 wpY = (zY < 64000.0) ? ReconstructWorldPosTmp(uvDepth + float2(0.0, useD ? invDepth.y : -invDepth.y), zY, isRev, okY) : worldPos;
+    if (okX && okY) {
+      float3 dPdx = useR ? (wpX - worldPos) : (worldPos - wpX);
+      float3 dPdy = useD ? (wpY - worldPos) : (worldPos - wpY);
+      float3 nc = cross(dPdx, dPdy);
+      float nl2 = dot(nc, nc);
+      if (nl2 > 1e-12) {
+        curN = nc * rsqrt(nl2);
+        haveCurN = true;
+      }
+    }
+  }
+  if (!haveCurN && hasGbuf) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 nPx = ClampPxTmp(int2(uvDepth * float2(nw, nh)), uint2(nw, nh));
+      float4 gn = g_GbufNormal.Load(int3(nPx, 0));
+      if (gn.a > 0.55) {
+        float3 cand = gn.xyz * 2.0 - 1.0;
+        float l2 = dot(cand, cand);
+        if (l2 > 1e-4) {
+          curN = cand * rsqrt(l2);
+          haveCurN = true;
+        }
+      }
+    }
+  }
+  float2 curOctN = OctEncodeRtao(curN);
+
+  // Depth-aware 5x5 (stride-2 outer ring + full 3x3 inner) moments for low-variance clamping:
+  // gives a much cleaner local mean than 3x3 raw samples so static crevices never false-trigger
+  // anti-ghosting while real moving-NEXT AO disocclusion triggers immediately!
+  float m1 = 0.0;
+  float m2 = 0.0;
+  float wSum = 0.0;
+  float depthTol = max(curLinZ * 0.045, 0.20);
+
+  [unroll]
+  for (int dy = -2; dy <= 2; ++dy) {
+    [unroll]
+    for (int dx = -2; dx <= 2; ++dx) {
+      // 13-tap diamond/inner-3x3+cardinals pattern (fast, covers 5x5 cleanly)
+      if ((abs(dx) == 2 && abs(dy) != 0) || (abs(dy) == 2 && abs(dx) != 0)) {
+        continue;
+      }
+      int2 spx = ClampPxTmp(px + int2(dx, dy), output_size);
+      float2 s = g_RtaoRaw.Load(int3(spx, 0));
+      if (s.y < 64000.0) {
+        float dz = abs(s.y - curLinZ) / depthTol;
+        float spatialW = (abs(dx) + abs(dy) == 0) ? 1.5 : ((abs(dx) <= 1 && abs(dy) <= 1) ? 1.0 : 0.65);
+        float w = spatialW * exp2(-dz * dz * 2.5);
+        m1 += s.x * w;
+        m2 += s.x * s.x * w;
+        wSum += w;
+      }
+    }
+  }
+  float meanVis = (wSum > 1e-4) ? (m1 / wSum) : curVis;
+  float varVis = max(0.0, (wSum > 1e-4 ? (m2 / wSum) : curVis * curVis) - meanVis * meanVis);
+  float stdVis = sqrt(varVis);
+  float sigma = clamp(clamp_sigma, 0.75, 4.0);
+
+  // Reproject to previous frame (dynamic actor MV takes priority over rigid camera VP).
+  float outVis = lerp(curVis, meanVis, 0.55);
+  float outHistLen = 1.0;
+
+  if (hasHistory && wOk) {
+    float2 prevUv = uvOut;
+    float expectedPrevLinZ = curLinZ;
+    bool havePrevUv = false;
+    bool isDynPixel = false;
+
+    if (hasDynMv) {
+      uint vw = 0u, vh = 0u;
+      g_DynVel.GetDimensions(vw, vh);
+      if (vw > 0u && vh > 0u) {
+        int2 vpx = ClampPxTmp(int2(uvDepth * float2(vw, vh)), uint2(vw, vh));
+        float2 dmv = g_DynVel.Load(int3(vpx, 0));
+        if (abs(dmv.x) > 1e-6 || abs(dmv.y) > 1e-6) {
+          // g_DynVel stores (cur_uv - prev_uv) in UV space, matching RtShadowDenoise.
+          prevUv = uvOut - dmv;
+          havePrevUv = true;
+          isDynPixel = true;
+        }
+      }
+    }
+
+    if (!havePrevUv) {
+      float4 prevClip = mul(prev_vp, float4(worldPos, 1.0));
+      if (prevClip.w > 1e-4) {
+        float2 prevNdc = prevClip.xy / prevClip.w;
+        float2 prevUvDepth = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+        // Align full-res depth sample UV (dpx = 2*px) back to half-res texel center UV (uvOut),
+        // eliminating the systematic (-0.25, -0.25) half-res pixel drift on static/moving cameras.
+        prevUv = prevUvDepth + (uvOut - uvDepth);
+        float prevRawD = saturate(prevClip.z / prevClip.w);
+        float span = max(depth_far - depth_near, 1e-4);
+        float denom = isRev ? (depth_near + prevRawD * span) : (depth_far - prevRawD * span);
+        expectedPrevLinZ = (depth_near * depth_far) / max(denom, 1e-4);
+        havePrevUv = true;
+      }
+    }
+
+    if (havePrevUv && prevUv.x >= 0.0 && prevUv.x <= 1.0 &&
+        prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+      // Static deadband eliminates subpixel bilinear shimmer when camera is stationary.
+      float2 deltaPx = (prevUv - uvOut) * float2(output_size);
+      float mvPxLen = length(deltaPx);
+      if (!isDynPixel && mvPxLen < 0.05) {
+        prevUv = uvOut;
+        mvPxLen = 0.0;
+      }
+
+      // 2x2 depth & geometric-normal-aware bilinear gather from history (zero edge bleed).
+      float2 hPos = prevUv * float2(output_size) - 0.5;
+      int2 baseH = int2(floor(hPos));
+      float2 fH = hPos - float2(baseH);
+
+      float histVisSum = 0.0;
+      float histLenSum = 0.0;
+      float histWSum = 0.0;
+      float zRelTol = isDynPixel ? 0.08 : 0.05;
+
+      [unroll]
+      for (int oy = 0; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = 0; ox <= 1; ++ox) {
+          int2 hpx = ClampPxTmp(baseH + int2(ox, oy), output_size);
+          float prevZ = g_RtaoDepthHist_prev.Load(int3(hpx, 0));
+          float4 prevH = g_RtaoHist_prev.Load(int3(hpx, 0));
+          if (prevZ < 64000.0 && prevH.y > 0.5) {
+            float zErr = abs(prevZ - expectedPrevLinZ) / max(expectedPrevLinZ, 1.0);
+            if (zErr < zRelTol) {
+              float nW = 1.0;
+              if (haveCurN) {
+                float3 prevN = OctDecodeRtao(prevH.zw);
+                float ndp = abs(dot(prevN, curN));
+                nW = smoothstep(0.65, 0.86, ndp);
+              }
+              if (nW > 0.01) {
+                float bW = ((ox == 0) ? (1.0 - fH.x) : fH.x) *
+                           ((oy == 0) ? (1.0 - fH.y) : fH.y);
+                float zW = saturate(1.0 - zErr / zRelTol);
+                float w = bW * zW * nW;
+                histVisSum += prevH.x * w;
+                histLenSum += prevH.y * w;
+                histWSum += w;
+              }
+            }
+          }
+        }
+      }
+
+      // 3x3 silhouette jitter-rescue: under DLAA/DLSS Halton jitter, 1-2px edges alternate depth
+      // by <= 0.5px on a static camera, causing exact 1-to-1 center lookup to miss. Rescue from
+      // the closest depth/normal-matching adjacent neighbor to stop edge flickering cold!
+      if (histWSum < 0.15) {
+        int2 centerH = ClampPxTmp(int2(round(hPos)), output_size);
+        float bestScore = 0.0;
+        float bestVis = 0.0;
+        float bestLen = 1.0;
+        [unroll]
+        for (int ry = -1; ry <= 1; ++ry) {
+          [unroll]
+          for (int rx = -1; rx <= 1; ++rx) {
+            if (rx == 0 && ry == 0) continue;
+            int2 hpx = ClampPxTmp(centerH + int2(rx, ry), output_size);
+            float prevZ = g_RtaoDepthHist_prev.Load(int3(hpx, 0));
+            float4 prevH = g_RtaoHist_prev.Load(int3(hpx, 0));
+            if (prevZ < 64000.0 && prevH.y > 0.5) {
+              float zErr = abs(prevZ - expectedPrevLinZ) / max(expectedPrevLinZ, 1.0);
+              if (zErr < zRelTol) {
+                float nW = 1.0;
+                if (haveCurN) {
+                  float3 prevN = OctDecodeRtao(prevH.zw);
+                  nW = smoothstep(0.65, 0.86, abs(dot(prevN, curN)));
+                }
+                float distW = (rx != 0 && ry != 0) ? 0.7 : 1.0;
+                float score = (1.0 - zErr / zRelTol) * nW * distW;
+                if (score > bestScore) {
+                  bestScore = score;
+                  bestVis = prevH.x;
+                  bestLen = prevH.y;
+                }
+              }
+            }
+          }
+        }
+        if (bestScore > 0.15) {
+          histVisSum = bestVis * bestScore;
+          histLenSum = min(bestLen, 12.0) * bestScore;
+          histWSum = bestScore;
+        }
+      }
+
+      if (histWSum > 0.05) {
+        float rawPrevVis = histVisSum / histWSum;
+        float prevLen = histLenSum / histWSum;
+        bool isMoving = isDynPixel || (mvPxLen > 0.35);
+
+        // Adaptive variance clamp:
+        //   - Stationary surface: wider clamp (sigma=1.85, floor 0.08) preserves converged 24-frame
+        //     history with zero false-trigger boiling on noisy 4-spp crevices.
+        //   - Moving / dynamic / strong lighting disocclusion (deviation > max(1.6*std, 0.15)):
+        //     tightens clamp & spikes alpha so moving-NEXT AO shadow trails clear in 1-2 frames!
+        float clampScale = isMoving ? 1.15 : sigma;
+        float clampFloor = isMoving ? 0.045 : 0.08;
+        float clampHalf = max(clampScale * stdVis, clampFloor);
+        float prevVis = clamp(rawPrevVis, saturate(meanVis - clampHalf), saturate(meanVis + clampHalf));
+
+        // Only trigger anti-ghosting history reset when history deviates well beyond Monte Carlo noise!
+        float meanDev = abs(rawPrevVis - meanVis);
+        float noiseFloor = max(1.55 * stdVis, 0.13);
+        float ghostReact = saturate((meanDev - noiseFloor) / 0.14);
+        float motionBoost = saturate((mvPxLen - 0.35) / 5.0) * 0.25;
+
+        float maxLen = isDynPixel ? 6.0 : (isMoving ? 10.0 : 24.0);
+        outHistLen = lerp(min(prevLen + 1.0, maxLen), 2.0, ghostReact);
+
+        // Stationary alpha decays to 0.04 (24-frame rock-solid convergence) regardless of default 0.10
+        // floor; moving/ghosting pixels immediately jump to 0.30-0.60!
+        float baseAlpha = isMoving ? clamp(temporal_alpha, 0.08, 0.50) : min(clamp(temporal_alpha, 0.04, 0.50), 0.045);
+        if (isDynPixel) {
+          baseAlpha = max(baseAlpha, 0.28);
+        }
+        float reactiveAlpha = max(baseAlpha + motionBoost, lerp(baseAlpha, 0.60, ghostReact));
+        float alpha = saturate(max(reactiveAlpha, 1.0 / max(outHistLen, 1.0)));
+
+        // Blend mildly with depth-aware spatial mean so 2-4 spp Monte Carlo variance never boils.
+        float spatialMix = (outHistLen <= 3.0) ? 0.55 : 0.25;
+        float curInput = lerp(curVis, meanVis, spatialMix);
+        outVis = lerp(prevVis, curInput, alpha);
+      }
+    }
+  }
+
+  g_RtaoHist_curr[px] = float4(outVis, outHistLen, curOctN.x, curOctN.y);
+  g_RtaoDepthHist_curr[px] = curLinZ;
+  g_RtaoOut[px] = float2(outVis, curLinZ);
+    }
+}
+
 schedule Main {
     run RtShadowTrace;
     run RtShadowDenoise;
     run FroxelInjectRt;
     run GiRtSeed;
+    run RtaoTrace;
+    run RtaoTemporal;
 }

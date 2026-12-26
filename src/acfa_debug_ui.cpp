@@ -1,6 +1,7 @@
 #include "acfa_debug_ui.h"
 #include "acfa_lod_state.h"
 #include "acfa_mission_presets.h"
+#include "acfa_point_lights.h"
 #include "acfa_workbench_ipc.h"
 
 #include <algorithm>
@@ -225,6 +226,7 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
 
   out << "[gtao]\n";
   out << "gtao_enabled=" << bridge.gtao_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "ao_backend_mode=" << bridge.ao_backend_mode.load(std::memory_order_relaxed) << '\n';
   out << "gtao_strength=" << bridge.gtao_strength.load(std::memory_order_relaxed) << '\n';
   out << "gtao_power=" << bridge.gtao_power.load(std::memory_order_relaxed) << '\n';
   out << "gtao_radius=" << bridge.gtao_radius.load(std::memory_order_relaxed) << '\n';
@@ -237,6 +239,18 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   out << "gtao_slices=" << bridge.gtao_slices.load(std::memory_order_relaxed) << '\n';
   out << "gtao_steps=" << bridge.gtao_steps.load(std::memory_order_relaxed) << '\n';
   out << "gtao_half_res=" << bridge.gtao_half_res.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_samples=" << bridge.rtao_samples.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_near_radius=" << bridge.rtao_near_radius.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_macro_radius=" << bridge.rtao_macro_radius.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_macro_weight=" << bridge.rtao_macro_weight.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_max_dist=" << bridge.rtao_max_dist.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_falloff_power=" << bridge.rtao_falloff_power.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_bias_normal=" << bridge.rtao_bias_normal.load(std::memory_order_relaxed) << '\n';
+  out << "rtao_bias_dist_scale=" << bridge.rtao_bias_dist_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "rtao_temporal_alpha=" << bridge.rtao_temporal_alpha.load(std::memory_order_relaxed)
+      << '\n';
+  out << "rtao_half_res=" << bridge.rtao_half_res.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[contact_shadows]\n";
   out << "contact_shadow_enabled=" << bridge.contact_shadow_enabled.load(std::memory_order_relaxed)
@@ -660,6 +674,31 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
         << '\n';
   }
 
+  out << "\n[sfx_upsampling]\n";
+  out << "sfx_upsample_enabled=" << bridge.sfx_upsample_enabled.load(std::memory_order_relaxed)
+      << '\n';
+  out << "sfx_upsample_mode=" << bridge.sfx_upsample_mode.load(std::memory_order_relaxed) << '\n';
+  out << "sfx_upsample_strength=" << bridge.sfx_upsample_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "sfx_upsample_detail=" << bridge.sfx_upsample_detail.load(std::memory_order_relaxed)
+      << '\n';
+  out << "sfx_upsample_max_footprint="
+      << bridge.sfx_upsample_max_footprint.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[point_lights]\n";
+  out << "fplus_enabled=" << bridge.fplus_enabled.load(std::memory_order_relaxed) << '\n';
+  if (!visual_only) {
+    out << "added_dynamic_pointlights="
+        << bridge.added_dynamic_pointlights_enabled.load(std::memory_order_relaxed) << '\n';
+  }
+  out << "fplus_capture_native_lights="
+      << bridge.fplus_capture_native_lights.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_diffuse_gain=" << bridge.fplus_diffuse_gain.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_spec_gain=" << bridge.fplus_spec_gain.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_falloff_smooth=" << bridge.fplus_falloff_smooth.load(std::memory_order_relaxed)
+      << '\n';
+  out << "fplus_volfog_gain=" << bridge.fplus_volfog_gain.load(std::memory_order_relaxed) << '\n';
+
   out.flush();
   return out.good();
 }
@@ -742,6 +781,8 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
     // [gtao]
     if (key == "gtao_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.gtao_enabled);
+    } else if (key == "ao_backend_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.ao_backend_mode);
     } else if (key == "gtao_strength") {
       ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.gtao_strength);
     } else if (key == "gtao_power") {
@@ -762,6 +803,26 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreUint(val, 4u, 8u, bridge.gtao_steps);
     } else if (key == "gtao_half_res") {
       ParseAndStoreUint(val, 0u, 1u, bridge.gtao_half_res);
+    } else if (key == "rtao_samples") {
+      ParseAndStoreUint(val, 2u, 8u, bridge.rtao_samples);
+    } else if (key == "rtao_near_radius") {
+      ParseAndStoreFloat(val, 0.5f, 30.0f, bridge.rtao_near_radius);
+    } else if (key == "rtao_macro_radius") {
+      ParseAndStoreFloat(val, 4.0f, 200.0f, bridge.rtao_macro_radius);
+    } else if (key == "rtao_macro_weight") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.rtao_macro_weight);
+    } else if (key == "rtao_max_dist") {
+      ParseAndStoreFloat(val, 200.0f, 15000.0f, bridge.rtao_max_dist);
+    } else if (key == "rtao_falloff_power") {
+      ParseAndStoreFloat(val, 0.5f, 4.0f, bridge.rtao_falloff_power);
+    } else if (key == "rtao_bias_normal") {
+      ParseAndStoreFloat(val, 0.01f, 0.50f, bridge.rtao_bias_normal);
+    } else if (key == "rtao_bias_dist_scale") {
+      ParseAndStoreFloat(val, 0.0f, 0.01f, bridge.rtao_bias_dist_scale);
+    } else if (key == "rtao_temporal_alpha") {
+      ParseAndStoreFloat(val, 0.04f, 0.50f, bridge.rtao_temporal_alpha);
+    } else if (key == "rtao_half_res") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rtao_half_res);
     }
     // [contact_shadows]
     else if (key == "contact_shadow_enabled") {
@@ -1278,6 +1339,32 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreUint(val, 0u, 1u, GetMapShadowState().promote_shadow_receiver);
     } else if (key == "align_skybox_to_sun") {
       ParseAndStoreUint(val, 0u, 1u, GetSkySunAlignState().align_skybox_to_sun);
+    } else if (key == "sfx_upsample_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.sfx_upsample_enabled);
+    } else if (key == "sfx_upsample_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.sfx_upsample_mode);
+    } else if (key == "sfx_upsample_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.sfx_upsample_strength);
+    } else if (key == "sfx_upsample_detail") {
+      ParseAndStoreFloat(val, 0.0f, 0.65f, bridge.sfx_upsample_detail);
+    } else if (key == "sfx_upsample_max_footprint") {
+      ParseAndStoreFloat(val, 0.25f, 4.0f, bridge.sfx_upsample_max_footprint);
+    } else if (key == "fplus_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.fplus_enabled);
+    } else if (key == "added_dynamic_pointlights") {
+      if (!visual_only) {
+        ParseAndStoreUint(val, 0u, 1u, bridge.added_dynamic_pointlights_enabled);
+      }
+    } else if (key == "fplus_capture_native_lights") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.fplus_capture_native_lights);
+    } else if (key == "fplus_diffuse_gain") {
+      ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.fplus_diffuse_gain);
+    } else if (key == "fplus_spec_gain") {
+      ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.fplus_spec_gain);
+    } else if (key == "fplus_falloff_smooth") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.fplus_falloff_smooth);
+    } else if (key == "fplus_volfog_gain") {
+      ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.fplus_volfog_gain);
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -1311,6 +1398,8 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   // [gtao]
   bridge.gtao_enabled.store(defaults.gtao_enabled.load(std::memory_order_relaxed),
                             std::memory_order_relaxed);
+  bridge.ao_backend_mode.store(defaults.ao_backend_mode.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
   bridge.gtao_strength.store(defaults.gtao_strength.load(std::memory_order_relaxed),
                              std::memory_order_relaxed);
   bridge.gtao_power.store(defaults.gtao_power.load(std::memory_order_relaxed),
@@ -1330,6 +1419,26 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.gtao_steps.store(defaults.gtao_steps.load(std::memory_order_relaxed),
                           std::memory_order_relaxed);
   bridge.gtao_half_res.store(defaults.gtao_half_res.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.rtao_samples.store(defaults.rtao_samples.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.rtao_near_radius.store(defaults.rtao_near_radius.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.rtao_macro_radius.store(defaults.rtao_macro_radius.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.rtao_macro_weight.store(defaults.rtao_macro_weight.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.rtao_max_dist.store(defaults.rtao_max_dist.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.rtao_falloff_power.store(defaults.rtao_falloff_power.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.rtao_bias_normal.store(defaults.rtao_bias_normal.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.rtao_bias_dist_scale.store(defaults.rtao_bias_dist_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.rtao_temporal_alpha.store(defaults.rtao_temporal_alpha.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.rtao_half_res.store(defaults.rtao_half_res.load(std::memory_order_relaxed),
                              std::memory_order_relaxed);
   // [contact_shadows]
   bridge.contact_shadow_enabled.store(
@@ -1819,6 +1928,35 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
         sky_defaults.align_skybox_to_sun.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
   }
+  bridge.sfx_upsample_enabled.store(defaults.sfx_upsample_enabled.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.sfx_upsample_mode.store(defaults.sfx_upsample_mode.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.sfx_upsample_strength.store(defaults.sfx_upsample_strength.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.sfx_upsample_detail.store(defaults.sfx_upsample_detail.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.sfx_upsample_max_footprint.store(
+      defaults.sfx_upsample_max_footprint.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.fplus_enabled.store(defaults.fplus_enabled.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.added_dynamic_pointlights_enabled.store(
+      defaults.added_dynamic_pointlights_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.fplus_capture_native_lights.store(
+      defaults.fplus_capture_native_lights.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.fplus_diffuse_gain.store(defaults.fplus_diffuse_gain.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.fplus_spec_gain.store(defaults.fplus_spec_gain.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.fplus_falloff_smooth.store(defaults.fplus_falloff_smooth.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.fplus_volfog_gain.store(defaults.fplus_volfog_gain.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.fplus_debug_mode.store(defaults.fplus_debug_mode.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -1828,6 +1966,10 @@ void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
   if (!loaded && bridge) {
     loaded = true;
     LoadF6Settings(*bridge);
+    const auto snap = GetLiveMissionSnapshot();
+    AcfaPointLightManager::Get().OnActiveMapChanged(
+        snap.in_mission ? snap.map_id : "garage",
+        snap.in_mission ? snap.map_name : "Garage / Menu", bridge);
   }
 }
 
@@ -1877,6 +2019,8 @@ void ResetVisualSettingsToDefaults(AcfaFoundationBridge& bridge) {
   const float s_gs = bridge.grid_scale.load(std::memory_order_relaxed);
   const uint32_t s_mt = bridge.matrix_transpose.load(std::memory_order_relaxed);
   const float s_sp = bridge.split_pos.load(std::memory_order_relaxed);
+  const uint32_t s_added_pl =
+      bridge.added_dynamic_pointlights_enabled.load(std::memory_order_relaxed);
 
   ResetF6SettingsToDefaults(bridge);
 
@@ -1923,6 +2067,7 @@ void ResetVisualSettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.grid_scale.store(s_gs, std::memory_order_relaxed);
   bridge.matrix_transpose.store(s_mt, std::memory_order_relaxed);
   bridge.split_pos.store(s_sp, std::memory_order_relaxed);
+  bridge.added_dynamic_pointlights_enabled.store(s_added_pl, std::memory_order_relaxed);
 }
 
 std::mutex g_preset_apply_mtx;
@@ -1971,6 +2116,10 @@ PresetLoadTier ApplyVisualPresetFor(std::string_view mission_id, std::string_vie
   if (out_loaded_label) {
     *out_loaded_label = std::move(label);
   }
+  const AcfaMapInfo* map_info = map_id.empty() ? nullptr : FindMapById(map_id);
+  AcfaPointLightManager::Get().OnActiveMapChanged(
+      map_id.empty() ? "garage" : map_id,
+      map_info ? map_info->map_name : (map_id.empty() ? "Garage / Menu" : map_id), bridge);
   return tier;
 }
 
@@ -2122,6 +2271,14 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       status_ok_ = true;
       status_msg_ = "Reset to defaults (unsaved)";
     }
+    ImGui::SameLine();
+    if (ImGui::Button("Create Pointlight")) {
+      ui_.ShowOverlay("acfa_debug", false);
+      ui_.ShowOverlay("acfa_pointlight_editor", true);
+    }
+    ImGui::SetItemTooltip(
+        "Click in the 3D scene to place a dynamic Forward+ pointlight, move it in Z space, "
+        "tune intensity/falloff/color/volfog, and save it permanently for this map.");
     ImGui::SameLine();
     if (ImGui::Button("Pin Artifact (F10)")) {
       ui_.ShowOverlay("acfa_debug", false);
@@ -3364,48 +3521,211 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
       // ==================== LIGHTING & AO ====================
       if (ImGui::BeginTabItem("Lighting & AO")) {
-        if (ImGui::CollapsingHeader("Bitmask GTAO", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (ImGui::CollapsingHeader("Forward+ Dynamic Point Lights",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("fplus_lights");
+          bool fplus_on = bridge->fplus_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Forward+ 16x16 Point Lights", &fplus_on)) {
+            bridge->fplus_enabled.store(fplus_on ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Create Pointlight")) {
+            ui_.ShowOverlay("acfa_debug", false);
+            ui_.ShowOverlay("acfa_pointlight_editor", true);
+          }
+          ImGui::SetItemTooltip(
+              "Enter interactive 3D placement mode: click to place, scroll to move in Z space, "
+              "adjust intensity/falloff/color/volfog, and save for this map.");
+
+          bool added_pl_on =
+              bridge->added_dynamic_pointlights_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Added Dynamic Pointlights (Saved Map Lights)", &added_pl_on)) {
+            bridge->added_dynamic_pointlights_enabled.store(added_pl_on ? 1u : 0u,
+                                                            std::memory_order_relaxed);
+          }
+          bool cap_native =
+              bridge->fplus_capture_native_lights.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Capture Native Engine Point Lights (Experimental)", &cap_native)) {
+            bridge->fplus_capture_native_lights.store(cap_native ? 1u : 0u,
+                                                      std::memory_order_relaxed);
+          }
+          SliderFloatWithRevert("Diffuse Gain", bridge->fplus_diffuse_gain,
+                                defs.fplus_diffuse_gain.load(std::memory_order_relaxed), 0.0f,
+                                3.0f);
+          SliderFloatWithRevert("GGX Specular Gain", bridge->fplus_spec_gain,
+                                defs.fplus_spec_gain.load(std::memory_order_relaxed), 0.0f, 3.0f);
+          SliderFloatWithRevert("Falloff Smoothness", bridge->fplus_falloff_smooth,
+                                defs.fplus_falloff_smooth.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("VolFog Scatter Gain", bridge->fplus_volfog_gain,
+                                defs.fplus_volfog_gain.load(std::memory_order_relaxed), 0.0f, 4.0f);
+          int fp_dbg = static_cast<int>(
+              std::min(bridge->fplus_debug_mode.load(std::memory_order_relaxed), 2u));
+          const char* fp_dbg_items[] = {"Off", "16x16 Tile Light Heatmap", "Forward+ Only"};
+          if (ImGui::Combo("Forward+ Debug View", &fp_dbg, fp_dbg_items, 3)) {
+            bridge->fplus_debug_mode.store(static_cast<uint32_t>(fp_dbg),
+                                           std::memory_order_relaxed);
+          }
+
+          auto& pl_mgr = AcfaPointLightManager::Get();
+          const std::string map_name = pl_mgr.GetActiveMapName();
+          const std::string map_id = pl_mgr.GetActiveMapId();
+          const size_t pl_count = pl_mgr.GetLightCount();
+          ImGui::Text("Map: %s (%s)  |  Custom Lights: %zu%s", map_name.c_str(), map_id.c_str(),
+                      pl_count, pl_mgr.IsDirty() ? " *" : "");
+          if (ImGui::Button("Save Map Pointlights")) {
+            std::filesystem::path saved_p;
+            if (pl_mgr.SaveActiveMap(&saved_p)) {
+              status_ok_ = true;
+              status_msg_ = "Saved " + std::to_string(pl_count) + " pointlights -> " +
+                            saved_p.filename().generic_string();
+            } else {
+              status_ok_ = false;
+              status_msg_ = "Failed to save map pointlights";
+            }
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Reload Map Lights")) {
+            std::filesystem::path rel_p;
+            pl_mgr.ReloadActiveMap(bridge, &rel_p);
+            status_ok_ = true;
+            status_msg_ = "Reloaded pointlights for " + map_name;
+          }
+          ImGui::SameLine();
+          if (ImGui::Button("Edit / Move Lights")) {
+            ui_.ShowOverlay("acfa_debug", false);
+            ui_.ShowOverlay("acfa_pointlight_editor", true);
+          }
+
+          const uint32_t act_tot = bridge->fplus_active_lights.load(std::memory_order_relaxed);
+          const uint32_t act_cus =
+              bridge->fplus_custom_lights_active.load(std::memory_order_relaxed);
+          const uint32_t act_nat =
+              bridge->fplus_native_lights_active.load(std::memory_order_relaxed);
+          const uint32_t tx = bridge->fplus_tiles_x.load(std::memory_order_relaxed);
+          const uint32_t ty = bridge->fplus_tiles_y.load(std::memory_order_relaxed);
+          if (act_tot > 0u) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.55f, 1.0f),
+                               "Forward+ Active: %u lights (%u custom, %u native) | Grid %ux%u",
+                               act_tot, act_cus, act_nat, tx, ty);
+          } else {
+            ImGui::TextDisabled("Forward+: Standby (0 active lights)");
+          }
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Ambient Occlusion (GTAO / DXR 1.1 RTAO)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("gtao");
           bool gtao_enabled = bridge->gtao_enabled.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("Enable Bitmask GTAO", &gtao_enabled)) {
+          if (ImGui::Checkbox("Enable Ambient Occlusion", &gtao_enabled)) {
             bridge->gtao_enabled.store(gtao_enabled ? 1u : 0u, std::memory_order_relaxed);
             if (!gtao_enabled) {
               bridge->gi_enabled.store(0u, std::memory_order_relaxed);
             }
           }
+          const bool dxr_ok = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+          int ao_mode = static_cast<int>(
+              std::min(bridge->ao_backend_mode.load(std::memory_order_relaxed), 1u));
+          const char* ao_mode_items[] = {
+              "Bitmask GTAO (Screen-Space)",
+              "Ray Traced AO (DXR 1.1 Inline - AC:FA Dual-Band)",
+          };
+          if (ImGui::Combo("AO Backend", &ao_mode, ao_mode_items, 2)) {
+            bridge->ao_backend_mode.store(static_cast<uint32_t>(ao_mode),
+                                          std::memory_order_relaxed);
+          }
+          if (ao_mode == 1 && !dxr_ok) {
+            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f),
+                               "DXR 1.1 unsupported on this GPU — falling back to Bitmask GTAO.");
+          }
+
           SliderFloatWithRevert("Strength", bridge->gtao_strength,
                                 defs.gtao_strength.load(std::memory_order_relaxed), 0.0f, 2.0f);
           SliderFloatWithRevert("Power", bridge->gtao_power,
                                 defs.gtao_power.load(std::memory_order_relaxed), 0.5f, 3.0f);
-          SliderFloatWithRevert("Radius (m)", bridge->gtao_radius,
-                                defs.gtao_radius.load(std::memory_order_relaxed), 0.3f, 8.0f);
-          SliderFloatWithRevert("Dist Scale", bridge->gtao_distance_scale,
-                                defs.gtao_distance_scale.load(std::memory_order_relaxed), 0.0f,
-                                0.10f, "%.3f");
-          SliderFloatWithRevert("Thickness", bridge->gtao_thickness,
-                                defs.gtao_thickness.load(std::memory_order_relaxed), 0.1f, 1.0f);
           SliderFloatWithRevert("Multi-Bounce", bridge->gtao_multi_bounce,
                                 defs.gtao_multi_bounce.load(std::memory_order_relaxed), 0.0f, 1.0f);
           SliderFloatWithRevert("Emissive Protect", bridge->gtao_emissive_protect,
                                 defs.gtao_emissive_protect.load(std::memory_order_relaxed), 0.05f,
                                 2.0f);
-          SliderIntWithRevert("Slices", bridge->gtao_slices,
-                              defs.gtao_slices.load(std::memory_order_relaxed), 1, 3);
-          SliderIntWithRevert("Steps", bridge->gtao_steps,
-                              defs.gtao_steps.load(std::memory_order_relaxed), 4, 8);
-          bool gtao_half_res = bridge->gtao_half_res.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("Half-Res GTAO (Bilateral Upsample)", &gtao_half_res)) {
-            bridge->gtao_half_res.store(gtao_half_res ? 1u : 0u, std::memory_order_relaxed);
+
+          if (ao_mode == 1) {
+            int spp_val = static_cast<int>(bridge->rtao_samples.load(std::memory_order_relaxed));
+            int spp_idx = (spp_val <= 2) ? 0 : ((spp_val <= 4) ? 1 : 2);
+            const char* spp_items[] = {
+                "2 Rays/px (Fast: 1 Near + 1 Macro)",
+                "4 Rays/px (Balanced: 2 Near + 2 Macro)",
+                "8 Rays/px (Ultra: 4 Near + 4 Macro)",
+            };
+            if (ImGui::Combo("RTAO Samples", &spp_idx, spp_items, 3)) {
+              const uint32_t mapped[3] = {2u, 4u, 8u};
+              bridge->rtao_samples.store(mapped[spp_idx], std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Near / Mech Radius (m)", bridge->rtao_near_radius,
+                                  defs.rtao_near_radius.load(std::memory_order_relaxed), 0.5f,
+                                  20.0f, "%.1f m");
+            SliderFloatWithRevert("Macro / AF Radius (m)", bridge->rtao_macro_radius,
+                                  defs.rtao_macro_radius.load(std::memory_order_relaxed), 6.0f,
+                                  150.0f, "%.1f m");
+            SliderFloatWithRevert("Macro Weight", bridge->rtao_macro_weight,
+                                  defs.rtao_macro_weight.load(std::memory_order_relaxed), 0.0f,
+                                  1.0f);
+            SliderFloatWithRevert("Max Distance (m)", bridge->rtao_max_dist,
+                                  defs.rtao_max_dist.load(std::memory_order_relaxed), 300.0f,
+                                  15000.0f, "%.0f m");
+            SliderFloatWithRevert("Falloff Power", bridge->rtao_falloff_power,
+                                  defs.rtao_falloff_power.load(std::memory_order_relaxed), 0.5f,
+                                  4.0f);
+            SliderFloatWithRevert("Temporal Alpha", bridge->rtao_temporal_alpha,
+                                  defs.rtao_temporal_alpha.load(std::memory_order_relaxed), 0.04f,
+                                  0.50f);
+            SliderFloatWithRevert("Normal Bias (m)", bridge->rtao_bias_normal,
+                                  defs.rtao_bias_normal.load(std::memory_order_relaxed), 0.01f,
+                                  0.35f, "%.3f m");
+            SliderFloatWithRevert("Dist Bias Scale", bridge->rtao_bias_dist_scale,
+                                  defs.rtao_bias_dist_scale.load(std::memory_order_relaxed), 0.0f,
+                                  0.008f, "%.4f");
+            bool rtao_half = bridge->rtao_half_res.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("Half-Res RTAO (4K / Perf Mode)", &rtao_half)) {
+              bridge->rtao_half_res.store(rtao_half ? 1u : 0u, std::memory_order_relaxed);
+            }
+          } else {
+            SliderFloatWithRevert("Radius (m)", bridge->gtao_radius,
+                                  defs.gtao_radius.load(std::memory_order_relaxed), 0.3f, 8.0f);
+            SliderFloatWithRevert("Dist Scale", bridge->gtao_distance_scale,
+                                  defs.gtao_distance_scale.load(std::memory_order_relaxed), 0.0f,
+                                  0.10f, "%.3f");
+            SliderFloatWithRevert("Thickness", bridge->gtao_thickness,
+                                  defs.gtao_thickness.load(std::memory_order_relaxed), 0.1f, 1.0f);
+            SliderIntWithRevert("Slices", bridge->gtao_slices,
+                                defs.gtao_slices.load(std::memory_order_relaxed), 1, 3);
+            SliderIntWithRevert("Steps", bridge->gtao_steps,
+                                defs.gtao_steps.load(std::memory_order_relaxed), 4, 8);
+            bool gtao_half_res = bridge->gtao_half_res.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("Half-Res GTAO (Bilateral Upsample)", &gtao_half_res)) {
+              bridge->gtao_half_res.store(gtao_half_res ? 1u : 0u, std::memory_order_relaxed);
+            }
           }
+
           const bool gtao_applied =
               bridge->gtao_applied_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool rtao_active =
+              bridge->rtao_active_this_frame.load(std::memory_order_relaxed) != 0;
+          const bool rtao_shared =
+              bridge->rtao_tlas_shared_this_frame.load(std::memory_order_relaxed) != 0;
           const uint32_t gtao_w = bridge->gtao_width.load(std::memory_order_relaxed);
           const uint32_t gtao_h = bridge->gtao_height.load(std::memory_order_relaxed);
-          if (gtao_applied) {
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "GTAO: Applied (%ux%u)", gtao_w,
-                               gtao_h);
+          if (rtao_active) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.55f, 1.0f),
+                               "DXR 1.1 RTAO: Active (%ux%u, %u spp, TLAS %s)", gtao_w, gtao_h,
+                               bridge->rtao_samples.load(std::memory_order_relaxed),
+                               rtao_shared ? "Shared" : "Standalone");
+          } else if (gtao_applied) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "Bitmask GTAO: Applied (%ux%u)",
+                               gtao_w, gtao_h);
           } else {
-            ImGui::TextDisabled("GTAO: Idle");
+            ImGui::TextDisabled("AO: Idle");
           }
           ImGui::PopID();
         }
@@ -4443,6 +4763,48 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
       // ==================== MISC EFFECTS ====================
       if (ImGui::BeginTabItem("Misc Effects")) {
         ImGui::PushID("motion_blur");
+        if (ImGui::CollapsingHeader("Smooth Particle & Alpha-Card Filtering",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("sfx_upsample");
+          bool sfx_up_on = bridge->sfx_upsample_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Enable Bicubic Smooth Filtering (Particles & Alpha-Card Lights)",
+                              &sfx_up_on)) {
+            bridge->sfx_upsample_enabled.store(sfx_up_on ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Applies magnification-gated 4-tap Cubic B-Spline upsampling to low-res 3D "
+                "explosion flipbooks, smoke, flares, and hand-placed alpha-card light textures "
+                "(zero ringing/dark halos; never touches HUD, fonts, or opaque world geometry).");
+          }
+          if (sfx_up_on) {
+            int sfx_mode = static_cast<int>(
+                std::min(bridge->sfx_upsample_mode.load(std::memory_order_relaxed), 1u));
+            const char* sfx_mode_items[] = {
+                "Cubic B-Spline (Zero-Ring Silky Smooth)",
+                "Balanced Smooth (Detail-Preserving)",
+            };
+            if (ImGui::Combo("Filter Kernel", &sfx_mode, sfx_mode_items, 2)) {
+              bridge->sfx_upsample_mode.store(static_cast<uint32_t>(sfx_mode),
+                                              std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Smooth Strength", bridge->sfx_upsample_strength,
+                                  defs.sfx_upsample_strength.load(std::memory_order_relaxed), 0.0f,
+                                  1.0f);
+            if (sfx_mode == 1) {
+              SliderFloatWithRevert("Detail Preserve", bridge->sfx_upsample_detail,
+                                    defs.sfx_upsample_detail.load(std::memory_order_relaxed), 0.0f,
+                                    0.65f);
+            }
+            SliderFloatWithRevert("Magnification Gate (tx/px)", bridge->sfx_upsample_max_footprint,
+                                  defs.sfx_upsample_max_footprint.load(std::memory_order_relaxed),
+                                  0.25f, 4.0f);
+            ImGui::Text("Smoothed 3D Particle/Alpha-Card Draws/Frame: %u",
+                        bridge->sfx_upsample_draws_this_frame.load(std::memory_order_relaxed));
+          }
+          ImGui::PopID();
+        }
+
         if (ImGui::CollapsingHeader("Landscape Tessellation (Terrain Only)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
           bool tess_on = bridge->terrain_tess_enabled.load(std::memory_order_relaxed) != 0u;
@@ -5349,8 +5711,462 @@ class AcfaPinArtifactOverlay final : public rex::ui::DialogBase {
   char note_buf_[256]{};
 };
 
+class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
+ public:
+  explicit AcfaPointLightEditorOverlay(rex::ui::IUISystem& ui) : ui_(ui) {}
+
+  bool WantsExclusiveInput() const override { return true; }
+
+  void OnShow() override {
+    place_mode_ = true;
+    dragging_xy_ = false;
+    pending_probe_seq_ = 0;
+    status_msg_.clear();
+    if (auto* bridge = GetBridge()) {
+      const auto snap = GetLiveMissionSnapshot();
+      AcfaPointLightManager::Get().OnActiveMapChanged(
+          snap.in_mission ? snap.map_id : "garage",
+          snap.in_mission ? snap.map_name : "Garage / Menu", bridge);
+    }
+    const size_t cnt = AcfaPointLightManager::Get().GetLightCount();
+    if (selected_idx_ >= cnt) {
+      selected_idx_ = (cnt > 0) ? (cnt - 1) : 0;
+    }
+  }
+
+  bool Draw(ImGuiIO& io) override {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      ui_.ShowOverlay("acfa_debug", true);
+      return false;
+    }
+
+    AcfaFoundationBridge* bridge = GetBridge();
+    if (!bridge) {
+      return false;
+    }
+
+    auto& mgr = AcfaPointLightManager::Get();
+    rex::gpu::AcfaLiveCameraSnapshot cam{};
+    const bool have_cam = bridge->TryReadLiveCamera(cam);
+    const ImVec2 disp = io.DisplaySize;
+
+    auto project_world = [&](const float w[3], ImVec2& out_px, float& out_depth) -> bool {
+      if (!have_cam || disp.x <= 1.0f || disp.y <= 1.0f) {
+        return false;
+      }
+      const float cx =
+          cam.vp[0] * w[0] + cam.vp[1] * w[1] + cam.vp[2] * w[2] + cam.vp[3];
+      const float cy =
+          cam.vp[4] * w[0] + cam.vp[5] * w[1] + cam.vp[6] * w[2] + cam.vp[7];
+      const float cw =
+          cam.vp[12] * w[0] + cam.vp[13] * w[1] + cam.vp[14] * w[2] + cam.vp[15];
+      if (cw <= 0.1f) {
+        return false;
+      }
+      const float ndc_x = cx / cw;
+      const float ndc_y = cy / cw;
+      out_px.x = (ndc_x * 0.5f + 0.5f) * disp.x;
+      out_px.y = (0.5f - ndc_y * 0.5f) * disp.y;
+      out_depth = cw;
+      return true;
+    };
+
+    auto screen_ray_dir = [&](float u, float v, float out_dir[3]) -> bool {
+      if (!have_cam) {
+        return false;
+      }
+      const float ndc_x = u * 2.0f - 1.0f;
+      const float ndc_y = 1.0f - v * 2.0f;
+      const float ndc_z = cam.is_reversed_z ? 0.1f : 0.9f;
+      const float wx = cam.inv_vp[0] * ndc_x + cam.inv_vp[1] * ndc_y + cam.inv_vp[2] * ndc_z +
+                       cam.inv_vp[3];
+      const float wy = cam.inv_vp[4] * ndc_x + cam.inv_vp[5] * ndc_y + cam.inv_vp[6] * ndc_z +
+                       cam.inv_vp[7];
+      const float wz = cam.inv_vp[8] * ndc_x + cam.inv_vp[9] * ndc_y + cam.inv_vp[10] * ndc_z +
+                       cam.inv_vp[11];
+      const float ww = cam.inv_vp[12] * ndc_x + cam.inv_vp[13] * ndc_y + cam.inv_vp[14] * ndc_z +
+                       cam.inv_vp[15];
+      if (std::abs(ww) <= 1e-6f) {
+        return false;
+      }
+      float dx = (wx / ww) - cam.cam_pos[0];
+      float dy = (wy / ww) - cam.cam_pos[1];
+      float dz = (wz / ww) - cam.cam_pos[2];
+      const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (len <= 1e-6f) {
+        return false;
+      }
+      out_dir[0] = dx / len;
+      out_dir[1] = dy / len;
+      out_dir[2] = dz / len;
+      return true;
+    };
+
+    // Resolve pending 1-frame GPU pixel probe from a viewport click to spawn a new light.
+    if (pending_probe_seq_ != 0) {
+      rex::gpu::AcfaPixelProbeResult pr{};
+      if (TryReadLivePixelProbe(pr) && pr.seq >= pending_probe_seq_) {
+        pending_probe_seq_ = 0;
+        CustomPointLight nl{};
+        nl.name = "Pointlight " + std::to_string(mgr.GetLightCount() + 1);
+        if (pr.has_depth && pr.has_world_pos && pr.linear_z > 0.2f && pr.linear_z < 50000.0f) {
+          float dx = pr.world_pos[0] - cam.cam_pos[0];
+          float dy = pr.world_pos[1] - cam.cam_pos[1];
+          float dz = pr.world_pos[2] - cam.cam_pos[2];
+          const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (have_cam && dist > 2.5f) {
+            const float pull = std::min(1.5f, dist * 0.15f);
+            const float s = (dist - pull) / dist;
+            nl.pos[0] = cam.cam_pos[0] + dx * s;
+            nl.pos[1] = cam.cam_pos[1] + dy * s;
+            nl.pos[2] = cam.cam_pos[2] + dz * s;
+          } else {
+            nl.pos[0] = pr.world_pos[0];
+            nl.pos[1] = pr.world_pos[1];
+            nl.pos[2] = pr.world_pos[2];
+          }
+        } else {
+          float rdir[3] = {cam.cam_forward[0], cam.cam_forward[1], cam.cam_forward[2]};
+          screen_ray_dir(pending_click_u_, pending_click_v_, rdir);
+          nl.pos[0] = cam.cam_pos[0] + rdir[0] * 25.0f;
+          nl.pos[1] = cam.cam_pos[1] + rdir[1] * 25.0f;
+          nl.pos[2] = cam.cam_pos[2] + rdir[2] * 25.0f;
+        }
+        selected_idx_ = mgr.AddLight(nl, bridge);
+        place_mode_ = false;
+        status_ok_ = true;
+        status_msg_ = "Created " + nl.name + " (Scroll wheel to move in Z space)";
+      }
+    }
+
+    auto lights = mgr.GetLightsCopy();
+    if (!lights.empty() && selected_idx_ >= lights.size()) {
+      selected_idx_ = lights.size() - 1;
+    }
+
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+
+    // Subtle editor border & top instruction banner.
+    fg->AddRect(ImVec2(2.0f, 2.0f), ImVec2(disp.x - 2.0f, disp.y - 2.0f),
+                place_mode_ ? IM_COL32(255, 196, 64, 210) : IM_COL32(92, 212, 255, 180), 0.0f, 0,
+                2.0f);
+    const char* banner =
+        place_mode_
+            ? "CREATE POINTLIGHT  |  Left-Click anywhere in 3D scene to place  |  ESC to finish"
+            : "POINTLIGHT EDITOR  |  Scroll Wheel = Move Z Space (Shift=fine, Ctrl=fast)  |  "
+              "Left-Drag = Move X/Y  |  ESC to finish";
+    const ImVec2 txt_sz = ImGui::CalcTextSize(banner);
+    const float bx0 = (disp.x - txt_sz.x) * 0.5f - 16.0f;
+    const float bx1 = (disp.x + txt_sz.x) * 0.5f + 16.0f;
+    fg->AddRectFilled(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f), IM_COL32(12, 16, 22, 232), 5.0f);
+    fg->AddRect(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f),
+                place_mode_ ? IM_COL32(255, 200, 72, 230) : IM_COL32(92, 212, 255, 220), 5.0f, 0,
+                1.5f);
+    fg->AddText(ImVec2(bx0 + 16.0f, 17.0f), IM_COL32(230, 246, 255, 255), banner);
+
+    // Draw 3D-projected gizmos for all custom point lights on this map.
+    std::vector<ImVec2> screen_pts(lights.size(), ImVec2(-1000.0f, -1000.0f));
+    std::vector<bool> screen_vis(lights.size(), false);
+    for (size_t i = 0; i < lights.size(); ++i) {
+      ImVec2 pt{};
+      float d = 0.0f;
+      if (project_world(lights[i].pos, pt, d)) {
+        screen_pts[i] = pt;
+        screen_vis[i] = true;
+        const bool is_sel = (i == selected_idx_);
+        const ImU32 col = IM_COL32(
+            static_cast<int>(std::clamp(lights[i].color[0] * 255.0f, 0.0f, 255.0f)),
+            static_cast<int>(std::clamp(lights[i].color[1] * 255.0f, 0.0f, 255.0f)),
+            static_cast<int>(std::clamp(lights[i].color[2] * 255.0f, 0.0f, 255.0f)),
+            lights[i].enabled ? 235 : 95);
+        const float r_core = is_sel ? 10.0f : 7.0f;
+        fg->AddCircleFilled(pt, r_core, col, 24);
+        fg->AddCircle(pt, r_core + 4.0f,
+                      is_sel ? IM_COL32(255, 235, 95, 255) : IM_COL32(220, 235, 255, 180), 32,
+                      is_sel ? 2.5f : 1.5f);
+        if (is_sel) {
+          fg->AddLine(ImVec2(pt.x - 18.0f, pt.y), ImVec2(pt.x + 18.0f, pt.y),
+                      IM_COL32(255, 235, 95, 200), 1.2f);
+          fg->AddLine(ImVec2(pt.x, pt.y - 18.0f), ImVec2(pt.x, pt.y + 18.0f),
+                      IM_COL32(255, 235, 95, 200), 1.2f);
+        }
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "#%zu (%.1fm)", i + 1, d);
+        fg->AddText(ImVec2(pt.x + 14.0f, pt.y - 8.0f), IM_COL32(245, 248, 255, 240), lbl);
+      }
+    }
+
+    // Full-screen interactive viewport canvas (sits behind the inspector window).
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(disp);
+    constexpr ImGuiWindowFlags kCanvasFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (ImGui::Begin("##acfa_pl_canvas", nullptr, kCanvasFlags)) {
+      ImGui::InvisibleButton("##acfa_pl_hit", disp, ImGuiButtonFlags_MouseButtonLeft);
+      const bool hovered = ImGui::IsItemHovered();
+
+      if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        // Check if clicking an existing light gizmo first.
+        size_t hit_idx = SIZE_MAX;
+        float best_d2 = 22.0f * 22.0f;
+        for (size_t i = 0; i < lights.size(); ++i) {
+          if (!screen_vis[i]) continue;
+          const float dx = io.MousePos.x - screen_pts[i].x;
+          const float dy = io.MousePos.y - screen_pts[i].y;
+          const float d2 = dx * dx + dy * dy;
+          if (d2 < best_d2) {
+            best_d2 = d2;
+            hit_idx = i;
+          }
+        }
+        if (hit_idx != SIZE_MAX && !place_mode_) {
+          selected_idx_ = hit_idx;
+          dragging_xy_ = true;
+        } else if (place_mode_) {
+          pending_click_u_ = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+          pending_click_v_ = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+          pending_probe_seq_ = RequestLivePixelProbeUv(pending_click_u_, pending_click_v_);
+        } else if (!lights.empty()) {
+          dragging_xy_ = true;
+        }
+      }
+
+      // Left-drag repositions the selected light along its current camera Z-depth plane.
+      if (dragging_xy_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && !lights.empty() &&
+          have_cam) {
+        CustomPointLight l = lights[selected_idx_];
+        const float rx = l.pos[0] - cam.cam_pos[0];
+        const float ry = l.pos[1] - cam.cam_pos[1];
+        const float rz = l.pos[2] - cam.cam_pos[2];
+        const float cur_z = std::max(
+            1.0f, rx * cam.cam_forward[0] + ry * cam.cam_forward[1] + rz * cam.cam_forward[2]);
+        const float u = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+        const float v = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+        float rdir[3]{};
+        if (screen_ray_dir(u, v, rdir)) {
+          const float denom =
+              rdir[0] * cam.cam_forward[0] + rdir[1] * cam.cam_forward[1] + rdir[2] * cam.cam_forward[2];
+          if (denom > 0.05f) {
+            const float t = cur_z / denom;
+            l.pos[0] = cam.cam_pos[0] + rdir[0] * t;
+            l.pos[1] = cam.cam_pos[1] + rdir[1] * t;
+            l.pos[2] = cam.cam_pos[2] + rdir[2] * t;
+            mgr.UpdateLight(selected_idx_, l, bridge);
+            lights[selected_idx_] = l;
+          }
+        }
+      }
+      if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        dragging_xy_ = false;
+      }
+
+      // Mouse wheel moves the selected light smoothly forward/backward in Z space!
+      if (hovered && std::abs(io.MouseWheel) > 1e-4f && !lights.empty() && have_cam) {
+        CustomPointLight l = lights[selected_idx_];
+        float dx = l.pos[0] - cam.cam_pos[0];
+        float dy = l.pos[1] - cam.cam_pos[1];
+        float dz = l.pos[2] - cam.cam_pos[2];
+        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        float dir_x = cam.cam_forward[0], dir_y = cam.cam_forward[1], dir_z = cam.cam_forward[2];
+        if (dist > 0.25f) {
+          dir_x = dx / dist;
+          dir_y = dy / dist;
+          dir_z = dz / dist;
+        }
+        float step = std::max(0.5f, dist * 0.07f);
+        if (io.KeyShift) step *= 0.25f;
+        if (io.KeyCtrl) step *= 3.0f;
+        const float new_dist = std::clamp(dist + io.MouseWheel * step, 1.0f, 2000.0f);
+        l.pos[0] = cam.cam_pos[0] + dir_x * new_dist;
+        l.pos[1] = cam.cam_pos[1] + dir_y * new_dist;
+        l.pos[2] = cam.cam_pos[2] + dir_z * new_dist;
+        mgr.UpdateLight(selected_idx_, l, bridge);
+        lights[selected_idx_] = l;
+      }
+    }
+    ImGui::End();
+
+    // Floating Pointlight Inspector Panel (top-right).
+    ImGui::SetNextWindowPos(ImVec2(disp.x - 375.0f, 52.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(360.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.06f, 0.08f, 0.11f, 0.94f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.36f, 0.80f, 0.98f, 0.90f));
+    if (ImGui::Begin("Pointlight Editor (AC:FA)", nullptr,
+                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+      ImGui::Text("Map: %s (%s)", mgr.GetActiveMapName().c_str(), mgr.GetActiveMapId().c_str());
+
+      if (place_mode_) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.52f, 0.10f, 1.0f));
+        if (ImGui::Button("Click Scene to Place... (Cancel)")) {
+          place_mode_ = false;
+        }
+        ImGui::PopStyleColor();
+      } else {
+        if (ImGui::Button("+ Create Pointlight (Click Scene)")) {
+          place_mode_ = true;
+          status_msg_.clear();
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Done (ESC)")) {
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+        ui_.ShowOverlay("acfa_debug", true);
+        return false;
+      }
+
+      if (!lights.empty()) {
+        ImGui::Separator();
+        std::string preview =
+            "#" + std::to_string(selected_idx_ + 1) + "  " + lights[selected_idx_].name;
+        if (ImGui::BeginCombo("Active Light", preview.c_str())) {
+          for (size_t i = 0; i < lights.size(); ++i) {
+            std::string item = "#" + std::to_string(i + 1) + "  " + lights[i].name +
+                               (lights[i].enabled ? "" : " [Off]");
+            if (ImGui::Selectable(item.c_str(), i == selected_idx_)) {
+              selected_idx_ = i;
+            }
+          }
+          ImGui::EndCombo();
+        }
+
+        CustomPointLight l = lights[selected_idx_];
+        bool changed = false;
+
+        char name_buf[64]{};
+        std::snprintf(name_buf, sizeof(name_buf), "%s", l.name.c_str());
+        if (ImGui::InputText("Name", name_buf, sizeof(name_buf))) {
+          l.name = name_buf;
+          changed = true;
+        }
+
+        if (ImGui::Checkbox("Enabled", &l.enabled)) {
+          changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Duplicate")) {
+          selected_idx_ = mgr.DuplicateLight(selected_idx_, bridge);
+          lights = mgr.GetLightsCopy();
+          l = lights[selected_idx_];
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Delete")) {
+          mgr.RemoveLight(selected_idx_, bridge);
+          lights = mgr.GetLightsCopy();
+          if (selected_idx_ >= lights.size() && !lights.empty()) {
+            selected_idx_ = lights.size() - 1;
+          }
+          status_ok_ = true;
+          status_msg_ = "Deleted pointlight (unsaved)";
+          changed = false;
+        }
+
+        if (!lights.empty()) {
+          // Camera-relative Z-space depth control (moves straight along camera->light ray!).
+          if (have_cam) {
+            float dx = l.pos[0] - cam.cam_pos[0];
+            float dy = l.pos[1] - cam.cam_pos[1];
+            float dz = l.pos[2] - cam.cam_pos[2];
+            float z_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            float prev_z = z_dist;
+            if (ImGui::DragFloat("Z Space (Cam Depth)", &z_dist, std::max(0.15f, z_dist * 0.01f),
+                                 1.0f, 2000.0f, "%.2f m")) {
+              float dir_x = cam.cam_forward[0], dir_y = cam.cam_forward[1],
+                    dir_z = cam.cam_forward[2];
+              if (prev_z > 0.1f) {
+                dir_x = dx / prev_z;
+                dir_y = dy / prev_z;
+                dir_z = dz / prev_z;
+              }
+              l.pos[0] = cam.cam_pos[0] + dir_x * z_dist;
+              l.pos[1] = cam.cam_pos[1] + dir_y * z_dist;
+              l.pos[2] = cam.cam_pos[2] + dir_z * z_dist;
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Moves the pointlight closer or farther along the camera ray (or use Mouse Wheel)");
+          }
+
+          if (ImGui::DragFloat3("World Pos (X/Y/Z)", l.pos, 0.25f, -50000.0f, 50000.0f, "%.2f")) {
+            changed = true;
+          }
+          if (ImGui::ColorEdit3("Color", l.color)) {
+            changed = true;
+          }
+          if (ImGui::SliderFloat("Intensity", &l.intensity, 0.0f, 30.0f, "%.2f",
+                                 ImGuiSliderFlags_Logarithmic)) {
+            changed = true;
+          }
+          if (ImGui::SliderFloat("Falloff Radius (m)", &l.radius, 1.0f, 300.0f, "%.1f m",
+                                 ImGuiSliderFlags_Logarithmic)) {
+            changed = true;
+          }
+          if (ImGui::SliderFloat("Inverse Falloff", &l.falloff_exp, 0.25f, 4.0f, "%.2f")) {
+            changed = true;
+          }
+          ImGui::SetItemTooltip("Smooth-windowed inverse-square 1/(1 + 16*k^2*(d/R)^2): 0.5 = Wide, 1.0 = Natural Physical, 2.5 = Tight Hot Core");
+          if (ImGui::SliderFloat("VolFog Amount", &l.volfog_amount, 0.0f, 5.0f, "%.2f")) {
+            changed = true;
+          }
+          ImGui::SetItemTooltip(
+              "Controls volumetric fog glow & light scatter injected around this pointlight.");
+
+          if (changed) {
+            mgr.UpdateLight(selected_idx_, l, bridge);
+          }
+        }
+      } else {
+        ImGui::TextDisabled("No custom pointlights on this map yet.");
+        ImGui::TextDisabled("Click anywhere in the 3D scene to create one!");
+      }
+
+      ImGui::Separator();
+      const std::string save_btn =
+          "Save Pointlights (" + mgr.GetActiveMapName() + ")";
+      if (ImGui::Button(save_btn.c_str())) {
+        std::filesystem::path saved_path;
+        if (mgr.SaveActiveMap(&saved_path)) {
+          status_ok_ = true;
+          status_msg_ = "Saved " + std::to_string(mgr.GetLightCount()) + " lights -> " +
+                        saved_path.filename().generic_string();
+        } else {
+          status_ok_ = false;
+          status_msg_ = "Failed to save pointlights!";
+        }
+      }
+      ImGui::SetItemTooltip(
+          "Saves all pointlights for this map to config/pointlights/<map_id>.ini — auto-loaded "
+          "every time you visit this map in the future.");
+      if (!status_msg_.empty()) {
+        ImGui::TextColored(status_ok_ ? ImVec4(0.35f, 1.0f, 0.55f, 1.0f)
+                                      : ImVec4(1.0f, 0.40f, 0.35f, 1.0f),
+                           "%s", status_msg_.c_str());
+      }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor(2);
+    return true;
+  }
+
+ private:
+  rex::ui::IUISystem& ui_;
+  bool place_mode_ = true;
+  bool dragging_xy_ = false;
+  size_t selected_idx_ = 0;
+  uint64_t pending_probe_seq_ = 0;
+  float pending_click_u_ = 0.5f;
+  float pending_click_v_ = 0.5f;
+  bool status_ok_ = true;
+  std::string status_msg_;
+};
+
 std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugPanelOverlay(rex::ui::IUISystem& ui) {
   return std::make_unique<AcfaDebugPanelOverlay>(ui);
+}
+
+std::unique_ptr<rex::ui::IDialog> CreateAcfaPointLightEditorOverlay(rex::ui::IUISystem& ui) {
+  return std::make_unique<AcfaPointLightEditorOverlay>(ui);
 }
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugViewCyclerOverlay(rex::ui::IUISystem& /*ui*/) {
@@ -5379,11 +6195,12 @@ void InitializeVisualSettingsAndPresets() {
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
   EnsureF6SettingsLoaded(GetBridge());
-  static constexpr std::array<rex::ui::OverlayConfig, 5> kOverlays = {{
+  static constexpr std::array<rex::ui::OverlayConfig, 6> kOverlays = {{
       {"acfa_debug", {rex::VirtualKey::kF6}, &CreateAcfaDebugPanelOverlay},
       {"acfa_debug_view_cycle", {rex::VirtualKey::kF8}, &CreateAcfaDebugViewCyclerOverlay},
       {"acfa_frame_dump", {rex::VirtualKey::kF9}, &CreateAcfaFrameDumperOverlay},
       {"acfa_pin_artifact", {rex::VirtualKey::kF10}, &CreateAcfaPinArtifactOverlay},
+      {"acfa_pointlight_editor", {}, &CreateAcfaPointLightEditorOverlay},
       {"acfa_mini_perf_hud", {}, &CreateAcfaMiniPerfHudOverlay},
   }};
   return ui.AddOverlays(kOverlays);
