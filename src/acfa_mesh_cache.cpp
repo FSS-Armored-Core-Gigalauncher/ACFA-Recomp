@@ -201,9 +201,10 @@ uint64_t HashTerrainVbPrefix256(const uint8_t* raw_be_vb, uint32_t avail_bytes) 
 }
 
 inline void DecodeFlverNormalS8x4(const uint8_t* sv, float out_n[3]) noexcept {
-  const float nx = static_cast<float>(static_cast<int8_t>(sv[13])) * (1.0f / 127.0f);
+  // FLVER0 raw BE bytes at +12..+15 are [pad, nz, ny, nx] (X360 k8in32 k_8_8_8_8 swaps to LE [nx, ny, nz, pad]).
+  const float nx = static_cast<float>(static_cast<int8_t>(sv[15])) * (1.0f / 127.0f);
   const float ny = static_cast<float>(static_cast<int8_t>(sv[14])) * (1.0f / 127.0f);
-  const float nz = static_cast<float>(static_cast<int8_t>(sv[15])) * (1.0f / 127.0f);
+  const float nz = static_cast<float>(static_cast<int8_t>(sv[13])) * (1.0f / 127.0f);
   const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
   if (len > 1e-4f) {
     const float inv = 1.0f / len;

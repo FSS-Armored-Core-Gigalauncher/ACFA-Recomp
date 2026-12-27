@@ -320,6 +320,7 @@ pass TerrainTessHS : hull {
     bytecode_file("acfa_terrain_tess_n{v}_hs.h");
 
     preamble_hlsl {
+// Uses fixed FLVER0 k8in32 s8x4 normal order (nx=sv[15], ny=sv[14], nz=sv[13]) from acfa_terrain_tess_common.hlsli.
 ByteAddressBuffer g_SharedMemory : register(t0, space0);
 ByteAddressBuffer g_TerrainPinBits : register(t0, space5);
 
@@ -565,9 +566,12 @@ AcfaTessDsOut main(AcfaTessPatchConst patch_const,
         : float3(0.0, 0.0, 0.0);
     p_final = p_lin + wave_dp;
   } else {
-    float3 q0 = p_lin - dot(p_lin - p0, n0) * n0;
-    float3 q1 = p_lin - dot(p_lin - p1, n1) * n1;
-    float3 q2 = p_lin - dot(p_lin - p2, n2) * n2;
+    // Clamp each vertex tangent-plane projection strictly outward (dot <= 0 -> push along +n_i,
+    // dot > 0 -> 0) so concave & saddle triangles never sink behind the untessellated DXR BLAS
+    // plane (zero RTAO dark blobs & zero RT shadow self-hits) while staying 100% C0 crack-free.
+    float3 q0 = p_lin - min(dot(p_lin - p0, n0), 0.0) * n0;
+    float3 q1 = p_lin - min(dot(p_lin - p1, n1), 0.0) * n1;
+    float3 q2 = p_lin - min(dot(p_lin - p2, n2), 0.0) * n2;
     float3 p_phong = bary.x * q0 + bary.y * q1 + bary.z * q2;
 
     float c01 = smoothstep(0.35, 0.65, dot(n0, n1));
@@ -604,7 +608,7 @@ AcfaTessDsOut main(AcfaTessPatchConst patch_const,
         h_tex = (luma - 0.42) * g_TexReliefWeight * tex_fade * lerp(0.35, 1.0, interior_w);
       }
 
-      disp_m = (h_world + h_tex * 0.55) * g_DispAmp * disp_fade * smooth_w;
+      disp_m = max((h_world + h_tex * 0.55) * g_DispAmp * disp_fade * smooth_w, 0.0);
     }
 
     p_final = p_smooth + n_unit * disp_m;

@@ -384,13 +384,20 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
         }
 
         float ndotl = dot(nGeo, sunDir);
-        if (ndotl <= -0.02) {
+        if (ndotl <= 0.005) {
+          // Shadow-terminator safe back-face early-out:
+          // Never hard-stamp ShMask=1.0 on flat geometric back-faces (nGeo·L <= 0). On truly
+          // back-facing surfaces AC:FA's smooth-normal lighting already zeroes direct sun
+          // (saturate(N_smooth·L) == 0), while on low-poly curved terrain/glacier terminators
+          // where N_smooth·L > 0 > nGeo·L, returning 0.0 eliminates razor-sharp flat-triangle
+          // shadow cutouts across smoothly lit slopes.
           hasEarlyOut = true;
-          earlyOut = float2(1.0, 0.0);
+          earlyOut = float2(0.0, 0.0);
         } else {
-          float slopeExtra = (1.0 - saturate(ndotl)) * (bias_normal * 1.5 + bias_dist_scale * 0.6 * linZ);
+          float grazing = 1.0 - saturate(ndotl);
+          float slopeExtra = grazing * (bias_normal * 2.0 + bias_dist_scale * (0.8 + 1.4 * grazing) * linZ);
           float baseBias = bias_normal + bias_dist_scale * linZ + slopeExtra;
-          rayOrigin = worldPos + nGeo * baseBias + sunDir * (0.35 * baseBias);
+          rayOrigin = worldPos + nGeo * baseBias + sunDir * (0.40 * baseBias);
           needsTrace = true;
         }
       }
@@ -420,7 +427,9 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
     } else if (hasEarlyOut) {
       g_RawShadowHit[dispatch_id.xy] = earlyOut;
       gs_probeOcc[cellY][cellX] = earlyOut.x;
-      gs_probeZ[cellY][cellX] = (isSky || linZ >= max_ray_dist) ? -1.0 : linZ;
+      // Mark sky/far/back-face early-outs invalid for Stage 2 fast-skip so front-facing pixels
+      // right along a shadow terminator crease always trace at full resolution.
+      gs_probeZ[cellY][cellX] = -1.0;
       gs_probeHit[cellY][cellX] = 0.0;
     } else {
       gs_probeOcc[cellY][cellX] = -1.0;
