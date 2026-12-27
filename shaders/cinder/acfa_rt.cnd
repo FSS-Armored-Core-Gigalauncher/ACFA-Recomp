@@ -90,6 +90,7 @@ cbuffer AcfaRtaoTraceConstants layout(cbuffer16) {
     view_row1       : f32x4;
     view_row2       : f32x4;
     inv_view_proj   : f32x4x4;
+    view_proj       : f32x4x4;
 }
 
 cbuffer AcfaRtaoTemporalConstants layout(cbuffer16) {
@@ -155,6 +156,7 @@ resources {
     import g_ReflHdrPyr  : Tex2D<RGBA16F>                state(SRV, restore: SRV);
     import g_EnvOct      : Tex2D<RGBA16F>                state(SRV, restore: SRV);
     import g_GiHashSrv   : RawBuffer<R32U>               state(SRV, restore: SRV);
+    import g_SceneColor  : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_SkyOct      : Tex2D<RGBA16F>                state(SRV, restore: SRV);
     import g_RtrRawOut   : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
     import g_RtrHitOut   : Tex2D<RG16F>                  state(UAV, restore: SRV, allow_uav);
@@ -407,7 +409,8 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
   float3 sunT, sunB;
   BuildOrthonormalBasis(sunDir, sunT, sunB);
   float coneTan = tan(clamp(sun_angular_radius, 0.0, 0.06));
-  uint nSamples = ((flags & kFlagTwoSamples) != 0u) ? 2u : 1u;
+  // Water waves + 3x3 single-pass filter need only 1 sun ray/px (halves water overlay trace cost).
+  uint nSamples = (!isWaterOverlay && (flags & kFlagTwoSamples) != 0u) ? 2u : 1u;
 
   // Stage 1: 4-frame Bayer-rotated 2x2 coarse probe trace (16 threads per 8x8 tile).
   // Every pixel is directly probed at least once every 4 frames, catching 1px distant silhouette wires.
@@ -450,10 +453,11 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
     return;
   }
 
-  // Stage 2: Penumbra-adaptive uniform-tile fast skip for distant pixels (linZ >= 60m, non-water).
-  // Within 60m (NEXT + close combat) and on ANY penumbra, shadow edge, depth discontinuity, or
-  // 8x8 tile border, fall through to exact full-resolution ray tracing.
-  if (!isWaterOverlay && linZ >= 60.0) {
+  // Stage 2: Penumbra-adaptive uniform-tile fast skip for distant opaque pixels (linZ >= 60m) and
+  // uniform open ocean water (linZ >= 40m). Within close range or on ANY penumbra, shadow edge,
+  // depth discontinuity, shoreline (probeZ < 0), or 8x8 tile border, trace full-resolution.
+  const float fastSkipMinZ = isWaterOverlay ? 40.0 : 60.0;
+  if (linZ >= fastSkipMinZ) {
     int cx0 = int(cellX);
     int cy0 = int(cellY);
     int dx = int(group_thread_id.x) - int(cellX * 2u + probeX);
@@ -475,7 +479,7 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
         bool uniformLit = (oMin >= 0.0 && oMax <= 0.001);
         bool uniformUmbra = (oMin >= 0.999 && oMax <= 1.001);
         if (uniformLit || uniformUmbra) {
-          float zTol = max(linZ * 0.025, 0.15);
+          float zTol = isWaterOverlay ? max(linZ * 0.045, 0.25) : max(linZ * 0.025, 0.15);
           float maxDz = max(max(abs(z00 - linZ), abs(z10 - linZ)),
                             max(abs(z01 - linZ), abs(z11 - linZ)));
           if (maxDz < zTol) {
@@ -541,9 +545,11 @@ float3 ReconstructWorldPos(float2 uv, float rawD, out bool ok) {
   return ok ? (worldH.xyz / worldH.w) : float3(0.0, 0.0, 0.0);
 }
 
+groupshared uint gs_tileActive;
 groupshared float gs_rawD[16][16];
 groupshared float gs_linZ[16][16];
 groupshared float gs_occ[16][16];
+groupshared float gs_hit[12][12];
 
 float LinearizeDepth(float rawD, bool isRev) {
   float span = max(depth_far - depth_near, 1e-4);
@@ -555,384 +561,468 @@ float LinearizeDepth(float rawD, bool isRev) {
     raw_hlsl {
   const bool isRev = (flags & kFlagIsReversedZ) != 0u;
   const bool isWaterOverlay = (flags & kFlagWaterOverlay) != 0u;
-
-  // Pass 1 (uniform across dispatch): cooperatively preload 16x16 LDS tile (covers 8x8 + 4px halo
-  // for both stride=1 and stride=2) before any per-thread bounds return so barriers stay uniform!
-  if (pass_mode == 1u) {
-    int2 tileBase = int2(group_id.xy * 8u) - int2(4, 4);
-    uint flat = group_thread_id.y * 8u + group_thread_id.x;
-    [unroll]
-    for (uint tk = 0u; tk < 4u; ++tk) {
-      uint idx = flat + tk * 64u;
-      uint ly = idx >> 4u;
-      uint lx = idx & 15u;
-      int2 sp = ClampPx(tileBase + int2((int)lx, (int)ly), output_size);
-      float sd = LoadCurDepth(sp);
-      gs_rawD[ly][lx] = sd;
-      bool skipWaterNeighbor = isWaterOverlay && (abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6);
-      gs_linZ[ly][lx] = skipWaterNeighbor ? -1.0 : LinearizeDepth(sd, isRev);
-      gs_occ[ly][lx] = g_TempHist_prev.Load(int3(sp, 0)).x;
-    }
-    GroupMemoryBarrierWithGroupSync();
-  }
-
-  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
-    return;
-  }
-
-  const int2 px = int2(dispatch_id.xy);
   const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
 
-  float rawD = (pass_mode == 1u) ? gs_rawD[group_thread_id.y + 4u][group_thread_id.x + 4u] : LoadCurDepth(px);
-  if (isWaterOverlay) {
-    if (pass_mode == 1u) {
-      if (gs_linZ[group_thread_id.y + 4u][group_thread_id.x + 4u] < 0.0) {
-        return;
-      }
-    } else {
-      float opaqueD = g_DepthHist_prev.Load(int3(px, 0));
-      if (abs(rawD - opaqueD) <= 1e-6) {
-        return;
+  // Pass 3 (Single-Pass Water Shadow Filter): replaces Pass 0 + barrier + Pass 1 on water overlay.
+  // Non-water 8x8 tiles (~70% of screen) skip 100% of halo loads & filter math!
+  if (pass_mode == 3u) {
+    if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+      gs_tileActive = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    bool inBounds3 = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+    bool isWater3 = false;
+    float rawD3 = 0.0;
+    if (inBounds3) {
+      int2 px3 = int2(dispatch_id.xy);
+      rawD3 = LoadCurDepth(px3);
+      float opaqueD3 = g_DepthHist_prev.Load(int3(px3, 0));
+      if (abs(rawD3 - opaqueD3) > 1e-6) {
+        isWater3 = true;
+        InterlockedOr(gs_tileActive, 1u);
       }
     }
-  }
+    GroupMemoryBarrierWithGroupSync();
 
-  if (pass_mode == 2u) {
-    float2 raw = g_RawShadowHit.Load(int3(px, 0));
-    g_ShadowMask[dispatch_id.xy] = saturate(raw.x);
-    return;
-  }
-
-  if (pass_mode == 0u && !isWaterOverlay) {
-    g_DepthHist_curr[dispatch_id.xy] = rawD;
-  }
-  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
-  if (isSky) {
-    if (pass_mode == 0u) {
-      g_TempHist_curr[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-    } else {
-      g_ShadowMask[dispatch_id.xy] = 0.0;
-    }
-    return;
-  }
-
-  float curLinZ = (pass_mode == 1u) ? gs_linZ[group_thread_id.y + 4u][group_thread_id.x + 4u]
-                                    : LinearizeDepth(rawD, isRev);
-
-  if (pass_mode == 0u) {
-    float2 centerRaw = g_RawShadowHit.Load(int3(px, 0));
-    float occC = saturate(centerRaw.x);
-    float hitC = max(centerRaw.y, 0.0);
-
-    // 13-tap 5x5 depth-aware spatial moments (3x3 inner + 4 outer cardinal taps at +-2):
-    // wide enough that soft penumbras have a stable spatial mean without falsely clamping
-    // converged history on static surfaces.
-    float m1 = 0.0;
-    float m2 = 0.0;
-    float minHit = (hitC > 0.0) ? hitC : 1e5;
-    float wSum = 0.0;
-    float zNorm = 1.0 / max(curLinZ * 0.03 + 0.15, 1e-4);
-    [unroll]
-    for (int oy = -1; oy <= 1; ++oy) {
+    if (gs_tileActive != 0u) {
+      int2 tileBase3 = int2(group_id.xy * 8u) - int2(1, 1);
+      uint flat3 = group_thread_id.y * 8u + group_thread_id.x;
       [unroll]
-      for (int ox = -1; ox <= 1; ++ox) {
-        int2 sp = ClampPx(px + int2(ox, oy), output_size);
-        float sd = LoadCurDepth(sp);
-        if (isWaterOverlay && (ox != 0 || oy != 0) &&
-            abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6) {
-          continue;
+      for (uint wk = 0u; wk < 2u; ++wk) {
+        uint idx = flat3 + wk * 64u;
+        if (idx < 100u) {
+          uint ly = idx / 10u;
+          uint lx = idx - ly * 10u;
+          int2 sp = ClampPx(tileBase3 + int2((int)lx, (int)ly), output_size);
+          float sd = LoadCurDepth(sp);
+          float od = g_DepthHist_prev.Load(int3(sp, 0));
+          bool sw = (abs(sd - od) > 1e-6);
+          gs_occ[ly][lx] = sw ? saturate(g_RawShadowHit.Load(int3(sp, 0)).x) : -1.0;
         }
-        float sLinZ = LinearizeDepth(sd, isRev);
-        float zRel = abs(sLinZ - curLinZ) * zNorm;
-        float w = (ox == 0 && oy == 0) ? 1.0 : exp2(-zRel * zRel * 2.0);
-        float2 sr = g_RawShadowHit.Load(int3(sp, 0));
-        m1 += sr.x * w;
-        m2 += sr.x * sr.x * w;
-        if (sr.y > 0.0 && w > 0.25) {
-          minHit = min(minHit, sr.y);
-        }
-        wSum += w;
       }
     }
-    static const int2 kOuter4[4] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)};
-    [unroll]
-    for (int k = 0; k < 4; ++k) {
-      int2 sp = ClampPx(px + kOuter4[k], output_size);
-      float sd = LoadCurDepth(sp);
-      if (isWaterOverlay && abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6) {
-        continue;
-      }
-      float sLinZ = LinearizeDepth(sd, isRev);
-      float zRel = abs(sLinZ - curLinZ) * zNorm;
-      float w = 0.55 * exp2(-zRel * zRel * 2.5);
-      if (w > 0.05) {
-        float2 sr = g_RawShadowHit.Load(int3(sp, 0));
-        m1 += sr.x * w;
-        m2 += sr.x * sr.x * w;
-        if (sr.y > 0.0 && w > 0.25) {
-          minHit = min(minHit, sr.y);
-        }
-        wSum += w;
-      }
-    }
-    float invW = 1.0 / max(wSum, 1e-5);
-    float mean = m1 * invW;
-    float var = max(0.0, m2 * invW - mean * mean);
-    float sigma = sqrt(var);
-    float bestHit = (minHit < 9e4) ? minHit : 0.0;
+    GroupMemoryBarrierWithGroupSync();
 
-    float outOcc = occC;
-    float outVar = var;
-    float outHit = bestHit;
-    float outLen = 1.0;
-
-    if ((flags & kFlagHasHistory) != 0u) {
-      float2 uvC = (float2(dispatch_id.xy) + 0.5) * invOut;
-      float2 prevUv = uvC;
-      float expectedPrevLinZ = curLinZ;
-      bool reprojOk = false;
-      bool isDyn = false;
-
-      if ((flags & kFlagHasDynMv) != 0u) {
-        float2 dmv = g_DynVel.Load(int3(px, 0));
-        if (abs(dmv.x) > 1e-6 || abs(dmv.y) > 1e-6) {
-          prevUv = uvC - dmv;
-          isDyn = true;
-          reprojOk = (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
-                      prevUv.y >= 0.001 && prevUv.y <= 0.999);
-        }
-      }
-      if (!reprojOk) {
-        float4 clipC = float4(uvC.x * 2.0 - 1.0, 1.0 - uvC.y * 2.0, rawD, 1.0);
-        float4 wH = mul(cur_inv_vp, clipC);
-        if (abs(wH.w) > 1e-6) {
-          float3 wp = wH.xyz / wH.w;
-          float4 pClip = mul(prev_vp, float4(wp, 1.0));
-          if (pClip.w > 1e-4) {
-            float2 pNdc = pClip.xy / pClip.w;
-            prevUv = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
-            expectedPrevLinZ = LinearizeDepth(saturate(pClip.z / pClip.w), isRev);
-            reprojOk = (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
-                        prevUv.y >= 0.001 && prevUv.y <= 0.999);
-          }
-        }
-      }
-
-      if (reprojOk) {
-        float mvPx = length((prevUv - uvC) * float2(output_size));
-        // Static camera deadband absorbs subpixel Halton jitter mismatch between prev/cur VP!
-        if (!isDyn && mvPx < 1.15 && abs(expectedPrevLinZ - curLinZ) < max(curLinZ * 0.015, 0.08)) {
-          float exactPrevD = g_DepthHist_prev.Load(int3(ClampPx(px, min(output_size, depth_size)), 0));
-          bool exactSky = isRev ? (exactPrevD <= 1e-6) : (exactPrevD >= 1.0 - 1e-6);
-          if (!exactSky) {
-            float exactLinZ = LinearizeDepth(exactPrevD, isRev);
-            if (abs(exactLinZ - curLinZ) < max(curLinZ * 0.025, 0.12)) {
-              prevUv = uvC;
-              expectedPrevLinZ = curLinZ;
-              mvPx = 0.0;
+    if (isWater3) {
+      bool isSky3 = isRev ? (rawD3 <= 1e-6) : (rawD3 >= 1.0 - 1e-6);
+      if (isSky3) {
+        g_ShadowMask[dispatch_id.xy] = 0.0;
+      } else {
+        int cx3 = (int)group_thread_id.x + 1;
+        int cy3 = (int)group_thread_id.y + 1;
+        static const float kW3[3] = {0.25, 0.50, 0.25};
+        float wSum3 = 0.0;
+        float occSum3 = 0.0;
+        [unroll]
+        for (int oy = -1; oy <= 1; ++oy) {
+          [unroll]
+          for (int ox = -1; ox <= 1; ++ox) {
+            float sOcc = gs_occ[cy3 + oy][cx3 + ox];
+            if (sOcc >= 0.0) {
+              float wt = kW3[ox + 1] * kW3[oy + 1];
+              occSum3 += sOcc * wt;
+              wSum3 += wt;
             }
           }
         }
+        g_ShadowMask[dispatch_id.xy] = saturate(occSum3 / max(wSum3, 1e-5));
+      }
+    }
+  } else if (pass_mode == 1u) {
+    // Pass 1 (Contact-Hardening 5x5 Edge-Stopped Bilateral -> R8_UNORM Shadow Mask):
+    // Fast tile-level early-out BEFORE preloading the 16x16 LDS halo! ~80-85% of 8x8 tiles (sky +
+    // converged umbra/lit interiors) write g_ShadowMask directly in 2 loads and skip the 16x16 halo.
+    if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+      gs_tileActive = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        float2 fpos = prevUv * float2(output_size) - 0.5;
-        int2 p0 = int2(floor(fpos));
-        float2 fracW = saturate(fpos - float2(p0));
-        float bw[4] = {
-            (1.0 - fracW.x) * (1.0 - fracW.y),
-            fracW.x * (1.0 - fracW.y),
-            (1.0 - fracW.x) * fracW.y,
-            fracW.x * fracW.y
-        };
-        int2 offs[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
-        uint2 prevValidSz = min(output_size, depth_size);
-        float zTol = max(expectedPrevLinZ * 0.05 + 0.25, 1e-4);
-
-        float4 histSum = float4(0.0, 0.0, 0.0, 0.0);
-        float histWSum = 0.0;
-        [unroll]
-        for (int t = 0; t < 4; ++t) {
-          int2 tp = ClampPx(p0 + offs[t], prevValidSz);
-          float prevRawD = g_DepthHist_prev.Load(int3(tp, 0));
-          bool prevSky = isRev ? (prevRawD <= 1e-6) : (prevRawD >= 1.0 - 1e-6);
-          if (prevSky) continue;
-          float prevLinZ = LinearizeDepth(prevRawD, isRev);
-          float zDiff = abs(prevLinZ - expectedPrevLinZ) / zTol;
-          if (zDiff < 1.0) {
-            float wt = bw[t] * (1.0 - 0.5 * zDiff);
-            histSum += g_TempHist_prev.Load(int3(ClampPx(p0 + offs[t], output_size), 0)) * wt;
-            histWSum += wt;
+    bool inBounds1 = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+    bool needFilter1 = false;
+    float rawD1 = 0.0;
+    float4 cData1 = float4(0.0, 0.0, 0.0, 0.0);
+    if (inBounds1) {
+      int2 px1 = int2(dispatch_id.xy);
+      rawD1 = LoadCurDepth(px1);
+      bool skipW = isWaterOverlay && (abs(rawD1 - g_DepthHist_prev.Load(int3(px1, 0))) <= 1e-6);
+      if (!skipW) {
+        bool isSky1 = isRev ? (rawD1 <= 1e-6) : (rawD1 >= 1.0 - 1e-6);
+        if (isSky1) {
+          g_ShadowMask[dispatch_id.xy] = 0.0;
+        } else {
+          cData1 = g_TempHist_prev.Load(int3(px1, 0));
+          if (cData1.y < 0.0015 && cData1.w >= 4.0) {
+            g_ShadowMask[dispatch_id.xy] = saturate(cData1.x);
+          } else {
+            needFilter1 = true;
+            InterlockedOr(gs_tileActive, 1u);
           }
         }
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        // 3x3 nearest-depth jitter-rescue for +-0.5px DLAA/DLSS silhouette edges.
-        if (histWSum < 0.05) {
-          int2 pNear = ClampPx(int2(round(fpos)), prevValidSz);
-          float bestErr = 1.0;
-          float4 bestHist = float4(0.0, 0.0, 0.0, 0.0);
+    if (gs_tileActive != 0u) {
+      int2 tileBase = int2(group_id.xy * 8u) - int2(4, 4);
+      uint flat = group_thread_id.y * 8u + group_thread_id.x;
+      [unroll]
+      for (uint tk = 0u; tk < 4u; ++tk) {
+        uint idx = flat + tk * 64u;
+        uint ly = idx >> 4u;
+        uint lx = idx & 15u;
+        int2 sp = ClampPx(tileBase + int2((int)lx, (int)ly), output_size);
+        float sd = LoadCurDepth(sp);
+        gs_rawD[ly][lx] = sd;
+        bool skipWaterNeighbor = isWaterOverlay && (abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6);
+        gs_linZ[ly][lx] = skipWaterNeighbor ? -1.0 : LinearizeDepth(sd, isRev);
+        gs_occ[ly][lx] = g_TempHist_prev.Load(int3(sp, 0)).x;
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (needFilter1) {
+      const int2 px = int2(dispatch_id.xy);
+      const int cx = (int)group_thread_id.x + 4;
+      const int cy = (int)group_thread_id.y + 4;
+      float curLinZ = gs_linZ[cy][cx];
+      float cOcc = cData1.x;
+      float cVar = cData1.y;
+      float cHit = cData1.z;
+
+      float penumbraWorld = cHit * tan(clamp(sun_angular_radius, 0.001, 0.06));
+      float penumbraPx = clamp((penumbraWorld / max(curLinZ * 0.0012, 0.02)) * step_scale, 1.0, 2.5);
+      int stride = (penumbraPx >= 1.50 && cData1.w >= 3.0) ? 2 : 1;
+
+      float4 col0 = float4(cur_inv_vp[0][0], cur_inv_vp[1][0], cur_inv_vp[2][0], cur_inv_vp[3][0]);
+      float4 col1 = float4(cur_inv_vp[0][1], cur_inv_vp[1][1], cur_inv_vp[2][1], cur_inv_vp[3][1]);
+      float4 col2 = float4(cur_inv_vp[0][2], cur_inv_vp[1][2], cur_inv_vp[2][2], cur_inv_vp[3][2]);
+      float4 col3 = float4(cur_inv_vp[0][3], cur_inv_vp[1][3], cur_inv_vp[2][3], cur_inv_vp[3][3]);
+
+      float2 uvC1 = (float2(dispatch_id.xy) + 0.5) * invOut;
+      float4 baseH = col0 * (uvC1.x * 2.0 - 1.0) + col1 * (1.0 - uvC1.y * 2.0) + col3;
+      float4 stepX = col0 * (2.0 * invOut.x);
+      float4 stepY = col1 * (-2.0 * invOut.y);
+
+      float4 cH = baseH + col2 * rawD1;
+      bool cPosOk = (abs(cH.w) > 1e-6);
+      float3 curWorldPos = cPosOk ? (cH.xyz / cH.w) : float3(0.0, 0.0, 0.0);
+      float3 nGeo = float3(0.0, 1.0, 0.0);
+      bool hasPlane = false;
+      if (cPosOk) {
+        float dL = gs_rawD[cy][cx - 1];
+        float dR = gs_rawD[cy][cx + 1];
+        float dU = gs_rawD[cy - 1][cx];
+        float dD = gs_rawD[cy + 1][cx];
+        bool useR = (abs(dR - rawD1) < abs(rawD1 - dL));
+        bool useD = (abs(dD - rawD1) < abs(rawD1 - dU));
+        float4 hX = baseH + (useR ? stepX : -stepX) + col2 * (useR ? dR : dL);
+        float4 hY = baseH + (useD ? stepY : -stepY) + col2 * (useD ? dD : dU);
+        if (abs(hX.w) > 1e-6 && abs(hY.w) > 1e-6) {
+          float3 wpX = hX.xyz / hX.w;
+          float3 wpY = hY.xyz / hY.w;
+          float3 dPdx = useR ? (wpX - curWorldPos) : (curWorldPos - wpX);
+          float3 dPdy = useD ? (wpY - curWorldPos) : (curWorldPos - wpY);
+          float3 nc = cross(dPdx, dPdy);
+          float nl2 = dot(nc, nc);
+          if (nl2 > 1e-12) {
+            nGeo = nc * rsqrt(nl2);
+            hasPlane = true;
+          }
+        }
+      }
+      float invPlaneTol = 1.0 / max(curLinZ * 0.008, 0.04);
+      float4 planeEq = float4(nGeo, -dot(nGeo, curWorldPos));
+      float pBase = dot(planeEq, baseH);
+      float pDx   = dot(planeEq, stepX);
+      float pDy   = dot(planeEq, stepY);
+      float pDz   = dot(planeEq, col2);
+      float wBase = baseH.w;
+      float wDx   = stepX.w;
+      float wDy   = stepY.w;
+      float wDz   = col2.w;
+
+      static const float kGauss[5] = {0.0625, 0.25, 0.375, 0.25, 0.0625};
+      float sumOcc = cOcc * (0.375 * 0.375);
+      float sumW = (0.375 * 0.375);
+      float phiOcc = max(sqrt(max(cVar, 1e-4)) * 2.5, 0.22);
+      float invZDenom = 1.0 / max(curLinZ * 0.025 + 0.12, 1e-4);
+
+      [unroll]
+      for (int oy = -2; oy <= 2; ++oy) {
+        [unroll]
+        for (int ox = -2; ox <= 2; ++ox) {
+          if (ox == 0 && oy == 0) continue;
+          int lx = cx + ox * stride;
+          int ly = cy + oy * stride;
+          float sLinZ = gs_linZ[ly][lx];
+          if (sLinZ < 0.0) continue;
+          float zRel = abs(sLinZ - curLinZ) * invZDenom;
+          if (zRel > 2.5) continue;
+          float wPlane = 1.0;
+          if (hasPlane) {
+            int2 sp = ClampPx(px + int2(ox * stride, oy * stride), output_size);
+            float2 delta = float2(sp - px);
+            float sd = gs_rawD[ly][lx];
+            float sW = wBase + wDx * delta.x + wDy * delta.y + wDz * sd;
+            if (abs(sW) > 1e-6) {
+              float pNum = pBase + pDx * delta.x + pDy * delta.y + pDz * sd;
+              float pDist = abs(pNum / sW) * invPlaneTol;
+              if (pDist > 2.5) continue;
+              wPlane = exp2(-pDist * pDist * 1.5);
+            }
+          }
+          float sOcc = gs_occ[ly][lx];
+          float wSpatial = kGauss[ox + 2] * kGauss[oy + 2];
+          float wDepth = exp2(-zRel * zRel * 3.0);
+          float dOcc = abs(sOcc - cOcc) / phiOcc;
+          float wOcc = exp2(-dOcc * 1.4);
+          float w = wSpatial * wDepth * wPlane * wOcc;
+          sumOcc += sOcc * w;
+          sumW += w;
+        }
+      }
+
+      g_ShadowMask[dispatch_id.xy] = saturate(sumOcc / max(sumW, 1e-5));
+    }
+  } else if (pass_mode == 2u) {
+    // Pass 2: Raw copy (denoiser disabled).
+    if (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y) {
+      int2 px2 = int2(dispatch_id.xy);
+      bool skip2 = isWaterOverlay && (abs(LoadCurDepth(px2) - g_DepthHist_prev.Load(int3(px2, 0))) <= 1e-6);
+      if (!skip2) {
+        float2 raw2 = g_RawShadowHit.Load(int3(px2, 0));
+        g_ShadowMask[dispatch_id.xy] = saturate(raw2.x);
+      }
+    }
+  } else {
+    // Pass 0 (Temporal Accumulate + 13-tap 5x5 LDS Spatial Moments):
+    // Preload 12x12 tile (8x8 + 2px halo = 2.25 loads/thread vs 26 global loads/thread!).
+    {
+      int2 tileBase0 = int2(group_id.xy * 8u) - int2(2, 2);
+      uint flat0 = group_thread_id.y * 8u + group_thread_id.x;
+      [unroll]
+      for (uint k0 = 0u; k0 < 3u; ++k0) {
+        uint idx = flat0 + k0 * 64u;
+        if (idx < 144u) {
+          uint ly = idx / 12u;
+          uint lx = idx - ly * 12u;
+          int2 sp = ClampPx(tileBase0 + int2((int)lx, (int)ly), output_size);
+          float sd = LoadCurDepth(sp);
+          gs_rawD[ly][lx] = sd;
+          bool skipW0 = isWaterOverlay && (abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6);
+          gs_linZ[ly][lx] = skipW0 ? -1.0 : LinearizeDepth(sd, isRev);
+          float2 sr = g_RawShadowHit.Load(int3(sp, 0));
+          gs_occ[ly][lx] = sr.x;
+          gs_hit[ly][lx] = sr.y;
+        }
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y) {
+      const int2 px = int2(dispatch_id.xy);
+      const int lxC = (int)group_thread_id.x + 2;
+      const int lyC = (int)group_thread_id.y + 2;
+      float rawD = gs_rawD[lyC][lxC];
+      float curLinZ = gs_linZ[lyC][lxC];
+      if (!isWaterOverlay || curLinZ >= 0.0) {
+        if (!isWaterOverlay) {
+          g_DepthHist_curr[dispatch_id.xy] = rawD;
+        }
+        bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+        if (isSky) {
+          g_TempHist_curr[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        } else {
+          float occC = saturate(gs_occ[lyC][lxC]);
+          float hitC = max(gs_hit[lyC][lxC], 0.0);
+
+          // 13-tap 5x5 depth-aware spatial moments from zero-latency LDS (3x3 inner + 4 outer +-2).
+          float m1 = 0.0;
+          float m2 = 0.0;
+          float minHit = (hitC > 0.0) ? hitC : 1e5;
+          float wSum = 0.0;
+          float zNorm = 1.0 / max(curLinZ * 0.03 + 0.15, 1e-4);
           [unroll]
-          for (int ry = -1; ry <= 1; ++ry) {
+          for (int oy = -1; oy <= 1; ++oy) {
             [unroll]
-            for (int rx = -1; rx <= 1; ++rx) {
-              int2 rp = ClampPx(pNear + int2(rx, ry), prevValidSz);
-              float prd = g_DepthHist_prev.Load(int3(rp, 0));
-              bool psky = isRev ? (prd <= 1e-6) : (prd >= 1.0 - 1e-6);
-              if (psky) continue;
-              float plz = LinearizeDepth(prd, isRev);
-              float err = abs(plz - expectedPrevLinZ) / zTol;
-              if (err < bestErr) {
-                bestErr = err;
-                bestHist = g_TempHist_prev.Load(int3(ClampPx(pNear + int2(rx, ry), output_size), 0));
+            for (int ox = -1; ox <= 1; ++ox) {
+              float sLinZ = gs_linZ[lyC + oy][lxC + ox];
+              if (sLinZ < 0.0) continue;
+              float zRel = abs(sLinZ - curLinZ) * zNorm;
+              float w = (ox == 0 && oy == 0) ? 1.0 : exp2(-zRel * zRel * 2.0);
+              float sOcc = gs_occ[lyC + oy][lxC + ox];
+              float sHit = gs_hit[lyC + oy][lxC + ox];
+              m1 += sOcc * w;
+              m2 += sOcc * sOcc * w;
+              if (sHit > 0.0 && w > 0.25) {
+                minHit = min(minHit, sHit);
+              }
+              wSum += w;
+            }
+          }
+          static const int2 kOuter4[4] = {int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2)};
+          [unroll]
+          for (int k = 0; k < 4; ++k) {
+            int sx = lxC + kOuter4[k].x;
+            int sy = lyC + kOuter4[k].y;
+            float sLinZ = gs_linZ[sy][sx];
+            if (sLinZ < 0.0) continue;
+            float zRel = abs(sLinZ - curLinZ) * zNorm;
+            float w = 0.55 * exp2(-zRel * zRel * 2.5);
+            if (w > 0.05) {
+              float sOcc = gs_occ[sy][sx];
+              float sHit = gs_hit[sy][sx];
+              m1 += sOcc * w;
+              m2 += sOcc * sOcc * w;
+              if (sHit > 0.0 && w > 0.25) {
+                minHit = min(minHit, sHit);
+              }
+              wSum += w;
+            }
+          }
+          float invW = 1.0 / max(wSum, 1e-5);
+          float mean = m1 * invW;
+          float var = max(0.0, m2 * invW - mean * mean);
+          float sigma = sqrt(var);
+          float bestHit = (minHit < 9e4) ? minHit : 0.0;
+
+          float outOcc = occC;
+          float outVar = var;
+          float outHit = bestHit;
+          float outLen = 1.0;
+
+          if ((flags & kFlagHasHistory) != 0u) {
+            float2 uvC = (float2(dispatch_id.xy) + 0.5) * invOut;
+            float2 prevUv = uvC;
+            float expectedPrevLinZ = curLinZ;
+            bool reprojOk = false;
+            bool isDyn = false;
+
+            if ((flags & kFlagHasDynMv) != 0u) {
+              float2 dmv = g_DynVel.Load(int3(px, 0));
+              if (abs(dmv.x) > 1e-6 || abs(dmv.y) > 1e-6) {
+                prevUv = uvC - dmv;
+                isDyn = true;
+                reprojOk = (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
+                            prevUv.y >= 0.001 && prevUv.y <= 0.999);
+              }
+            }
+            if (!reprojOk) {
+              float4 clipC = float4(uvC.x * 2.0 - 1.0, 1.0 - uvC.y * 2.0, rawD, 1.0);
+              float4 wH = mul(cur_inv_vp, clipC);
+              if (abs(wH.w) > 1e-6) {
+                float3 wp = wH.xyz / wH.w;
+                float4 pClip = mul(prev_vp, float4(wp, 1.0));
+                if (pClip.w > 1e-4) {
+                  float2 pNdc = pClip.xy / pClip.w;
+                  prevUv = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+                  expectedPrevLinZ = LinearizeDepth(saturate(pClip.z / pClip.w), isRev);
+                  reprojOk = (prevUv.x >= 0.001 && prevUv.x <= 0.999 &&
+                              prevUv.y >= 0.001 && prevUv.y <= 0.999);
+                }
+              }
+            }
+
+            if (reprojOk) {
+              float mvPx = length((prevUv - uvC) * float2(output_size));
+              if (!isDyn && mvPx < 1.15 && abs(expectedPrevLinZ - curLinZ) < max(curLinZ * 0.015, 0.08)) {
+                float exactPrevD = g_DepthHist_prev.Load(int3(ClampPx(px, min(output_size, depth_size)), 0));
+                bool exactSky = isRev ? (exactPrevD <= 1e-6) : (exactPrevD >= 1.0 - 1e-6);
+                if (!exactSky) {
+                  float exactLinZ = LinearizeDepth(exactPrevD, isRev);
+                  if (abs(exactLinZ - curLinZ) < max(curLinZ * 0.025, 0.12)) {
+                    prevUv = uvC;
+                    expectedPrevLinZ = curLinZ;
+                    mvPx = 0.0;
+                  }
+                }
+              }
+
+              float2 fpos = prevUv * float2(output_size) - 0.5;
+              int2 p0 = int2(floor(fpos));
+              float2 fracW = saturate(fpos - float2(p0));
+              float bw[4] = {
+                  (1.0 - fracW.x) * (1.0 - fracW.y),
+                  fracW.x * (1.0 - fracW.y),
+                  (1.0 - fracW.x) * fracW.y,
+                  fracW.x * fracW.y
+              };
+              int2 offs[4] = {int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1)};
+              uint2 prevValidSz = min(output_size, depth_size);
+              float zTol = max(expectedPrevLinZ * 0.05 + 0.25, 1e-4);
+
+              float4 histSum = float4(0.0, 0.0, 0.0, 0.0);
+              float histWSum = 0.0;
+              [unroll]
+              for (int t = 0; t < 4; ++t) {
+                int2 tp = ClampPx(p0 + offs[t], prevValidSz);
+                float prevRawD = g_DepthHist_prev.Load(int3(tp, 0));
+                bool prevSky = isRev ? (prevRawD <= 1e-6) : (prevRawD >= 1.0 - 1e-6);
+                if (prevSky) continue;
+                float prevLinZ = LinearizeDepth(prevRawD, isRev);
+                float zDiff = abs(prevLinZ - expectedPrevLinZ) / zTol;
+                if (zDiff < 1.0) {
+                  float wt = bw[t] * (1.0 - 0.5 * zDiff);
+                  histSum += g_TempHist_prev.Load(int3(ClampPx(p0 + offs[t], output_size), 0)) * wt;
+                  histWSum += wt;
+                }
+              }
+
+              if (histWSum < 0.05) {
+                int2 pNear = ClampPx(int2(round(fpos)), prevValidSz);
+                float bestErr = 1.0;
+                float4 bestHist = float4(0.0, 0.0, 0.0, 0.0);
+                [unroll]
+                for (int ry = -1; ry <= 1; ++ry) {
+                  [unroll]
+                  for (int rx = -1; rx <= 1; ++rx) {
+                    int2 rp = ClampPx(pNear + int2(rx, ry), prevValidSz);
+                    float prd = g_DepthHist_prev.Load(int3(rp, 0));
+                    bool psky = isRev ? (prd <= 1e-6) : (prd >= 1.0 - 1e-6);
+                    if (psky) continue;
+                    float plz = LinearizeDepth(prd, isRev);
+                    float err = abs(plz - expectedPrevLinZ) / zTol;
+                    if (err < bestErr) {
+                      bestErr = err;
+                      bestHist = g_TempHist_prev.Load(int3(ClampPx(pNear + int2(rx, ry), output_size), 0));
+                    }
+                  }
+                }
+                if (bestErr < 1.0) {
+                  histSum = bestHist;
+                  histWSum = 1.0;
+                }
+              }
+
+              if (histWSum > 1e-3) {
+                float4 hist = histSum / histWSum;
+                float dev = abs(hist.x - mean);
+                bool disocc = (dev > max(2.25 * sigma, 0.28));
+                float hLen = disocc ? min(hist.w * 0.35 + 1.0, 4.0) : min(hist.w + 1.0, 32.0);
+                float clampK = disocc ? 1.15 : 2.35;
+                float clampMargin = max(clampK * sigma, disocc ? 0.12 : 0.24);
+                float clampedHistOcc = clamp(hist.x, mean - clampMargin, mean + clampMargin);
+                bool isStaticPx = (mvPx < 0.15 && !isDyn);
+                float minAlpha = isStaticPx ? min(clamp(temporal_alpha, 0.035, 0.25), 0.04)
+                                            : clamp(temporal_alpha, 0.06, 0.35);
+                float alpha = disocc ? max(0.32, 1.0 / hLen) : max(minAlpha, 1.0 / hLen);
+                float curSample = (!disocc && isStaticPx) ? lerp(occC, mean, 0.35) : occC;
+                outOcc = lerp(clampedHistOcc, curSample, alpha);
+                outVar = lerp(hist.y, var, max(alpha, 0.20));
+                outHit = (bestHit > 0.0)
+                             ? ((hist.z > 0.0) ? lerp(hist.z, bestHit, 0.25) : bestHit)
+                             : (hist.z * 0.85);
+                outLen = hLen;
               }
             }
           }
-          if (bestErr < 1.0) {
-            histSum = bestHist;
-            histWSum = 1.0;
-          }
-        }
 
-        if (histWSum > 1e-3) {
-          float4 hist = histSum / histWSum;
-          // Detect genuine shadow lighting/caster changes vs stationary Monte Carlo noise:
-          // A 13-tap 2-spp penumbra mean has ~0.14 std error, so require dev > max(2.25*sigma, 0.28)
-          // before resetting history (a real moving caster flips 0->1 with dev > 0.60!).
-          float dev = abs(hist.x - mean);
-          bool disocc = (dev > max(2.25 * sigma, 0.28));
-          float hLen = disocc ? min(hist.w * 0.35 + 1.0, 4.0) : min(hist.w + 1.0, 32.0);
-          float clampK = disocc ? 1.15 : 2.35;
-          float clampMargin = max(clampK * sigma, disocc ? 0.12 : 0.24);
-          float clampedHistOcc = clamp(hist.x, mean - clampMargin, mean + clampMargin);
-          // Stationary pixels decay down to 0.04 (~25-32 frames) for rock-solid penumbras;
-          // moving/disoccluded casters spike alpha immediately to prevent shadow ghosting!
-          bool isStaticPx = (mvPx < 0.15 && !isDyn);
-          float minAlpha = isStaticPx ? min(clamp(temporal_alpha, 0.035, 0.25), 0.04)
-                                      : clamp(temporal_alpha, 0.06, 0.35);
-          float alpha = disocc ? max(0.32, 1.0 / hLen) : max(minAlpha, 1.0 / hLen);
-          float curSample = (!disocc && isStaticPx) ? lerp(occC, mean, 0.35) : occC;
-          outOcc = lerp(clampedHistOcc, curSample, alpha);
-          outVar = lerp(hist.y, var, max(alpha, 0.20));
-          outHit = (bestHit > 0.0)
-                       ? ((hist.z > 0.0) ? lerp(hist.z, bestHit, 0.25) : bestHit)
-                       : (hist.z * 0.85);
-          outLen = hLen;
+          g_TempHist_curr[dispatch_id.xy] = float4(saturate(outOcc), outVar, outHit, outLen);
         }
       }
     }
-
-    g_TempHist_curr[dispatch_id.xy] = float4(saturate(outOcc), outVar, outHit, outLen);
-    return;
   }
-
-  // Pass 1: Contact-Hardening Variance-Guided 5x5 Edge-Stopped Bilateral -> R8_UNORM Shadow Mask.
-  // Uses 16x16 LDS tile + precomputed homogeneous plane basis (0 4x4 matmuls inside the 5x5 loop!).
-  float4 cData = g_TempHist_prev.Load(int3(px, 0));
-  float cOcc = cData.x;
-  float cVar = cData.y;
-  float cHit = cData.z;
-
-  if (cVar < 0.0015 && cData.w >= 4.0) {
-    g_ShadowMask[dispatch_id.xy] = saturate(cOcc);
-    return;
-  }
-
-  float penumbraWorld = cHit * tan(clamp(sun_angular_radius, 0.001, 0.06));
-  float penumbraPx = clamp((penumbraWorld / max(curLinZ * 0.0012, 0.02)) * step_scale, 1.0, 2.5);
-  int stride = (penumbraPx >= 1.50 && cData.w >= 3.0) ? 2 : 1;
-
-  const int cx = (int)group_thread_id.x + 4;
-  const int cy = (int)group_thread_id.y + 4;
-
-  // Linear column basis of cur_inv_vp: mul(cur_inv_vp, float4(nx, ny, d, 1)) == c0*nx + c1*ny + c2*d + c3.
-  float4 col0 = float4(cur_inv_vp[0][0], cur_inv_vp[1][0], cur_inv_vp[2][0], cur_inv_vp[3][0]);
-  float4 col1 = float4(cur_inv_vp[0][1], cur_inv_vp[1][1], cur_inv_vp[2][1], cur_inv_vp[3][1]);
-  float4 col2 = float4(cur_inv_vp[0][2], cur_inv_vp[1][2], cur_inv_vp[2][2], cur_inv_vp[3][2]);
-  float4 col3 = float4(cur_inv_vp[0][3], cur_inv_vp[1][3], cur_inv_vp[2][3], cur_inv_vp[3][3]);
-
-  float2 uvC1 = (float2(dispatch_id.xy) + 0.5) * invOut;
-  float4 baseH = col0 * (uvC1.x * 2.0 - 1.0) + col1 * (1.0 - uvC1.y * 2.0) + col3;
-  float4 stepX = col0 * (2.0 * invOut.x);
-  float4 stepY = col1 * (-2.0 * invOut.y);
-
-  float4 cH = baseH + col2 * rawD;
-  bool cPosOk = (abs(cH.w) > 1e-6);
-  float3 curWorldPos = cPosOk ? (cH.xyz / cH.w) : float3(0.0, 0.0, 0.0);
-  float3 nGeo = float3(0.0, 1.0, 0.0);
-  bool hasPlane = false;
-  if (cPosOk) {
-    float dL = gs_rawD[cy][cx - 1];
-    float dR = gs_rawD[cy][cx + 1];
-    float dU = gs_rawD[cy - 1][cx];
-    float dD = gs_rawD[cy + 1][cx];
-    bool useR = (abs(dR - rawD) < abs(rawD - dL));
-    bool useD = (abs(dD - rawD) < abs(rawD - dU));
-    float4 hX = baseH + (useR ? stepX : -stepX) + col2 * (useR ? dR : dL);
-    float4 hY = baseH + (useD ? stepY : -stepY) + col2 * (useD ? dD : dU);
-    if (abs(hX.w) > 1e-6 && abs(hY.w) > 1e-6) {
-      float3 wpX = hX.xyz / hX.w;
-      float3 wpY = hY.xyz / hY.w;
-      float3 dPdx = useR ? (wpX - curWorldPos) : (curWorldPos - wpX);
-      float3 dPdy = useD ? (wpY - curWorldPos) : (curWorldPos - wpY);
-      float3 nc = cross(dPdx, dPdy);
-      float nl2 = dot(nc, nc);
-      if (nl2 > 1e-12) {
-        nGeo = nc * rsqrt(nl2);
-        hasPlane = true;
-      }
-    }
-  }
-  float invPlaneTol = 1.0 / max(curLinZ * 0.008, 0.04);
-  float4 planeEq = float4(nGeo, -dot(nGeo, curWorldPos));
-  float pBase = dot(planeEq, baseH);
-  float pDx   = dot(planeEq, stepX);
-  float pDy   = dot(planeEq, stepY);
-  float pDz   = dot(planeEq, col2);
-  float wBase = baseH.w;
-  float wDx   = stepX.w;
-  float wDy   = stepY.w;
-  float wDz   = col2.w;
-
-  static const float kGauss[5] = {0.0625, 0.25, 0.375, 0.25, 0.0625};
-  float sumOcc = cOcc * (0.375 * 0.375);
-  float sumW = (0.375 * 0.375);
-  float phiOcc = max(sqrt(max(cVar, 1e-4)) * 2.5, 0.22);
-  float invZDenom = 1.0 / max(curLinZ * 0.025 + 0.12, 1e-4);
-
-  [unroll]
-  for (int oy = -2; oy <= 2; ++oy) {
-    [unroll]
-    for (int ox = -2; ox <= 2; ++ox) {
-      if (ox == 0 && oy == 0) continue;
-      int lx = cx + ox * stride;
-      int ly = cy + oy * stride;
-      float sLinZ = gs_linZ[ly][lx];
-      if (sLinZ < 0.0) continue;
-      float zRel = abs(sLinZ - curLinZ) * invZDenom;
-      if (zRel > 2.5) continue;
-      float wPlane = 1.0;
-      if (hasPlane) {
-        int2 sp = ClampPx(px + int2(ox * stride, oy * stride), output_size);
-        float2 delta = float2(sp - px);
-        float sd = gs_rawD[ly][lx];
-        float sW = wBase + wDx * delta.x + wDy * delta.y + wDz * sd;
-        if (abs(sW) > 1e-6) {
-          float pNum = pBase + pDx * delta.x + pDy * delta.y + pDz * sd;
-          float pDist = abs(pNum / sW) * invPlaneTol;
-          if (pDist > 2.5) continue;
-          wPlane = exp2(-pDist * pDist * 1.5);
-        }
-      }
-      float sOcc = gs_occ[ly][lx];
-      float wSpatial = kGauss[ox + 2] * kGauss[oy + 2];
-      float wDepth = exp2(-zRel * zRel * 3.0);
-      float dOcc = abs(sOcc - cOcc) / phiOcc;
-      float wOcc = exp2(-dOcc * 1.4);
-      float w = wSpatial * wDepth * wPlane * wOcc;
-      sumOcc += sOcc * w;
-      sumW += w;
-    }
-  }
-
-  g_ShadowMask[dispatch_id.xy] = saturate(sumOcc / max(sumW, 1e-5));
     }
 }
 
@@ -1270,7 +1360,7 @@ void BuildBasis(float3 n, out float3 t, out float3 b) {
 // ============================================================================
 pass RtaoTrace : compute(8, 8, 1) {
     cbuf(AcfaRtaoTraceConstants);
-    reads(g_Tlas, g_LinearZ, g_GbufNormal);
+    reads(g_Tlas, g_LinearZ, g_GbufNormal, g_SceneColor, g_GiHashSrv);
     writes(g_RtaoRaw, g_RtaoBentOut, g_RtaoNearOut);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_rtao_trace_cs");
@@ -1278,13 +1368,107 @@ pass RtaoTrace : compute(8, 8, 1) {
     bytecode_file("../d3d12_6_5/acfa_rtao_trace_cs.h");
 
     preamble_hlsl {
+#include "acfa_gi_common.hlsli"
+
 static const uint kRtaoFlagIsReversedZ = (1u << 0);
 static const uint kRtaoFlagHalfRes = (1u << 1);
 static const uint kRtaoFlagHasGbufNormal = (1u << 2);
 static const uint kRtaoFlagWriteGiBent = (1u << 3);
+static const uint kRtaoFlagHasSceneColor = (1u << 4);
+static const uint kRtaoFlagHasGiHash = (1u << 5);
 
 int2 ClampPxRtao(int2 px, uint2 sz) {
   return clamp(px, int2(0, 0), int2(max(1u, sz.x) - 1u, max(1u, sz.y) - 1u));
+}
+
+float3 SanitizeRtaoBounce(float3 c) {
+  if (!all(isfinite(c))) {
+    return float3(0.0, 0.0, 0.0);
+  }
+  float3 p = max(c, float3(0.0, 0.0, 0.0));
+  float peak = max(p.r, max(p.g, p.b));
+  if (peak > 2.5) {
+    p *= (2.5 / peak);
+  }
+  return p;
+}
+
+bool LookupGiWorldHashRtao(float3 hitW, out float3 outRad, out float outConf) {
+  outRad = float3(0.0, 0.0, 0.0);
+  outConf = 0.0;
+  float dist = length(hitW - cam_pos_world.xyz);
+  uint baseLvl = GiCascadeLevel(dist);
+  [unroll]
+  for (uint attempt = 0u; attempt < 2u; ++attempt) {
+    uint lvl = min(baseLvl + attempt, 3u);
+    float csz = GiCellSize(lvl);
+    int3 cell = int3(floor(hitW / csz));
+    uint primary = 0u;
+    uint checksum = 0u;
+    GiHashKey(cell, lvl, primary, checksum);
+    uint baseOff = primary * kGiHashStrideBytes;
+    uint storedCk = g_GiHashSrv.Load(baseOff + 0u);
+    if (storedCk == checksum) {
+      uint rgb9e5 = g_GiHashSrv.Load(baseOff + 20u);
+      uint confOcc = g_GiHashSrv.Load(baseOff + 24u);
+      float c = 0.0;
+      float3 rad = GiUnpackResolvedRgb(rgb9e5, confOcc, c);
+      if (c > 0.08 && all(isfinite(rad))) {
+        outRad = SanitizeRtaoBounce(rad);
+        outConf = c;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+float3 EvaluateRtaoHitRadiance(float3 hitW, bool hasSceneColor, bool hasGiHash, uint2 colorSize,
+                               out float outConf) {
+  outConf = 0.0;
+  float3 onScreenCol = float3(0.0, 0.0, 0.0);
+  float onScreenW = 0.0;
+
+  if (hasSceneColor && colorSize.x > 0u && colorSize.y > 0u) {
+    float4 hClip = mul(view_proj, float4(hitW, 1.0));
+    if (hClip.w > depth_near) {
+      float2 hNdc = hClip.xy / hClip.w;
+      float2 hitUv = float2(hNdc.x * 0.5 + 0.5, 0.5 - hNdc.y * 0.5);
+      if (hitUv.x > 0.002 && hitUv.x < 0.998 && hitUv.y > 0.002 && hitUv.y < 0.998) {
+        int2 hDepthPx = ClampPxRtao(int2(hitUv * float2(depth_size)), depth_size);
+        float sceneZ = g_LinearZ.Load(int3(hDepthPx, 0));
+        float zTol = max(hClip.w * 0.14, 0.85);
+        float zDiff = abs(sceneZ - hClip.w);
+        if (sceneZ < 64000.0 && zDiff < zTol) {
+          int2 cPx = ClampPxRtao(int2(hitUv * float2(colorSize)), colorSize);
+          onScreenCol = SanitizeRtaoBounce(g_SceneColor.Load(int3(cPx, 0)).rgb);
+          float2 e2 = min(hitUv, 1.0 - hitUv);
+          float edgeW = smoothstep(0.002, 0.06, min(e2.x, e2.y));
+          float depthW = 1.0 - smoothstep(zTol * 0.55, zTol, zDiff);
+          onScreenW = edgeW * depthW;
+        }
+      }
+    }
+  }
+
+  if (onScreenW >= 0.98) {
+    outConf = 1.0;
+    return onScreenCol;
+  }
+
+  float3 offCol = float3(0.0, 0.0, 0.0);
+  float offConf = 0.0;
+  if (hasGiHash) {
+    float3 giRad = float3(0.0, 0.0, 0.0);
+    float giConf = 0.0;
+    if (LookupGiWorldHashRtao(hitW, giRad, giConf)) {
+      offConf = smoothstep(0.08, 0.35, giConf);
+      offCol = giRad * offConf;
+    }
+  }
+
+  outConf = max(onScreenW, offConf);
+  return lerp(offCol, onScreenCol, onScreenW);
 }
 
 float RawDepthFromLinZRtao(float linZ, bool isRev) {
@@ -1344,6 +1528,8 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
   const bool isHalfRes = (flags & kRtaoFlagHalfRes) != 0u;
   const bool hasGbuf = (flags & kRtaoFlagHasGbufNormal) != 0u;
   const bool writeGi = (flags & kRtaoFlagWriteGiBent) != 0u;
+  const bool hasSceneColor = (flags & kRtaoFlagHasSceneColor) != 0u;
+  const bool hasGiHash = (flags & kRtaoFlagHasGiHash) != 0u;
   const bool wantGiOut = writeGi && (isHalfRes || (((dispatch_id.x | dispatch_id.y) & 1u) == 0u));
   const uint2 gpx = isHalfRes ? dispatch_id.xy : (dispatch_id.xy >> 1u);
 
@@ -1493,6 +1679,13 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
   float nearOccSum = 0.0;
   float macroOccSum = 0.0;
   float3 bentSumW = float3(0.0, 0.0, 0.0);
+  float3 nearBounceSum = float3(0.0, 0.0, 0.0);
+  float3 macroBounceSum = float3(0.0, 0.0, 0.0);
+  float bounceConfSum = 0.0;
+  uint2 colorSize = uint2(0u, 0u);
+  if (wantGiOut && hasSceneColor) {
+    g_SceneColor.GetDimensions(colorSize.x, colorSize.y);
+  }
 
   [loop]
   for (uint s = 0u; s < nTotal; ++s) {
@@ -1527,6 +1720,22 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
       float normD = saturate(tHit / max(rayTMax, 0.1));
       float bandPow = isNear ? fallPow : max(0.85, fallPow * 0.78);
       occ = pow(1.0 - normD, bandPow);
+
+      if (wantGiOut && (hasSceneColor || hasGiHash)) {
+        float3 hitW = rayOrigin + rayDir * tHit;
+        float hitConf = 0.0;
+        float3 hitRad = EvaluateRtaoHitRadiance(hitW, hasSceneColor, hasGiHash, colorSize, hitConf);
+        if (hitConf > 1e-3) {
+          float fade = isNear ? (1.0 - smoothstep(0.45, 1.0, normD))
+                              : (1.0 - smoothstep(0.35, 1.0, normD));
+          if (isNear) {
+            nearBounceSum += hitRad * fade;
+          } else {
+            macroBounceSum += hitRad * fade;
+          }
+          bounceConfSum += hitConf * fade;
+        }
+      }
     }
 
     if (isNear) {
@@ -1559,7 +1768,16 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
     float bvLen2 = dot(bentV, bentV);
     bentV = (bvLen2 > 1e-6) ? (bentV * rsqrt(bvLen2)) : float3(0.0, 0.0, -1.0);
     g_RtaoBentOut[gpx] = float4(bentV, visFinal);
-    g_RtaoNearOut[gpx] = float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 bounceRgb = float3(0.0, 0.0, 0.0);
+    if (nNear > 0u) {
+      bounceRgb = (nearBounceSum / float(nNear)) * 0.85 + (macroBounceSum / float(nMacro)) * 0.55;
+    } else {
+      bounceRgb = (macroBounceSum / float(nMacro)) * 1.10;
+    }
+    bounceRgb *= (1.0 - distFade);
+    float bounceConf = saturate(bounceConfSum / float(nTotal)) * (1.0 - distFade);
+    g_RtaoNearOut[gpx] = float4(clamp(bounceRgb, float3(0.0, 0.0, 0.0), float3(4.0, 4.0, 4.0)), bounceConf);
   }
     }
 }
