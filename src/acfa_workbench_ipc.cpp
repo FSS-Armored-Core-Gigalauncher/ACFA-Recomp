@@ -334,6 +334,15 @@ const char* ShadowFilterName(uint32_t m) {
   }
 }
 
+const char* ShadowBackendName(uint32_t backend, uint32_t filter) {
+  switch (backend) {
+    case 2: return "DXR";
+    case 1: return "VSM";
+    case 0: return ShadowFilterName(filter);
+    default: return "Unknown";
+  }
+}
+
 bool Invert4x4(const float m[16], float out[16]) noexcept {
   double inv[16];
   double d[16];
@@ -1066,13 +1075,14 @@ fss::ipc::PixelInfo BuildPixelInfo(int x, int y, const AcfaPixelProbeResult* pro
 
   if (AcfaFoundationBridge* b = GetBridge()) {
     const uint32_t dv = b->debug_view.load(std::memory_order_relaxed);
-    const uint32_t sh = b->shadow_filter_mode.load(std::memory_order_relaxed);
+    const uint32_t sh_backend = b->shadow_backend_mode.load(std::memory_order_relaxed);
+    const uint32_t sh_filter = b->shadow_filter_mode.load(std::memory_order_relaxed);
     const uint32_t up = b->upscaler_backend.load(std::memory_order_relaxed);
     const auto msnap = GetLiveMissionSnapshot();
     char pbuf[320];
     std::snprintf(pbuf, sizeof(pbuf),
                   "AcfaFoundation (View=%u, Shadow=%s, Upscaler=%s, NormClass=%s, Stage=%s[%s], Preset=%s)",
-                  dv, ShadowFilterName(sh), UpscalerBackendName(up),
+                  dv, ShadowBackendName(sh_backend, sh_filter), UpscalerBackendName(up),
                   probe ? NormalClassName(probe->normal_class) : "N/A",
                   msnap.in_mission ? msnap.mission_id.c_str() : "garage",
                   msnap.in_mission ? msnap.map_id.c_str() : "global",

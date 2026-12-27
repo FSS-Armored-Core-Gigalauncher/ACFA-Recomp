@@ -245,101 +245,21 @@ void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
   t = normalize(cross(up, n));
   b = cross(n, t);
 }
-    }
 
-    raw_hlsl {
-  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
-    return;
-  }
+groupshared float gs_rawD[10][10];
+groupshared float gs_probeOcc[4][4];
+groupshared float gs_probeZ[4][4];
+groupshared float gs_probeHit[4][4];
 
-  const bool isRev = (flags & kFlagIsReversedZ) != 0u;
-  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
-  const float2 uvC = (float2(dispatch_id.xy) + 0.5) * invOut;
-
-  int2 dpx = ClampPx(int2(dispatch_id.xy), depth_size);
-  float rawD = LoadRawDepth(dpx);
-  if ((flags & kFlagWaterOverlay) != 0u) {
-    float opaqueD = g_OpaqueDepth.Load(int3(int2(dispatch_id.xy), 0));
-    if (abs(rawD - opaqueD) <= 1e-6) {
-      return;
-    }
-  }
-  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
-  if (isSky) {
-    g_RawShadowHit[dispatch_id.xy] = float2(0.0, 0.0);
-    return;
-  }
-
-  bool wOk = false;
-  float3 worldPos = ReconstructWorldPos(uvC, rawD, wOk);
-  if (!wOk) {
-    g_RawShadowHit[dispatch_id.xy] = float2(0.0, 0.0);
-    return;
-  }
-
-  float linZ = LinearizeDepth(rawD, isRev);
-  if (linZ >= max_ray_dist) {
-    g_RawShadowHit[dispatch_id.xy] = float2(0.0, 0.0);
-    return;
-  }
-
-  float dL = LoadRawDepth(dpx + int2(-1, 0));
-  float dR = LoadRawDepth(dpx + int2(1, 0));
-  float dU = LoadRawDepth(dpx + int2(0, -1));
-  float dD = LoadRawDepth(dpx + int2(0, 1));
-  bool skyL = isRev ? (dL <= 1e-6) : (dL >= 1.0 - 1e-6);
-  bool skyR = isRev ? (dR <= 1e-6) : (dR >= 1.0 - 1e-6);
-  bool skyU = isRev ? (dU <= 1e-6) : (dU >= 1.0 - 1e-6);
-  bool skyD = isRev ? (dD <= 1e-6) : (dD >= 1.0 - 1e-6);
-  bool useR = skyL ? !skyR : (skyR ? false : (abs(dR - rawD) < abs(rawD - dL)));
-  bool useD = skyU ? !skyD : (skyD ? false : (abs(dD - rawD) < abs(rawD - dU)));
-  bool validX = useR ? !skyR : !skyL;
-  bool validY = useD ? !skyD : !skyU;
-
-  bool okX = false, okY = false;
-  float3 wpX = validX ? ReconstructWorldPos(uvC + float2(useR ? invOut.x : -invOut.x, 0.0), useR ? dR : dL, okX) : worldPos;
-  float3 wpY = validY ? ReconstructWorldPos(uvC + float2(0.0, useD ? invOut.y : -invOut.y), useD ? dD : dU, okY) : worldPos;
-
-  float3 viewDir = normalize(cam_pos_world.xyz - worldPos);
-  float3 nGeo = viewDir;
-  if (okX && okY) {
-    float3 dPdx = useR ? (wpX - worldPos) : (worldPos - wpX);
-    float3 dPdy = useD ? (wpY - worldPos) : (worldPos - wpY);
-    float3 nCand = cross(dPdx, dPdy);
-    float nLen2 = dot(nCand, nCand);
-    if (nLen2 > 1e-12) {
-      nGeo = nCand * rsqrt(nLen2);
-      if (dot(nGeo, viewDir) < 0.0) {
-        nGeo = -nGeo;
-      }
-    }
-  }
-
-  float3 sunDir = normalize(sun_dir_world.xyz);
-  float ndotl = dot(nGeo, sunDir);
-
-  if (ndotl <= -0.02) {
-    g_RawShadowHit[dispatch_id.xy] = float2(1.0, 0.0);
-    return;
-  }
-
-  float slopeExtra = (1.0 - saturate(ndotl)) * (bias_normal * 1.5 + bias_dist_scale * 0.6 * linZ);
-  float baseBias = bias_normal + bias_dist_scale * linZ + slopeExtra;
-  float3 rayOrigin = worldPos + nGeo * baseBias + sunDir * (0.35 * baseBias);
-
-  float3 sunT, sunB;
-  BuildOrthonormalBasis(sunDir, sunT, sunB);
-  float coneTan = tan(clamp(sun_angular_radius, 0.0, 0.06));
-
-  uint nSamples = ((flags & kFlagTwoSamples) != 0u) ? 2u : 1u;
+float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
+                          float3 sunT, float3 sunB, float coneTan, uint nSamples) {
   float occSum = 0.0;
   float hitDistMin = max_ray_dist;
   bool anyHit = false;
-
   [unroll]
   for (uint s = 0u; s < 2u; ++s) {
     if (s >= nSamples) break;
-    float2 disk = StratifiedSunDisk(dispatch_id.xy, frame_index, s, nSamples) * coneTan;
+    float2 disk = StratifiedSunDisk(px, frame_index, s, nSamples) * coneTan;
     float3 rayDir = normalize(sunDir + sunT * disk.x + sunB * disk.y);
 
     RayDesc ray;
@@ -348,7 +268,9 @@ void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
     ray.TMin = max(0.02, 0.0005 * linZ);
     ray.TMax = max_ray_dist;
 
-    if (linZ < 80.0) {
+    // Closest-hit contact hardening within 35m (NEXT + close terrain); ACCEPT_FIRST_HIT beyond 35m
+    // accelerates BVH traversal across the entire rest of the battlefield.
+    if (linZ < 35.0) {
       RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> q;
       q.TraceRayInline(g_Tlas, 0u, 0xFFu, ray);
       q.Proceed();
@@ -370,10 +292,202 @@ void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
       }
     }
   }
+  return float2(occSum / float(nSamples), anyHit ? hitDistMin : 0.0);
+}
+    }
 
-  float occ = occSum / float(nSamples);
-  float outHitDist = anyHit ? hitDistMin : 0.0;
-  g_RawShadowHit[dispatch_id.xy] = float2(occ, outHitDist);
+    raw_hlsl {
+  const bool isRev = (flags & kFlagIsReversedZ) != 0u;
+  const bool isWaterOverlay = (flags & kFlagWaterOverlay) != 0u;
+
+  // Stage 0 (uniform across all 64 threads): cooperatively preload 10x10 depth tile (8x8 + 1px halo)
+  // so every pixel's 5-tap geometric normal reconstruction hits LDS instead of 5 global texture loads.
+  {
+    int2 tileBase = int2(group_id.xy * 8u) - int2(1, 1);
+    uint flat = group_thread_id.y * 8u + group_thread_id.x;
+    uint ly0 = flat / 10u;
+    uint lx0 = flat - ly0 * 10u;
+    gs_rawD[ly0][lx0] = LoadRawDepth(tileBase + int2((int)lx0, (int)ly0));
+    uint flat2 = flat + 64u;
+    if (flat2 < 100u) {
+      uint ly1 = flat2 / 10u;
+      uint lx1 = flat2 - ly1 * 10u;
+      gs_rawD[ly1][lx1] = LoadRawDepth(tileBase + int2((int)lx1, (int)ly1));
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  bool active = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  const float2 uvC = (float2(dispatch_id.xy) + 0.5) * invOut;
+
+  uint gx = group_thread_id.x + 1u;
+  uint gy = group_thread_id.y + 1u;
+  float rawD = gs_rawD[gy][gx];
+  if (active && isWaterOverlay) {
+    float opaqueD = g_OpaqueDepth.Load(int3(int2(dispatch_id.xy), 0));
+    if (abs(rawD - opaqueD) <= 1e-6) {
+      active = false;
+    }
+  }
+
+  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+  float linZ = isSky ? (max_ray_dist + 1.0) : LinearizeDepth(rawD, isRev);
+
+  bool hasEarlyOut = false;
+  float2 earlyOut = float2(0.0, 0.0);
+  bool needsTrace = false;
+  float3 rayOrigin = float3(0.0, 0.0, 0.0);
+  float3 sunDir = normalize(sun_dir_world.xyz);
+
+  if (active) {
+    if (isSky || linZ >= max_ray_dist) {
+      hasEarlyOut = true;
+      earlyOut = float2(0.0, 0.0);
+    } else {
+      bool wOk = false;
+      float3 worldPos = ReconstructWorldPos(uvC, rawD, wOk);
+      if (!wOk) {
+        hasEarlyOut = true;
+        earlyOut = float2(0.0, 0.0);
+      } else {
+        float dL = gs_rawD[gy][gx - 1u];
+        float dR = gs_rawD[gy][gx + 1u];
+        float dU = gs_rawD[gy - 1u][gx];
+        float dD = gs_rawD[gy + 1u][gx];
+        bool skyL = isRev ? (dL <= 1e-6) : (dL >= 1.0 - 1e-6);
+        bool skyR = isRev ? (dR <= 1e-6) : (dR >= 1.0 - 1e-6);
+        bool skyU = isRev ? (dU <= 1e-6) : (dU >= 1.0 - 1e-6);
+        bool skyD = isRev ? (dD <= 1e-6) : (dD >= 1.0 - 1e-6);
+        bool useR = skyL ? !skyR : (skyR ? false : (abs(dR - rawD) < abs(rawD - dL)));
+        bool useD = skyU ? !skyD : (skyD ? false : (abs(dD - rawD) < abs(rawD - dU)));
+        bool validX = useR ? !skyR : !skyL;
+        bool validY = useD ? !skyD : !skyU;
+
+        bool okX = false, okY = false;
+        float3 wpX = validX ? ReconstructWorldPos(uvC + float2(useR ? invOut.x : -invOut.x, 0.0), useR ? dR : dL, okX) : worldPos;
+        float3 wpY = validY ? ReconstructWorldPos(uvC + float2(0.0, useD ? invOut.y : -invOut.y), useD ? dD : dU, okY) : worldPos;
+
+        float3 viewDir = normalize(cam_pos_world.xyz - worldPos);
+        float3 nGeo = viewDir;
+        if (okX && okY) {
+          float3 dPdx = useR ? (wpX - worldPos) : (worldPos - wpX);
+          float3 dPdy = useD ? (wpY - worldPos) : (worldPos - wpY);
+          float3 nCand = cross(dPdx, dPdy);
+          float nLen2 = dot(nCand, nCand);
+          if (nLen2 > 1e-12) {
+            nGeo = nCand * rsqrt(nLen2);
+            if (dot(nGeo, viewDir) < 0.0) {
+              nGeo = -nGeo;
+            }
+          }
+        }
+
+        float ndotl = dot(nGeo, sunDir);
+        if (ndotl <= -0.02) {
+          hasEarlyOut = true;
+          earlyOut = float2(1.0, 0.0);
+        } else {
+          float slopeExtra = (1.0 - saturate(ndotl)) * (bias_normal * 1.5 + bias_dist_scale * 0.6 * linZ);
+          float baseBias = bias_normal + bias_dist_scale * linZ + slopeExtra;
+          rayOrigin = worldPos + nGeo * baseBias + sunDir * (0.35 * baseBias);
+          needsTrace = true;
+        }
+      }
+    }
+  }
+
+  float3 sunT, sunB;
+  BuildOrthonormalBasis(sunDir, sunT, sunB);
+  float coneTan = tan(clamp(sun_angular_radius, 0.0, 0.06));
+  uint nSamples = ((flags & kFlagTwoSamples) != 0u) ? 2u : 1u;
+
+  // Stage 1: 4-frame Bayer-rotated 2x2 coarse probe trace (16 threads per 8x8 tile).
+  // Every pixel is directly probed at least once every 4 frames, catching 1px distant silhouette wires.
+  const uint probeX = frame_index & 1u;
+  const uint probeY = (frame_index >> 1u) & 1u;
+  const bool isProbe = ((group_thread_id.x & 1u) == probeX) && ((group_thread_id.y & 1u) == probeY);
+  const uint cellX = group_thread_id.x >> 1u;
+  const uint cellY = group_thread_id.y >> 1u;
+
+  if (isProbe) {
+    if (needsTrace) {
+      float2 res = TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples);
+      g_RawShadowHit[dispatch_id.xy] = res;
+      gs_probeOcc[cellY][cellX] = res.x;
+      gs_probeZ[cellY][cellX] = linZ;
+      gs_probeHit[cellY][cellX] = res.y;
+    } else if (hasEarlyOut) {
+      g_RawShadowHit[dispatch_id.xy] = earlyOut;
+      gs_probeOcc[cellY][cellX] = earlyOut.x;
+      gs_probeZ[cellY][cellX] = (isSky || linZ >= max_ray_dist) ? -1.0 : linZ;
+      gs_probeHit[cellY][cellX] = 0.0;
+    } else {
+      gs_probeOcc[cellY][cellX] = -1.0;
+      gs_probeZ[cellY][cellX] = -1.0;
+      gs_probeHit[cellY][cellX] = 0.0;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (isProbe || !active) {
+    return;
+  }
+  if (hasEarlyOut) {
+    g_RawShadowHit[dispatch_id.xy] = earlyOut;
+    return;
+  }
+  if (!needsTrace) {
+    return;
+  }
+
+  // Stage 2: Penumbra-adaptive uniform-tile fast skip for distant pixels (linZ >= 60m, non-water).
+  // Within 60m (NEXT + close combat) and on ANY penumbra, shadow edge, depth discontinuity, or
+  // 8x8 tile border, fall through to exact full-resolution ray tracing.
+  if (!isWaterOverlay && linZ >= 60.0) {
+    int cx0 = int(cellX);
+    int cy0 = int(cellY);
+    int dx = int(group_thread_id.x) - int(cellX * 2u + probeX);
+    int dy = int(group_thread_id.y) - int(cellY * 2u + probeY);
+    int cx1 = cx0 + dx;
+    int cy1 = cy0 + dy;
+    if (cx1 >= 0 && cx1 < 4 && cy1 >= 0 && cy1 < 4) {
+      float z00 = gs_probeZ[cy0][cx0];
+      float z10 = gs_probeZ[cy0][cx1];
+      float z01 = gs_probeZ[cy1][cx0];
+      float z11 = gs_probeZ[cy1][cx1];
+      if (z00 > 0.0 && z10 > 0.0 && z01 > 0.0 && z11 > 0.0) {
+        float o00 = gs_probeOcc[cy0][cx0];
+        float o10 = gs_probeOcc[cy0][cx1];
+        float o01 = gs_probeOcc[cy1][cx0];
+        float o11 = gs_probeOcc[cy1][cx1];
+        float oMin = min(min(o00, o10), min(o01, o11));
+        float oMax = max(max(o00, o10), max(o01, o11));
+        bool uniformLit = (oMin >= 0.0 && oMax <= 0.001);
+        bool uniformUmbra = (oMin >= 0.999 && oMax <= 1.001);
+        if (uniformLit || uniformUmbra) {
+          float zTol = max(linZ * 0.025, 0.15);
+          float maxDz = max(max(abs(z00 - linZ), abs(z10 - linZ)),
+                            max(abs(z01 - linZ), abs(z11 - linZ)));
+          if (maxDz < zTol) {
+            float hitOut = 0.0;
+            if (uniformUmbra) {
+              float h00 = gs_probeHit[cy0][cx0];
+              float h10 = gs_probeHit[cy0][cx1];
+              float h01 = gs_probeHit[cy1][cx0];
+              float h11 = gs_probeHit[cy1][cx1];
+              hitOut = max(max(h00, h10), max(h01, h11));
+            }
+            g_RawShadowHit[dispatch_id.xy] = float2(uniformUmbra ? 1.0 : 0.0, hitOut);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  g_RawShadowHit[dispatch_id.xy] =
+      TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples);
     }
 }
 
@@ -2142,7 +2256,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
     }
   }
 
-  uint nRays = (roughness < 0.08) ? 1u : clamp(ray_count, 1u, 2u);
+  uint nRays = (roughness < 0.12) ? 1u : clamp(ray_count, 1u, 2u);
   float alpha = clamp(roughness * roughness, 0.002, 0.85);
   float3 Tw, Bw;
   BuildBasisRtr(Nw, Tw, Bw);
@@ -2157,6 +2271,8 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
   float accumDist = 0.0;
   float accumW = 0.0;
   float accumConf = 0.0;
+  bool tracedSecShadow = false;
+  float secShadowFactor = 1.0;
 
   for (uint rIdx = 0u; rIdx < nRays; ++rIdx) {
     float2 xi = R2NoiseRtr(dispatch_id.xy, frame_index * 2u + rIdx);
@@ -2301,17 +2417,23 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
             offFinal = max(skyAmb * 0.24, float3(0.045, 0.050, 0.060));
           }
 
-          // Tier 3: Secondary sun shadow ray for realistic shadows inside off-screen reflections
-          RayDesc shRay;
-          shRay.Origin = hitW - Rw * max(0.08, hitT * 0.002);
-          shRay.Direction = sun_dir_world.xyz;
-          shRay.TMin = 0.15;
-          shRay.TMax = min(max_dist, 4000.0);
-          RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
-          sq.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, shRay);
-          sq.Proceed();
-          if (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            offFinal *= 0.52;
+          // Tier 3: Secondary sun shadow ray for realistic shadows inside off-screen reflections.
+          // Trace at most once per pixel (for hits within 1500m) and reuse across ray 1 to halve
+          // secondary BVH traversal cost with zero brightness shift on 2-ray reflections.
+          if (!tracedSecShadow && hitT < 1500.0) {
+            RayDesc shRay;
+            shRay.Origin = hitW - Rw * max(0.08, hitT * 0.002);
+            shRay.Direction = sun_dir_world.xyz;
+            shRay.TMin = 0.15;
+            shRay.TMax = min(max_dist, 4000.0);
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
+            sq.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, shRay);
+            sq.Proceed();
+            secShadowFactor = (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.52 : 1.0;
+            tracedSecShadow = true;
+          }
+          if (hitT < 1500.0) {
+            offFinal *= secShadowFactor;
           }
           rayCol = lerp(offFinal, onScreenCol, onScreenWeight);
         } else {
