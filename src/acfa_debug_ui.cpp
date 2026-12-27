@@ -428,6 +428,17 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << '\n';
   out << "sharpen_halo_limit=" << bridge.sharpen_halo_limit.load(std::memory_order_relaxed) << '\n';
 
+  out << "\n[bloom]\n";
+  out << "bloom_mode=" << bridge.bloom_mode.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_intensity=" << bridge.bloom_intensity.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_threshold=" << bridge.bloom_threshold.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_knee=" << bridge.bloom_knee.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_scatter=" << bridge.bloom_scatter.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_radius=" << bridge.bloom_radius.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_saturation=" << bridge.bloom_saturation.load(std::memory_order_relaxed) << '\n';
+  out << "bloom_use_mission_tint=" << bridge.bloom_use_mission_tint.load(std::memory_order_relaxed)
+      << '\n';
+
   if (!visual_only) {
     out << "\n[ssaa]\n";
     out << "ssaa_filter=" << bridge.ssaa_filter.load(std::memory_order_relaxed) << '\n';
@@ -637,6 +648,21 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << bridge.synth_spec_metallic_sens.load(std::memory_order_relaxed) << '\n';
   out << "synth_spec_cavity_strength="
       << bridge.synth_spec_cavity_strength.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[detail_textures]\n";
+  out << "detail_map_enabled=" << bridge.detail_map_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "detail_normal_strength=" << bridge.detail_normal_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "detail_rough_strength=" << bridge.detail_rough_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "detail_cavity_strength=" << bridge.detail_cavity_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "detail_tile_scale=" << bridge.detail_tile_scale.load(std::memory_order_relaxed) << '\n';
+  out << "detail_max_dist=" << bridge.detail_max_dist.load(std::memory_order_relaxed) << '\n';
+  out << "detail_dist_octave_falloff="
+      << bridge.detail_dist_octave_falloff.load(std::memory_order_relaxed) << '\n';
+  out << "detail_toksvig_strength="
+      << bridge.detail_toksvig_strength.load(std::memory_order_relaxed) << '\n';
   out << "synth_spec_tf1_fusion=" << bridge.synth_spec_tf1_fusion.load(std::memory_order_relaxed)
       << '\n';
   out << "synth_spec_max_gens_per_frame="
@@ -1087,6 +1113,24 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
     } else if (key == "sharpen_split_compare") {
       bridge.sharpen_split_compare.store(0u, std::memory_order_relaxed);
     }
+    // [bloom]
+    else if (key == "bloom_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.bloom_mode);
+    } else if (key == "bloom_intensity") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.bloom_intensity);
+    } else if (key == "bloom_threshold") {
+      ParseAndStoreFloat(val, 0.10f, 4.00f, bridge.bloom_threshold);
+    } else if (key == "bloom_knee") {
+      ParseAndStoreFloat(val, 0.05f, 1.00f, bridge.bloom_knee);
+    } else if (key == "bloom_scatter") {
+      ParseAndStoreFloat(val, 0.25f, 0.92f, bridge.bloom_scatter);
+    } else if (key == "bloom_radius") {
+      ParseAndStoreFloat(val, 0.50f, 2.00f, bridge.bloom_radius);
+    } else if (key == "bloom_saturation") {
+      ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.bloom_saturation);
+    } else if (key == "bloom_use_mission_tint") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.bloom_use_mission_tint);
+    }
     // [smaa]
     else if (key == "smaa_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.smaa_enabled);
@@ -1338,6 +1382,22 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.25f, 3.0f, bridge.synth_normal_neural_strength_scale);
     } else if (key == "synth_normal_neural_pacing") {
       ParseAndStoreUint(val, 0u, 2u, bridge.synth_normal_neural_pacing);
+    } else if (key == "detail_map_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.detail_map_enabled);
+    } else if (key == "detail_normal_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.detail_normal_strength);
+    } else if (key == "detail_rough_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.5f, bridge.detail_rough_strength);
+    } else if (key == "detail_cavity_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.detail_cavity_strength);
+    } else if (key == "detail_tile_scale") {
+      ParseAndStoreFloat(val, 0.25f, 4.0f, bridge.detail_tile_scale);
+    } else if (key == "detail_max_dist") {
+      ParseAndStoreFloat(val, 30.0f, 1200.0f, bridge.detail_max_dist);
+    } else if (key == "detail_dist_octave_falloff") {
+      ParseAndStoreFloat(val, 0.0f, 0.08f, bridge.detail_dist_octave_falloff);
+    } else if (key == "detail_toksvig_strength") {
+      ParseAndStoreFloat(val, 0.0f, 1.5f, bridge.detail_toksvig_strength);
     } else if (key == "synth_normal_neural_opengl_y") {
       ParseAndStoreUint(val, 0u, 1u, bridge.synth_normal_neural_opengl_y);
     }
@@ -1740,6 +1800,23 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                   std::memory_order_relaxed);
   bridge.sharpen_split_compare.store(defaults.sharpen_split_compare.load(std::memory_order_relaxed),
                                      std::memory_order_relaxed);
+  // [bloom]
+  bridge.bloom_mode.store(defaults.bloom_mode.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.bloom_intensity.store(defaults.bloom_intensity.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.bloom_threshold.store(defaults.bloom_threshold.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.bloom_knee.store(defaults.bloom_knee.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.bloom_scatter.store(defaults.bloom_scatter.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.bloom_radius.store(defaults.bloom_radius.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.bloom_saturation.store(defaults.bloom_saturation.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.bloom_use_mission_tint.store(
+      defaults.bloom_use_mission_tint.load(std::memory_order_relaxed), std::memory_order_relaxed);
   // [ssaa] (keep launcher ssaa_mode/ssaa_base_res/calibration intact)
   bridge.ssaa_filter.store(defaults.ssaa_filter.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
@@ -1935,6 +2012,24 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.synth_normal_max_gens_per_frame.store(
       defaults.synth_normal_max_gens_per_frame.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
+  // [detail_textures]
+  bridge.detail_map_enabled.store(defaults.detail_map_enabled.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.detail_normal_strength.store(
+      defaults.detail_normal_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.detail_rough_strength.store(
+      defaults.detail_rough_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.detail_cavity_strength.store(
+      defaults.detail_cavity_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.detail_tile_scale.store(defaults.detail_tile_scale.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.detail_max_dist.store(defaults.detail_max_dist.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.detail_dist_octave_falloff.store(
+      defaults.detail_dist_octave_falloff.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.detail_toksvig_strength.store(
+      defaults.detail_toksvig_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
   bridge.synth_normal_neural_enabled.store(
       defaults.synth_normal_neural_enabled.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
@@ -2864,6 +2959,92 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f), "Sharpen: Active (AMD CAS)");
           } else {
             ImGui::TextDisabled("Sharpen: Off");
+          }
+          ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Bloom (Original / Upgraded HDR)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("bloom");
+          static const char* const kBloomModes[] = {
+              "Original (Vanilla)",
+              "Upgraded (HDR Multi-Octave)",
+          };
+          int bl_mode = static_cast<int>(bridge->bloom_mode.load(std::memory_order_relaxed));
+          bl_mode = std::clamp(bl_mode, 0, 1);
+          if (ImGui::Combo("Mode", &bl_mode, kBloomModes, 2)) {
+            bridge->bloom_mode.store(static_cast<uint32_t>(bl_mode), std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Original (Default): Bit-exact vanilla AC:FA bloom with zero extra GPU passes.\n"
+                "Upgraded: Replaces AC:FA's blocky 160x90 bloom with a 6-mip Karis-weighted\n"
+                "13-tap Downsample + 9-tap Tent Upsample HDR bloom before tonemapping (zero HUD bleed).");
+          }
+          if (bl_mode == 1) {
+            SliderFloatWithRevert("Intensity", bridge->bloom_intensity,
+                                  defs.bloom_intensity.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2f", 0, "Linear HDR bloom additive strength");
+            SliderFloatWithRevert("Threshold", bridge->bloom_threshold,
+                                  defs.bloom_threshold.load(std::memory_order_relaxed), 0.10f,
+                                  4.00f, "%.2f", 0, "Linear HDR luminance threshold for bloom");
+            SliderFloatWithRevert("Soft Knee", bridge->bloom_knee,
+                                  defs.bloom_knee.load(std::memory_order_relaxed), 0.05f, 1.00f,
+                                  "%.2f", 0, "Soft transition curve around threshold");
+            SliderFloatWithRevert("Octave Scatter", bridge->bloom_scatter,
+                                  defs.bloom_scatter.load(std::memory_order_relaxed), 0.25f, 0.92f,
+                                  "%.2f", 0,
+                                  "Energy spread from tight core glow to wide atmospheric halo");
+            SliderFloatWithRevert("Filter Radius", bridge->bloom_radius,
+                                  defs.bloom_radius.load(std::memory_order_relaxed), 0.50f, 2.00f,
+                                  "%.2f", 0, "3x3 tent upsample kernel radius");
+            SliderFloatWithRevert("Saturation", bridge->bloom_saturation,
+                                  defs.bloom_saturation.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2f", 0, "Bloom chroma richness (1.0 = neutral)");
+            bool use_tint =
+                bridge->bloom_use_mission_tint.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Use Mission Bloom Tint (PS c110)", &use_tint)) {
+              bridge->bloom_use_mission_tint.store(use_tint ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (ImGui::IsItemHovered()) {
+              ImGui::SetTooltip(
+                  "Preserves each mission's vanilla bloom color tint (PS c110.rgb)\n"
+                  "and automatically gates bloom off during fades/menus.");
+            }
+            if (ImGui::SmallButton("Reset Bloom Sliders")) {
+              bridge->bloom_intensity.store(defs.bloom_intensity.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->bloom_threshold.store(defs.bloom_threshold.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->bloom_knee.store(defs.bloom_knee.load(std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+              bridge->bloom_scatter.store(defs.bloom_scatter.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+              bridge->bloom_radius.store(defs.bloom_radius.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+              bridge->bloom_saturation.store(defs.bloom_saturation.load(std::memory_order_relaxed),
+                                             std::memory_order_relaxed);
+              bridge->bloom_use_mission_tint.store(
+                  defs.bloom_use_mission_tint.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+            }
+          }
+          const bool bl_applied =
+              bridge->bloom_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const float c110_r = bridge->bloom_vanilla_c110_r.load(std::memory_order_relaxed);
+          const float c110_g = bridge->bloom_vanilla_c110_g.load(std::memory_order_relaxed);
+          const float c110_b = bridge->bloom_vanilla_c110_b.load(std::memory_order_relaxed);
+          if (bl_mode == 0) {
+            ImGui::TextDisabled("Bloom: Original (Vanilla)  |  Mission c110=(%.2f, %.2f, %.2f)",
+                                c110_r, c110_g, c110_b);
+          } else if (bl_applied) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                               "Bloom: Upgraded HDR Active  |  Mission c110=(%.2f, %.2f, %.2f)",
+                               c110_r, c110_g, c110_b);
+          } else {
+            ImGui::TextDisabled("Bloom: Upgraded Standby  |  Mission c110=(%.2f, %.2f, %.2f)",
+                                c110_r, c110_g, c110_b);
           }
           ImGui::PopID();
         }
@@ -5806,6 +5987,53 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         }
         ImGui::EndTabItem();
       }
+      if (ImGui::BeginTabItem("Experimental")) {
+        ImGui::TextColored(
+            ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+            "Experimental features are off by default and under active tuning.");
+        ImGui::Separator();
+
+        if (ImGui::CollapsingHeader("Multi-Scale Detail Textures (Power-of-2 Octaves)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("detail_map_section");
+          bool detail_en = bridge->detail_map_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Multi-Scale Detail Maps", &detail_en)) {
+            bridge->detail_map_enabled.store(detail_en ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Continuous power-of-2 octave micro-detail (normal + roughness + subtle cavity) "
+              "driven by real-world UV footprint. Off by default.");
+          if (!detail_en) {
+            ImGui::BeginDisabled();
+          }
+          SliderFloatWithRevert("Detail Normal Strength", bridge->detail_normal_strength,
+                                defs.detail_normal_strength.load(std::memory_order_relaxed), 0.0f,
+                                2.0f);
+          SliderFloatWithRevert("Detail Roughness Strength", bridge->detail_rough_strength,
+                                defs.detail_rough_strength.load(std::memory_order_relaxed), 0.0f,
+                                1.5f);
+          SliderFloatWithRevert("Detail Micro-Cavity", bridge->detail_cavity_strength,
+                                defs.detail_cavity_strength.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+          SliderFloatWithRevert("Global Tile Scale (m)", bridge->detail_tile_scale,
+                                defs.detail_tile_scale.load(std::memory_order_relaxed), 0.25f,
+                                4.0f);
+          SliderFloatWithRevert("Max Fade Distance (m)", bridge->detail_max_dist,
+                                defs.detail_max_dist.load(std::memory_order_relaxed), 30.0f,
+                                1200.0f, "%.0f m");
+          SliderFloatWithRevert("Distance Octave Step-Down", bridge->detail_dist_octave_falloff,
+                                defs.detail_dist_octave_falloff.load(std::memory_order_relaxed),
+                                0.0f, 0.08f, "%.3f");
+          SliderFloatWithRevert("Anti-Shimmer Toksvig", bridge->detail_toksvig_strength,
+                                defs.detail_toksvig_strength.load(std::memory_order_relaxed), 0.0f,
+                                1.5f);
+          if (!detail_en) {
+            ImGui::EndDisabled();
+          }
+          ImGui::PopID();
+        }
+        ImGui::EndTabItem();
+      }
       ImGui::EndTabBar();
     }
 
@@ -7021,6 +7249,36 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
                                         3.00f, "%.2f");
           changed |= ImGui::SliderFloat("Grazing Angle Fade", &e.normal_grazing_fade, 0.00f, 2.00f,
                                         "%.2f");
+
+          if (bridge->detail_map_enabled.load(std::memory_order_relaxed) != 0u &&
+              ImGui::TreeNode("Experimental: Multi-Scale Detail Override")) {
+            static const char* kDetailArchLabels[] = {
+                "Auto (Biome / Material Heuristic)",
+                "Off (Neutral)",
+                "1: Concrete / Asphalt",
+                "2: Canyon Rock / Cliff",
+                "3: Sand / Dirt / Ash",
+                "4: Snow / Frost",
+                "5: Weathered Painted Steel",
+                "6: Brushed / Bare Metal",
+                "7: Industrial Composite",
+            };
+            int arch_combo =
+                (e.detail_archetype <= 7u) ? static_cast<int>(e.detail_archetype) + 1 : 0;
+            if (ImGui::Combo("Detail Archetype", &arch_combo, kDetailArchLabels,
+                             IM_ARRAYSIZE(kDetailArchLabels))) {
+              e.detail_archetype =
+                  (arch_combo == 0) ? 0xFFu : static_cast<uint8_t>(arch_combo - 1);
+              changed = true;
+            }
+            changed |= ImGui::SliderFloat("Detail Normal Mult", &e.detail_normal_strength, 0.00f,
+                                          3.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Detail Roughness Mult", &e.detail_rough_strength, 0.00f,
+                                          3.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Detail Tile Size (m, 0=Auto)", &e.detail_tile_meters,
+                                          0.00f, 16.00f, "%.2f");
+            ImGui::TreePop();
+          }
 
           bool flip_y = (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagNormalFlipY) != 0u;
           if (ImGui::Checkbox("Invert Normal Y", &flip_y)) {

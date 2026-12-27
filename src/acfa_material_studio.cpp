@@ -205,6 +205,17 @@ bool AcfaMaterialStudioManager::LoadFromPathLocked(const std::filesystem::path& 
       ParseFloatSafe(v, cur.entry.gen_spec_cavity_strength);
     } else if (k == "gen_spec_tf1_fusion") {
       ParseFloatSafe(v, cur.entry.gen_spec_tf1_fusion);
+    } else if (k == "detail_archetype") {
+      uint32_t a = 0xFFu;
+      if (ParseU32Safe(v, a)) {
+        cur.entry.detail_archetype = static_cast<uint8_t>(a <= 7u ? a : 0xFFu);
+      }
+    } else if (k == "detail_normal_strength") {
+      ParseFloatSafe(v, cur.entry.detail_normal_strength);
+    } else if (k == "detail_rough_strength") {
+      ParseFloatSafe(v, cur.entry.detail_rough_strength);
+    } else if (k == "detail_tile_meters") {
+      ParseFloatSafe(v, cur.entry.detail_tile_meters);
     }
   }
   flush_cur();
@@ -259,7 +270,11 @@ bool AcfaMaterialStudioManager::SaveToDisk(std::filesystem::path* out_path) {
     out << "gen_norm_neural_strength_scale=" << e.gen_norm_neural_strength_scale << "\n";
     out << "gen_spec_metallic_sens=" << e.gen_spec_metallic_sens << "\n";
     out << "gen_spec_cavity_strength=" << e.gen_spec_cavity_strength << "\n";
-    out << "gen_spec_tf1_fusion=" << e.gen_spec_tf1_fusion << "\n\n";
+    out << "gen_spec_tf1_fusion=" << e.gen_spec_tf1_fusion << "\n";
+    out << "detail_archetype=" << static_cast<uint32_t>(e.detail_archetype) << "\n";
+    out << "detail_normal_strength=" << e.detail_normal_strength << "\n";
+    out << "detail_rough_strength=" << e.detail_rough_strength << "\n";
+    out << "detail_tile_meters=" << e.detail_tile_meters << "\n\n";
   }
 
   dirty_ = false;

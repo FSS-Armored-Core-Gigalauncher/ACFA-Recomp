@@ -1,0 +1,282 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Multi-Scale Detail Texture Library
+// Single-source Cinder (.cnd) cartridge (2 SM 5.1 Compute Passes):
+//   - DetailMapGen : Synthesizes tileable 512x512 RGBA8_UNORM PBR detail maps
+//                    for 7 surface archetypes (R,G=detail normal XY, B=rough
+//                    delta centered at 0.5, A=micro-cavity centered at 0.5).
+//   - DetailMapMip : Generates attenuated mip pyramid converging cleanly to
+//                    neutral (0.5, 0.5, 0.5, 0.5) to prevent sub-pixel shimmer.
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_detail_gen.gen.hpp
+//     - shaders/bytecode/d3d12_5_1/acfa_detail_{gen,mip}_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
+// ============================================================================
+
+effect AcfaDetailGen
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+uint DetailHashU32(uint x) {
+  x ^= x >> 16u;
+  x *= 0x7FEB352Du;
+  x ^= x >> 15u;
+  x *= 0x846CA68Bu;
+  x ^= x >> 16u;
+  return x;
+}
+
+float DetailHash21(uint2 p, uint seed) {
+  uint h = DetailHashU32(p.x + DetailHashU32(p.y + seed * 1664525u));
+  return float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+}
+
+float2 DetailHash22(uint2 p, uint seed) {
+  uint h0 = DetailHashU32(p.x + DetailHashU32(p.y + seed * 1664525u));
+  uint h1 = DetailHashU32(h0 ^ 0x9E3779B9u);
+  return float2(float(h0 & 0x00FFFFFFu), float(h1 & 0x00FFFFFFu)) * (1.0 / 16777216.0);
+}
+
+// Strictly periodic (tileable modulo period) value noise in [0, 1].
+float TileValueNoise(float2 uv, uint2 period, uint seed) {
+  float2 p = frac(uv) * float2(period);
+  float2 i = floor(p);
+  float2 f = p - i;
+  float2 u = f * f * (3.0 - 2.0 * f);
+
+  uint2 p0 = uint2(i) % period;
+  uint2 p1 = (p0 + uint2(1u, 1u)) % period;
+
+  float a = DetailHash21(uint2(p0.x, p0.y), seed);
+  float b = DetailHash21(uint2(p1.x, p0.y), seed);
+  float c = DetailHash21(uint2(p0.x, p1.y), seed);
+  float d = DetailHash21(uint2(p1.x, p1.y), seed);
+
+  return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+}
+
+// Strictly periodic FBM in [0, 1].
+float TileFbm(float2 uv, uint2 base_period, uint octaves, uint seed) {
+  float sum = 0.0;
+  float amp = 0.5;
+  float norm = 0.0;
+  uint2 per = base_period;
+  [loop]
+  for (uint o = 0u; o < octaves; ++o) {
+    sum += TileValueNoise(uv, per, seed + o * 31u) * amp;
+    norm += amp;
+    per *= 2u;
+    amp *= 0.5;
+  }
+  return sum / max(norm, 1e-4);
+}
+
+// Strictly periodic cellular Worley F1 and (F2 - F1) edge distance.
+float2 TileWorley(float2 uv, uint2 period, uint seed) {
+  float2 p = frac(uv) * float2(period);
+  uint2 cell = uint2(floor(p)) % period;
+  float2 frac_p = p - floor(p);
+
+  float f1 = 8.0;
+  float f2 = 8.0;
+
+  [unroll]
+  for (uint oy = 0u; oy < 3u; ++oy) {
+    [unroll]
+    for (uint ox = 0u; ox < 3u; ++ox) {
+      uint2 wnb = (cell + period + uint2(ox, oy) - uint2(1u, 1u)) % period;
+      float2 jitter = DetailHash22(wnb, seed);
+      float2 diff = float2(float(ox) - 1.0, float(oy) - 1.0) + jitter - frac_p;
+      float dist = length(diff);
+      if (dist < f1) {
+        f2 = f1;
+        f1 = dist;
+      } else if (dist < f2) {
+        f2 = dist;
+      }
+    }
+  }
+  return float2(f1, f2 - f1);
+}
+
+// Evaluates zero-centered (height, rough_delta, cavity_delta) for archetype 1..7.
+float3 EvalDetailArchetype(float2 uv, uint archetype) {
+  float h = 0.0;
+  float r_delta = 0.0;
+  float cav = 0.0;
+
+  [branch]
+  if (archetype == 1u) {
+    // 1: Concrete / Asphalt — porous aggregate + subtle hairline cracks
+    float macro_n = TileFbm(uv, uint2(8u, 8u), 4u, 11u) - 0.5;
+    float fine_grit = TileFbm(uv, uint2(32u, 32u), 3u, 37u) - 0.5;
+    float2 cell = TileWorley(uv, uint2(6u, 6u), 73u);
+    float crack = 1.0 - smoothstep(0.012, 0.055, cell.y);
+    float pores = smoothstep(0.76, 0.94, TileValueNoise(uv, uint2(64u, 64u), 97u));
+    h = macro_n * 0.45 + fine_grit * 0.55 - crack * 0.38 - pores * 0.25;
+    r_delta = fine_grit * 0.35 + crack * 0.25 + pores * 0.18;
+    cav = macro_n * 0.18 - crack * 0.42 - pores * 0.22;
+  } else if (archetype == 2u) {
+    // 2: Canyon Rock / Cliff — layered strata + fractured pitting
+    float warp = (TileFbm(uv, uint2(4u, 4u), 3u, 101u) - 0.5) * 0.14;
+    float strata = sin((uv.y * 6.0 + warp) * 6.2831853) * 0.5;
+    float ridged = 1.0 - abs(TileFbm(uv, uint2(8u, 8u), 4u, 131u) * 2.0 - 1.0);
+    float2 cell = TileWorley(uv, uint2(8u, 8u), 157u);
+    float fissure = 1.0 - smoothstep(0.02, 0.09, cell.y);
+    float grit = TileFbm(uv, uint2(32u, 32u), 3u, 191u) - 0.5;
+    h = strata * 0.28 + (ridged - 0.5) * 0.65 + grit * 0.35 - fissure * 0.45;
+    r_delta = (0.5 - ridged) * 0.25 + fissure * 0.30 + grit * 0.25;
+    cav = strata * 0.12 + (ridged - 0.5) * 0.25 - fissure * 0.45;
+  } else if (archetype == 3u) {
+    // 3: Sand / Dirt / Ash — wind ripples + fine mineral grain
+    float warp = (TileFbm(uv, uint2(4u, 4u), 3u, 211u) - 0.5) * 0.18;
+    float ripple = sin((uv.y * 10.0 + uv.x * 2.0 + warp) * 6.2831853);
+    float asym_ripple = ripple * 0.5 + 0.15 * sin((uv.y * 20.0 + uv.x * 4.0 + warp * 2.0) * 6.2831853);
+    float grain = TileFbm(uv, uint2(48u, 48u), 3u, 241u) - 0.5;
+    float pebbles = smoothstep(0.72, 0.90, TileValueNoise(uv, uint2(32u, 32u), 271u)) - 0.12;
+    h = asym_ripple * 0.38 + grain * 0.45 + pebbles * 0.30;
+    r_delta = grain * 0.32 - asym_ripple * 0.12;
+    cav = asym_ripple * 0.14 + grain * 0.16;
+  } else if (archetype == 4u) {
+    // 4: Snow / Frost — soft wind-sculpted crust + fine crystalline sparkle
+    float drift = TileFbm(uv, uint2(6u, 6u), 4u, 307u) - 0.5;
+    float crust = TileFbm(uv, uint2(24u, 24u), 3u, 337u) - 0.5;
+    float sparkle = smoothstep(0.84, 0.98, TileValueNoise(uv, uint2(96u, 96u), 367u));
+    h = drift * 0.40 + crust * 0.30 + sparkle * 0.18;
+    r_delta = crust * 0.22 - sparkle * 0.45;
+    cav = drift * 0.12 + sparkle * 0.15;
+  } else if (archetype == 5u) {
+    // 5: Weathered Painted Steel — subtle orange-peel coat + micro-scratches
+    float peel = TileFbm(uv, uint2(24u, 24u), 3u, 401u) - 0.5;
+    float blotch = TileFbm(uv, uint2(6u, 6u), 3u, 431u) - 0.5;
+    float scratch_h = smoothstep(0.83, 0.96, TileValueNoise(uv, uint2(8u, 96u), 461u));
+    float scratch_v = smoothstep(0.85, 0.97, TileValueNoise(uv, uint2(96u, 8u), 491u));
+    float scratches = max(scratch_h, scratch_v * 0.8);
+    h = peel * 0.28 + blotch * 0.18 - scratches * 0.30;
+    r_delta = blotch * 0.38 + peel * 0.16 - scratches * 0.35;
+    cav = blotch * 0.14 - scratches * 0.18;
+  } else if (archetype == 6u) {
+    // 6: Brushed / Bare Metal — directional anisotropic brushed streaks + rolling marks
+    float streak_lo = TileFbm(uv, uint2(4u, 48u), 3u, 521u) - 0.5;
+    float streak_hi = TileFbm(uv, uint2(8u, 96u), 2u, 557u) - 0.5;
+    float cross_wear = TileFbm(uv, uint2(12u, 12u), 3u, 587u) - 0.5;
+    h = streak_lo * 0.38 + streak_hi * 0.34 + cross_wear * 0.14;
+    r_delta = streak_lo * 0.36 + cross_wear * 0.28;
+    cav = streak_hi * 0.18 + cross_wear * 0.12;
+  } else if (archetype == 7u) {
+    // 7: Industrial Composite / Mechanical Micro-Weave
+    float2 g = frac(uv * 32.0) - 0.5;
+    float weave_x = cos(uv.x * 64.0 * 6.2831853) * 0.5;
+    float weave_y = cos(uv.y * 64.0 * 6.2831853) * 0.5;
+    float checker = ((uint(floor(uv.x * 32.0)) + uint(floor(uv.y * 32.0))) & 1u) != 0u ? 1.0 : -1.0;
+    float weave = lerp(weave_x, weave_y, checker * 0.5 + 0.5) * 0.35;
+    float dimple = 1.0 - smoothstep(0.18, 0.42, length(g));
+    float wear = TileFbm(uv, uint2(8u, 8u), 3u, 617u) - 0.5;
+    h = weave + (dimple - 0.25) * 0.22 + wear * 0.18;
+    r_delta = wear * 0.30 - weave * 0.22;
+    cav = weave * 0.22 + (dimple - 0.25) * 0.20;
+  }
+
+  return float3(h, r_delta, cav);
+}
+}
+
+cbuffer DetailGenConstants layout(cbuffer16) {
+    width        : u32;
+    height       : u32;
+    archetype    : u32;
+    slope_scale  : f32;
+}
+
+cbuffer DetailMipConstants layout(cbuffer16) {
+    src_w        : u32;
+    src_h        : u32;
+    dst_w        : u32;
+    dst_h        : u32;
+    neutral_pull : f32;
+    pad0         : f32;
+    pad1         : f32;
+    pad2         : f32;
+}
+
+resources {
+    import g_DetailOut : Tex2D<RGBA8_UNORM> state(UAV, restore: SRV, allow_uav);
+    import g_MipSrc    : Tex2D<RGBA8_UNORM> state(SRV, restore: SRV);
+    import g_MipDst    : Tex2D<RGBA8_UNORM> state(UAV, restore: SRV, allow_uav);
+}
+
+// ============================================================================
+// Pass 1: Synthesize Tileable Mip-0 PBR Detail Map
+// ============================================================================
+pass DetailMapGen : compute(8, 8, 1) {
+    cbuf(DetailGenConstants);
+    writes(g_DetailOut);
+    dispatch(ceil_div(width, 8), ceil_div(height, 8), 1);
+    ipc_slot("acfa_detail_gen_cs");
+    bytecode_sym("kAcfaDetailGenCS");
+    bytecode_file("acfa_detail_gen_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= width || dispatch_id.y >= height) {
+    return;
+  }
+
+  float2 inv_size = 1.0 / float2(float(width), float(height));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
+
+  float3 center = EvalDetailArchetype(uv, archetype);
+
+  // Wrapped central finite differences for exact seamless gradients.
+  float2 du = float2(inv_size.x, 0.0);
+  float2 dv = float2(0.0, inv_size.y);
+  float hx_p = EvalDetailArchetype(frac(uv + du), archetype).x;
+  float hx_m = EvalDetailArchetype(frac(uv - du + 1.0), archetype).x;
+  float hy_p = EvalDetailArchetype(frac(uv + dv), archetype).x;
+  float hy_m = EvalDetailArchetype(frac(uv - dv + 1.0), archetype).x;
+
+  float gx = (hx_p - hx_m) * slope_scale;
+  float gy = (hy_p - hy_m) * slope_scale;
+  float3 n = normalize(float3(-gx, -gy, 1.0));
+
+  float2 enc_n = saturate(n.xy * 0.5 + 0.5);
+  float enc_r = saturate(0.5 + center.y * 0.5);
+  float enc_c = saturate(0.5 + center.z * 0.5);
+
+  g_DetailOut[dispatch_id.xy] = float4(enc_n.x, enc_n.y, enc_r, enc_c);
+    }
+}
+
+// ============================================================================
+// Pass 2: Attenuated 2x2 Mip Downsample (Converges Cleanly to Neutral 0.5)
+// ============================================================================
+pass DetailMapMip : compute(8, 8, 1) {
+    cbuf(DetailMipConstants);
+    reads(g_MipSrc);
+    writes(g_MipDst);
+    dispatch(ceil_div(dst_w, 8), ceil_div(dst_h, 8), 1);
+    ipc_slot("acfa_detail_mip_cs");
+    bytecode_sym("kAcfaDetailMipCS");
+    bytecode_file("acfa_detail_mip_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_w || dispatch_id.y >= dst_h) {
+    return;
+  }
+
+  uint2 base = dispatch_id.xy * 2u;
+  uint2 p00 = uint2(min(base.x, src_w - 1u), min(base.y, src_h - 1u));
+  uint2 p10 = uint2(min(base.x + 1u, src_w - 1u), min(base.y, src_h - 1u));
+  uint2 p01 = uint2(min(base.x, src_w - 1u), min(base.y + 1u, src_h - 1u));
+  uint2 p11 = uint2(min(base.x + 1u, src_w - 1u), min(base.y + 1u, src_h - 1u));
+
+  float4 s00 = g_MipSrc.Load(int3(p00, 0));
+  float4 s10 = g_MipSrc.Load(int3(p10, 0));
+  float4 s01 = g_MipSrc.Load(int3(p01, 0));
+  float4 s11 = g_MipSrc.Load(int3(p11, 0));
+
+  float4 avg = 0.25 * (s00 + s10 + s01 + s11);
+  // Gently converge coarse mips toward neutral (0.5) so distant surfaces have zero bias/shimmer.
+  avg = lerp(avg, float4(0.5, 0.5, 0.5, 0.5), saturate(neutral_pull));
+  g_MipDst[dispatch_id.xy] = saturate(avg);
+    }
+}

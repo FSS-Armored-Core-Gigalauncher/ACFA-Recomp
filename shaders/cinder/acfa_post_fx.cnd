@@ -1,12 +1,15 @@
 // ============================================================================
-// Armored Core: For Answer (AC:FA) — Display-Referred Post-FX Cartridge
-// Single-source Cinder (.cnd) cartridge for Image Grade + Sharpen:
-//   Passes: ImageGrade, ImageGradeInPlace, SharpenCas, SharpenIntelligent
+// Armored Core: For Answer (AC:FA) — Post-FX Cartridge (HDR Bloom + Image Grade + Sharpen)
+// Single-source Cinder (.cnd) cartridge for:
+//   - Display-Referred: ImageGrade, ImageGradeInPlace, SharpenCas, SharpenIntelligent
+//   - Linear HDR Pre-Tonemap: BloomPrefilter, BloomDownsample, BloomUpsample,
+//                             BloomComposite, BloomCompositeInPlace
 //   Generates:
 //     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_post_fx.gen.hpp
-//       (AcfaImageGradeConstants 64B + AcfaSharpenConstants 32B + static_asserts + IPC slots)
+//       (AcfaImageGradeConstants 64B + AcfaSharpenConstants 32B + AcfaBloomConstants 64B)
 //     - shaders/bytecode/d3d12_5_1/acfa_image_grade{_inplace}_cs.h
 //     - shaders/bytecode/d3d12_5_1/acfa_sharpen_{cas,intelligent}_cs.h
+//     - shaders/bytecode/d3d12_5_1/acfa_bloom_{prefilter,downsample,upsample,composite,composite_inplace}_cs.h
 //   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 5.1
 // ============================================================================
 
@@ -33,6 +36,14 @@ float3 SafeColor(float3 c) {
   if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
   if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
   return saturate(c);
+}
+
+float3 SafeHdr(float3 c) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return max(c, float3(0.0, 0.0, 0.0));
 }
 
 float Luma709(float3 c) {
@@ -82,9 +93,25 @@ cbuffer AcfaSharpenConstants layout(cbuffer16) {
     pad0         : f32;
 }
 
+cbuffer AcfaBloomConstants layout(cbuffer16) {
+    dst_size   : u32x2;
+    src_size   : u32x2;
+    inv_src    : f32x2;
+    threshold  : f32;
+    knee       : f32;
+    scatter    : f32;
+    radius     : f32;
+    saturation : f32;
+    flags      : u32;
+    tint_scale : f32x4;
+}
+
 resources {
-    import g_Input  : Tex2D<RGBA16F, Color<SRGB>> state(SRV, restore: SRV);
-    import g_Output : Tex2D<RGBA16F, Color<SRGB>> state(UAV, restore: SRV, allow_uav);
+    import g_Input     : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
+    import g_Output    : Tex2D<RGBA16F, Color<SRGB>>      state(UAV, restore: SRV, allow_uav);
+    import g_BloomSrc0 : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_BloomSrc1 : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_BloomOut  : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
 }
 
 // ============================================================================
@@ -450,7 +477,245 @@ void PreloadTile(uint3 gid, uint3 gtid) {
     }
 }
 
+// ============================================================================
+// Pass 5: Upgraded HDR Bloom Prefilter + First Downsample (13-Tap Karis Average)
+//   Full-res Linear HDR (0x10CA8000) -> Mip 0 (W/2 x H/2 R11G11B10F)
+//   Quadratic soft-knee threshold + saturation + per-quad Karis firefly suppression
+// ============================================================================
+pass BloomPrefilter : compute(8, 8, 1) {
+    cbuf(AcfaBloomConstants);
+    reads(g_BloomSrc0);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_bloom_prefilter_cs");
+    bytecode_sym("kAcfaBloomPrefilterCS");
+    bytecode_file("acfa_bloom_prefilter_cs.h");
+
+    preamble_hlsl {
+float3 SamplePrefilterTap(float2 uv, bool swapRb, float maxPeak) {
+  float3 c = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb);
+  if (swapRb) {
+    c = c.bgr;
+  }
+  // Soft highlight ceiling prevents single-pixel 7e3/specular spikes from exploding wide mips.
+  float peak = max(c.r, max(c.g, c.b));
+  if (peak > maxPeak) {
+    float comp = maxPeak + (peak - maxPeak) / (1.0 + (peak - maxPeak) * 0.25);
+    c *= (comp / peak);
+  }
+  float br = max(c.r, max(c.g, c.b));
+  float k = max(threshold * knee, 1e-4);
+  float soft = clamp(br - threshold + k, 0.0, 2.0 * k);
+  soft = (soft * soft) / (4.0 * k + 1e-5);
+  float contrib = max(soft, br - threshold) / max(br, 1e-4);
+  c *= max(contrib, 0.0);
+  float luma = Luma709(c);
+  c = max(lerp(luma.xxx, c, saturation), float3(0.0, 0.0, 0.0));
+  return c;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) / float2(max(dst_size, uint2(1u, 1u)));
+  const float dx = inv_src.x;
+  const float dy = inv_src.y;
+  const bool swapRb = (flags & 1u) != 0u;
+  const bool useKaris = (flags & 2u) != 0u;
+  const float maxPeak = max(tint_scale.w, 4.0);
+
+  // CoD:AW / Jimenez 13-tap overlapping filter kernel
+  float3 a = SamplePrefilterTap(uv + float2(-2.0 * dx, -2.0 * dy), swapRb, maxPeak);
+  float3 b = SamplePrefilterTap(uv + float2( 0.0,      -2.0 * dy), swapRb, maxPeak);
+  float3 c = SamplePrefilterTap(uv + float2( 2.0 * dx, -2.0 * dy), swapRb, maxPeak);
+  float3 d = SamplePrefilterTap(uv + float2(-2.0 * dx,  0.0     ), swapRb, maxPeak);
+  float3 e = SamplePrefilterTap(uv,                                swapRb, maxPeak);
+  float3 f = SamplePrefilterTap(uv + float2( 2.0 * dx,  0.0     ), swapRb, maxPeak);
+  float3 g = SamplePrefilterTap(uv + float2(-2.0 * dx,  2.0 * dy), swapRb, maxPeak);
+  float3 h = SamplePrefilterTap(uv + float2( 0.0,       2.0 * dy), swapRb, maxPeak);
+  float3 i = SamplePrefilterTap(uv + float2( 2.0 * dx,  2.0 * dy), swapRb, maxPeak);
+  float3 j = SamplePrefilterTap(uv + float2(-1.0 * dx, -1.0 * dy), swapRb, maxPeak);
+  float3 k = SamplePrefilterTap(uv + float2( 1.0 * dx, -1.0 * dy), swapRb, maxPeak);
+  float3 l = SamplePrefilterTap(uv + float2(-1.0 * dx,  1.0 * dy), swapRb, maxPeak);
+  float3 m = SamplePrefilterTap(uv + float2( 1.0 * dx,  1.0 * dy), swapRb, maxPeak);
+
+  float3 g0 = (j + k + l + m) * 0.25;
+  float3 g1 = (a + b + d + e) * 0.25;
+  float3 g2 = (b + c + e + f) * 0.25;
+  float3 g3 = (d + e + g + h) * 0.25;
+  float3 g4 = (e + f + h + i) * 0.25;
+
+  float3 res;
+  if (useKaris) {
+    float w0 = 0.500 / (1.0 + Luma709(g0));
+    float w1 = 0.125 / (1.0 + Luma709(g1));
+    float w2 = 0.125 / (1.0 + Luma709(g2));
+    float w3 = 0.125 / (1.0 + Luma709(g3));
+    float w4 = 0.125 / (1.0 + Luma709(g4));
+    float wSum = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+    res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wSum;
+  } else {
+    res = g0 * 0.500 + (g1 + g2 + g3 + g4) * 0.125;
+  }
+
+  g_BloomOut[dispatch_id.xy] = float4(SafeHdr(res), 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 6: Upgraded HDR Bloom Downsample (Jimenez 13-Tap, Mip i-1 -> Mip i)
+// ============================================================================
+pass BloomDownsample : compute(8, 8, 1) {
+    cbuf(AcfaBloomConstants);
+    reads(g_BloomSrc0);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 32), 1);
+    ipc_slot("acfa_bloom_downsample_cs");
+    bytecode_sym("kAcfaBloomDownsampleCS");
+    bytecode_file("acfa_bloom_downsample_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) / float2(max(dst_size, uint2(1u, 1u)));
+  const float dx = inv_src.x;
+  const float dy = inv_src.y;
+
+  float3 a = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-2.0 * dx, -2.0 * dy), 0.0).rgb;
+  float3 b = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 0.0,      -2.0 * dy), 0.0).rgb;
+  float3 c = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 2.0 * dx, -2.0 * dy), 0.0).rgb;
+  float3 d = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-2.0 * dx,  0.0     ), 0.0).rgb;
+  float3 e = g_BloomSrc0.SampleLevel(sLinearClamp, uv,                                0.0).rgb;
+  float3 f = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 2.0 * dx,  0.0     ), 0.0).rgb;
+  float3 g = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-2.0 * dx,  2.0 * dy), 0.0).rgb;
+  float3 h = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 0.0,       2.0 * dy), 0.0).rgb;
+  float3 i = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 2.0 * dx,  2.0 * dy), 0.0).rgb;
+  float3 j = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-1.0 * dx, -1.0 * dy), 0.0).rgb;
+  float3 k = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 1.0 * dx, -1.0 * dy), 0.0).rgb;
+  float3 l = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-1.0 * dx,  1.0 * dy), 0.0).rgb;
+  float3 m = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( 1.0 * dx,  1.0 * dy), 0.0).rgb;
+
+  float3 res = e * 0.125;
+  res += (a + c + g + i) * 0.03125;
+  res += (b + d + f + h) * 0.0625;
+  res += (j + k + l + m) * 0.125;
+
+  g_BloomOut[dispatch_id.xy] = float4(SafeHdr(res), 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 7: Upgraded HDR Bloom Progressive Upsample (9-Tap 3x3 Tent + Scatter)
+//   t0 = coarser mip (i+1), t1 = current downsample mip (i), u0 = upsample mip (i)
+// ============================================================================
+pass BloomUpsample : compute(8, 8, 1) {
+    cbuf(AcfaBloomConstants);
+    reads(g_BloomSrc0, g_BloomSrc1);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_bloom_upsample_cs");
+    bytecode_sym("kAcfaBloomUpsampleCS");
+    bytecode_file("acfa_bloom_upsample_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) / float2(max(dst_size, uint2(1u, 1u)));
+  const float dx = inv_src.x * radius;
+  const float dy = inv_src.y * radius;
+
+  float3 a = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-dx, -dy), 0.0).rgb;
+  float3 b = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(0.0, -dy), 0.0).rgb;
+  float3 c = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( dx, -dy), 0.0).rgb;
+  float3 d = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-dx, 0.0), 0.0).rgb;
+  float3 e = g_BloomSrc0.SampleLevel(sLinearClamp, uv,                    0.0).rgb;
+  float3 f = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( dx, 0.0), 0.0).rgb;
+  float3 g = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(-dx,  dy), 0.0).rgb;
+  float3 h = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2(0.0,  dy), 0.0).rgb;
+  float3 i = g_BloomSrc0.SampleLevel(sLinearClamp, uv + float2( dx,  dy), 0.0).rgb;
+
+  float3 upTent = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+  float3 currDown = g_BloomSrc1.Load(int3(int2(dispatch_id.xy), 0)).rgb;
+  float3 res = lerp(SafeHdr(currDown), SafeHdr(upTent), saturate(scatter));
+
+  g_BloomOut[dispatch_id.xy] = float4(SafeHdr(res), 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 8: Upgraded HDR Bloom Composite (SRV Copy -> Full-Res Linear HDR Scene)
+//   t0 = bloom_up_tex_[0] (W/2 x H/2), t1 = full-res scene copy, u0 = 0x10CA8000
+// ============================================================================
+pass BloomComposite : compute(8, 8, 1) {
+    cbuf(AcfaBloomConstants);
+    reads(g_BloomSrc0, g_BloomSrc1);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_bloom_composite_cs");
+    bytecode_sym("kAcfaBloomCompositeCS");
+    bytecode_file("acfa_bloom_composite_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) / float2(max(dst_size, uint2(1u, 1u)));
+  const bool swapRb = (flags & 1u) != 0u;
+
+  float4 src = g_BloomSrc1.Load(int3(px, 0));
+  float3 bloom = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb) * tint_scale.xyz;
+  if (swapRb) {
+    bloom = bloom.bgr;
+  }
+  g_BloomOut[px] = float4(SafeHdr(src.rgb) + bloom, src.a);
+    }
+}
+
+// ============================================================================
+// Pass 9: Upgraded HDR Bloom Composite In-Place (Typed UAV RMW on 0x10CA8000)
+//   t0 = bloom_up_tex_[0] (W/2 x H/2), u0 = 0x10CA8000 (RMW)
+// ============================================================================
+pass BloomCompositeInPlace : compute(8, 8, 1) {
+    cbuf(AcfaBloomConstants);
+    reads(g_BloomSrc0);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_bloom_composite_inplace_cs");
+    bytecode_sym("kAcfaBloomCompositeInPlaceCS");
+    bytecode_file("acfa_bloom_composite_inplace_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) / float2(max(dst_size, uint2(1u, 1u)));
+  const bool swapRb = (flags & 1u) != 0u;
+
+  float4 src = g_BloomOut[px];
+  float3 bloom = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb) * tint_scale.xyz;
+  if (swapRb) {
+    bloom = bloom.bgr;
+  }
+  g_BloomOut[px] = float4(SafeHdr(src.rgb) + bloom, src.a);
+    }
+}
+
 schedule Main {
+    run BloomPrefilter;
+    run BloomDownsample;
+    run BloomUpsample;
+    run BloomComposite;
     run ImageGrade;
     run SharpenIntelligent;
 }
