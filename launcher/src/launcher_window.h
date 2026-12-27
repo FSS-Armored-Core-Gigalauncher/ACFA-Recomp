@@ -166,6 +166,7 @@ class LauncherWindow {
   HWND check_pcss_ = nullptr;
   HWND check_volfog_ = nullptr;
   HWND check_added_pointlights_ = nullptr;
+  HWND check_improved_planar_refl_ = nullptr;
   HWND tooltip_hwnd_ = nullptr;
 
   HWND btn_compile_shaders_ = nullptr;
@@ -184,6 +185,7 @@ class LauncherWindow {
   bool pcss_checked_ = false;
   bool volfog_checked_ = false;
   bool added_pointlights_checked_ = true;
+  bool improved_planar_refl_checked_ = true;
 
   // State
   ResolvedPaths paths_;

@@ -19,9 +19,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -237,8 +239,25 @@ bool CaptureTemporalStrip(HWND hwnd, const std::filesystem::path& strip_path, in
   int valid_pairs = 0;
 
   constexpr UINT kPwFlags = 0x00000001u | 0x00000002u;
+  AcfaFoundationBridge* bridge = GetBridge();
+  uint64_t last_gpu_frame = bridge ? bridge->frame_index.load(std::memory_order_relaxed) : 0;
   for (int fi = 0; fi < kFrames; ++fi) {
-    if (fi > 0) Sleep(20);
+    if (fi > 0) {
+      if (bridge) {
+        // Sync to an actual GPU frame_index advance instead of blind Sleep(20), capped at 60ms.
+        const auto wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+        while (std::chrono::steady_clock::now() < wait_end) {
+          const uint64_t cur_f = bridge->frame_index.load(std::memory_order_relaxed);
+          if (cur_f != last_gpu_frame) {
+            last_gpu_frame = cur_f;
+            break;
+          }
+          Sleep(2);
+        }
+      } else {
+        Sleep(20);
+      }
+    }
     BOOL ok = PrintWindow(hwnd, mem_dc, kPwFlags);
     if (!ok) ok = BitBlt(mem_dc, 0, 0, w, h, wnd_dc, 0, 0, SRCCOPY);
     if (!ok) continue;
@@ -592,17 +611,26 @@ struct WorkbenchState {
       {"vsm_static_cache_enabled", &AcfaFoundationBridge::vsm_static_cache_enabled, "VSM cache static shadow pages across frames"},
       {"vsm_debug_page_grid", &AcfaFoundationBridge::vsm_debug_page_grid, "VSM draw page borders in Debug View 35"},
       {"planar_reflection_half_res", &AcfaFoundationBridge::planar_reflection_half_res, "640x360 half-res planar water reflection"},
+      {"planar_reflect_all_mappieces", &AcfaFoundationBridge::planar_reflect_all_mappieces, "Reflect all MapPieces, Buildings, Objects & Enemies in planar water"},
       {"perf_show_mini_hud", &AcfaFoundationBridge::perf_show_mini_hud, "Corner mini perf HUD"},
       {"request_frame_dump", &AcfaFoundationBridge::request_frame_dump, "Trigger 1-frame dump to out/acfa_frame_dump.txt"},
       {"terrain_tess_enabled", &AcfaFoundationBridge::terrain_tess_enabled, "Hardware landscape tessellation enable"},
       {"terrain_tess_wireframe", &AcfaFoundationBridge::terrain_tess_wireframe, "Wireframe overlay on tessellated terrain"},
       {"terrain_tess_shadow_subdiv", &AcfaFoundationBridge::terrain_tess_shadow_subdiv, "2x Phong shadow caster alignment for terrain"},
       {"rtao_half_res", &AcfaFoundationBridge::rtao_half_res, "Half-res DXR 1.1 RTAO with bilateral upsample"},
+      {"refl_half_res", &AcfaFoundationBridge::refl_half_res, "Half-res reflections with bilateral upsample"},
+      {"water_tess_enabled", &AcfaFoundationBridge::water_tess_enabled, "Dynamic 3D Gerstner ocean water tessellation"},
   };
 
   std::vector<IntBind> ints = {
       {"ao_backend_mode", &AcfaFoundationBridge::ao_backend_mode, 0, 1,
        "0=Bitmask GTAO, 1=DXR 1.1 RTAO (AC:FA Dual-Band)"},
+      {"refl_backend_mode", &AcfaFoundationBridge::refl_backend_mode, 0, 2,
+       "0=Off, 1=Stochastic Hi-Z SSR (Raster), 2=DXR 1.1 Inline RTR"},
+      {"refl_steps", &AcfaFoundationBridge::refl_steps, 16, 96,
+       "Stochastic Hi-Z SSR march steps"},
+      {"refl_rays", &AcfaFoundationBridge::refl_rays, 1, 2,
+       "Stochastic GGX VNDF rays/px (1 or 2)"},
       {"rtao_samples", &AcfaFoundationBridge::rtao_samples, 2, 8,
        "DXR 1.1 RTAO ray samples per pixel (2=Fast, 4=Balanced, 8=Ultra)"},
       {"debug_view", &AcfaFoundationBridge::debug_view, 0,
@@ -626,6 +654,8 @@ struct WorkbenchState {
        "0=Final,1=CsmCov,2=Raw3dVis,3=DepthOcc,4=SSOnly,5=WorldGrid"},
       {"synth_spec_mode", &AcfaFoundationBridge::synth_spec_mode, 0, 2,
        "0=Off (Vanilla),1=GGX Neural (World),2=GGX Neural (All)"},
+      {"water_aniso_mode", &AcfaFoundationBridge::water_aniso_mode, 0, 4,
+       "Ocean water normal map AF: 0=1x,1=2x,2=4x,3=8x,4=16x"},
   };
 
   std::vector<FloatBind> floats = {
@@ -646,6 +676,22 @@ struct WorkbenchState {
       {"rtao_bias_normal", &AcfaFoundationBridge::rtao_bias_normal, 0.01f, 0.50f, "RTAO normal bias (m)"},
       {"rtao_bias_dist_scale", &AcfaFoundationBridge::rtao_bias_dist_scale, 0.0f, 0.01f, "RTAO distance bias scale"},
       {"rtao_temporal_alpha", &AcfaFoundationBridge::rtao_temporal_alpha, 0.04f, 0.50f, "RTAO temporal alpha floor"},
+      {"refl_strength", &AcfaFoundationBridge::refl_strength, 0.0f, 2.5f, "Reflections intensity"},
+      {"refl_max_roughness", &AcfaFoundationBridge::refl_max_roughness, 0.10f, 0.90f, "Reflections max roughness cutoff"},
+      {"refl_fresnel_boost", &AcfaFoundationBridge::refl_fresnel_boost, 0.10f, 3.0f, "Reflections Fresnel boost"},
+      {"refl_max_brightness", &AcfaFoundationBridge::refl_max_brightness, 0.25f, 12.0f, "Reflections HDR cap"},
+      {"refl_max_dist", &AcfaFoundationBridge::refl_max_dist, 50.0f, 5000.0f, "Reflections max ray distance (m)"},
+      {"refl_thickness", &AcfaFoundationBridge::refl_thickness, 0.10f, 3.0f, "SSR thickness (m)"},
+      {"refl_temporal_alpha", &AcfaFoundationBridge::refl_temporal_alpha, 0.04f, 0.40f, "Reflections temporal alpha"},
+      {"water_wave_height", &AcfaFoundationBridge::water_wave_height, 0.0f, 1.5f, "3D Gerstner ocean wave height (m)"},
+      {"water_normal_strength", &AcfaFoundationBridge::water_normal_strength, 0.0f, 2.5f, "Ocean water surface distortion & wave normal strength"},
+      {"water_normal_mip_bias", &AcfaFoundationBridge::water_normal_mip_bias, -1.5f, 2.5f, "Ocean water wave normal mip bias"},
+      {"water_res_mip_comp", &AcfaFoundationBridge::water_res_mip_comp, 0.0f, 1.0f, "Ocean water resolution mip compensation vs 720p"},
+      {"water_planar_refl_strength", &AcfaFoundationBridge::water_planar_refl_strength, 0.0f, 2.0f, "Ocean water planar reflection brightness"},
+      {"water_fresnel_power", &AcfaFoundationBridge::water_fresnel_power, 0.25f, 3.0f, "Ocean water Fresnel falloff power"},
+      {"water_fresnel_scale", &AcfaFoundationBridge::water_fresnel_scale, 0.0f, 2.0f, "Ocean water planar reflection Fresnel blend scale"},
+      {"water_refract_strength", &AcfaFoundationBridge::water_refract_strength, 0.0f, 2.0f, "Ocean water underwater/refraction brightness"},
+      {"water_spec_scale", &AcfaFoundationBridge::water_spec_scale, 0.0f, 3.0f, "Ocean water sun specular glint scale"},
       {"contact_shadow_strength", &AcfaFoundationBridge::contact_shadow_strength, 0.0f, 2.0f, "Contact shadow strength"},
       {"shadow_cascade_scale", &AcfaFoundationBridge::shadow_cascade_scale, 0.5f, 4.0f, "CSM cascade scale"},
       {"shadow_c0_split_scale", &AcfaFoundationBridge::shadow_c0_split_scale, 0.25f, 3.0f, "Cascade 0 split scale"},
@@ -751,8 +797,269 @@ bool WaitForPixelProbe(uint64_t seq, AcfaPixelProbeResult& out, uint32_t timeout
   return false;
 }
 
+bool WaitForGpuFrames(AcfaFoundationBridge* b, uint64_t delta_frames, uint32_t timeout_ms) {
+  if (!b) return false;
+  const uint64_t start = b->frame_index.load(std::memory_order_relaxed);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (b->frame_index.load(std::memory_order_relaxed) >= start + delta_frames) {
+      return true;
+    }
+    Sleep(2);
+  }
+  return false;
+}
+
+// Resolves a named capture target (e.g. "rtao_raw", "refl", "mv", "shadow_mask", "debug:38")
+// into a debug_view index (0..39). Returns -1 if target is empty or "final"/"backbuffer".
+int ResolveCaptureTargetDebugView(const std::string& raw_target) {
+  if (raw_target.empty()) return -1;
+  std::string t = raw_target;
+  std::transform(t.begin(), t.end(), t.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (t == "final" || t == "backbuffer" || t == "off" || t == "default") return -1;
+  if (t.rfind("debug:", 0) == 0 || t.rfind("view:", 0) == 0) {
+    const int idx = std::atoi(t.c_str() + t.find(':') + 1);
+    if (idx >= 0 && idx < static_cast<int>(AcfaFoundationBridge::kDebugViewCount)) return idx;
+    return -1;
+  }
+  if (t == "linz" || t == "depth" || t == "linear_z") return 1;
+  if (t == "normals" || t == "geo_normals") return 2;
+  if (t == "grid" || t == "world_grid") return 3;
+  if (t == "mv" || t == "motion" || t == "velocity" || t == "dyn_vel") return 4;
+  if (t == "shadows" || t == "shadow_maps") return 5;
+  if (t == "scene" || t == "scene_color") return 6;
+  if (t == "raw_depth") return 7;
+  if (t == "gtao" || t == "gtao_raw" || t == "rtao" || t == "rtao_raw" || t == "ao_raw") return 8;
+  if (t == "gtao_blur" || t == "rtao_blur" || t == "ao_blur") return 9;
+  if (t == "contact" || t == "contact_shadows") return 11;
+  if (t == "reactive" || t == "disocc") return 12;
+  if (t == "volfog" || t == "fog") return 14;
+  if (t == "smaa_edges") return 16;
+  if (t == "gi" || t == "gi_indirect") return 19;
+  if (t == "bent_normal" || t == "gi_bent") return 20;
+  if (t == "albedo" || t == "gbuf_albedo") return 22;
+  if (t == "bumped_n" || t == "gbuf_normal") return 23;
+  if (t == "synth_n" || t == "synth_normal_class") return 24;
+  if (t == "water_refl") return 25;
+  if (t == "upscaler_wipe") return 26;
+  if (t == "reproj_err" || t == "temporal_reproj") return 27;
+  if (t == "upscaler_quad") return 28;
+  if (t == "mv_drift" || t == "subpixel_mv") return 29;
+  if (t == "shadow_mask" || t == "t33") return 30;
+  if (t == "rt_shadow" || t == "rt_shadow_raw") return 31;
+  if (t == "roughness") return 32;
+  if (t == "spec_f0") return 33;
+  if (t == "spec_tier") return 34;
+  if (t == "vsm" || t == "vsm_grid") return 35;
+  if (t == "tess" || t == "terrain_tess") return 36;
+  if (t == "gbuf_mat" || t == "mat") return 37;
+  if (t == "refl" || t == "reflections" || t == "rtr" || t == "ssr") return 38;
+  if (t == "refl_wipe") return 39;
+  return -1;
+}
+
+bool HasNonFinite(const float* v, int n) noexcept {
+  for (int i = 0; i < n; ++i) {
+    if (!std::isfinite(v[i])) return true;
+  }
+  return false;
+}
+
+float MaxAbsDiff(const float* a, const float* b, int n) noexcept {
+  float m = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 9999.0f;
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+std::string FormatPerPassProbeSummary(const AcfaPixelProbeResult& cur,
+                                      const AcfaPixelProbeResult* prev) {
+  std::ostringstream oss;
+  const bool have_prev = prev && prev->valid && prev->frame_id != cur.frame_id;
+  const bool static_z = have_prev && cur.has_depth && prev->has_depth &&
+                        std::isfinite(cur.linear_z) && std::isfinite(prev->linear_z) &&
+                        std::fabs(cur.linear_z - prev->linear_z) <
+                            std::max(0.05f, 0.005f * std::fabs(cur.linear_z));
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "F%llu(jit=%.2f,%.2f tlas=%u rtSh=%u rtao=%u refl=%u gi=%u)",
+                static_cast<unsigned long long>(cur.frame_id), cur.jitter_px[0], cur.jitter_px[1],
+                cur.tlas_built, cur.rt_shadows_active, cur.rtao_active, cur.refl_active,
+                cur.gi_active);
+  oss << buf;
+
+  if (cur.has_depth) {
+    if (have_prev && prev->has_depth) {
+      std::snprintf(buf, sizeof(buf), " Z=%.2f->%.2f%s", prev->linear_z, cur.linear_z,
+                    static_z ? "(static)" : "(MOVED)");
+    } else {
+      std::snprintf(buf, sizeof(buf), " Z=%.2f", cur.linear_z);
+    }
+    oss << buf;
+  }
+  const uint32_t m = cur.pass_valid_mask;
+  const uint32_t pm = have_prev ? prev->pass_valid_mask : 0u;
+  auto tag_jump = [&](bool bad_fp, float diff, float thr) -> const char* {
+    if (bad_fp) return " [NaN/Inf!]";
+    if (static_z && diff > thr) return " [JUMP!]";
+    return "";
+  };
+
+  if (m & AcfaPixelProbeResult::kValidGbufMat) {
+    std::snprintf(buf, sizeof(buf), " Mat(R=%.2f,F0=%.2f,Gls=%.2f)", cur.gbuf_mat[0],
+                  cur.gbuf_mat[1], cur.gbuf_mat[2]);
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidDynVel) {
+    const bool bad = HasNonFinite(cur.dyn_vel, 2);
+    const float d = (pm & AcfaPixelProbeResult::kValidDynVel)
+                        ? MaxAbsDiff(prev->dyn_vel, cur.dyn_vel, 2)
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " MV=(%.4f,%.4f)%s", cur.dyn_vel[0], cur.dyn_vel[1],
+                  tag_jump(bad, d, 0.005f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidShadowMask) {
+    const float d = (pm & AcfaPixelProbeResult::kValidShadowMask)
+                        ? std::fabs(prev->shadow_mask - cur.shadow_mask)
+                        : 0.0f;
+    if (pm & AcfaPixelProbeResult::kValidShadowMask) {
+      std::snprintf(buf, sizeof(buf), " ShMask=%.2f->%.2f%s", prev->shadow_mask, cur.shadow_mask,
+                    tag_jump(false, d, 0.08f));
+    } else {
+      std::snprintf(buf, sizeof(buf), " ShMask=%.2f", cur.shadow_mask);
+    }
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidRtShadowRaw) {
+    const bool bad = HasNonFinite(cur.rt_shadow_raw, 2);
+    const float d = (pm & AcfaPixelProbeResult::kValidRtShadowRaw)
+                        ? std::fabs(prev->rt_shadow_raw[0] - cur.rt_shadow_raw[0])
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " RtShRaw=(%.2f,d=%.1f)%s", cur.rt_shadow_raw[0],
+                  cur.rt_shadow_raw[1], tag_jump(bad, d, 0.15f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidRtShadowTemp) {
+    const bool bad = HasNonFinite(cur.rt_shadow_temp, 4);
+    const float d = (pm & AcfaPixelProbeResult::kValidRtShadowTemp)
+                        ? std::fabs(prev->rt_shadow_temp[0] - cur.rt_shadow_temp[0])
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " RtShTmp=(%.2f,h=%.1f)%s", cur.rt_shadow_temp[0],
+                  cur.rt_shadow_temp[2], tag_jump(bad, d, 0.08f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidRtaoRaw) {
+    const bool bad = HasNonFinite(cur.rtao_raw, 2);
+    const float d = (pm & AcfaPixelProbeResult::kValidRtaoRaw)
+                        ? std::fabs(prev->rtao_raw[0] - cur.rtao_raw[0])
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " RtaoRaw=%.2f%s", cur.rtao_raw[0], tag_jump(bad, d, 0.18f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidRtaoTemp) {
+    const bool bad = HasNonFinite(cur.rtao_temp, 4);
+    const float d = (pm & AcfaPixelProbeResult::kValidRtaoTemp)
+                        ? std::fabs(prev->rtao_temp[0] - cur.rtao_temp[0])
+                        : 0.0f;
+    if (pm & AcfaPixelProbeResult::kValidRtaoTemp) {
+      std::snprintf(buf, sizeof(buf), " RtaoTmp=%.2f->%.2f(h=%.1f)%s", prev->rtao_temp[0],
+                    cur.rtao_temp[0], cur.rtao_temp[3], tag_jump(bad, d, 0.06f));
+    } else {
+      std::snprintf(buf, sizeof(buf), " RtaoTmp=%.2f(h=%.1f)%s", cur.rtao_temp[0], cur.rtao_temp[3],
+                    tag_jump(bad, d, 0.06f));
+    }
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidAoRaw) {
+    const bool bad = HasNonFinite(cur.ao_raw, 2);
+    const float d = (pm & AcfaPixelProbeResult::kValidAoRaw)
+                        ? std::fabs(prev->ao_raw[0] - cur.ao_raw[0])
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " AoRaw=%.2f%s", cur.ao_raw[0], tag_jump(bad, d, 0.08f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidAoBlurred) {
+    const bool bad = HasNonFinite(cur.ao_blurred, 2);
+    const float d = (pm & AcfaPixelProbeResult::kValidAoBlurred)
+                        ? std::fabs(prev->ao_blurred[0] - cur.ao_blurred[0])
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " AoBlur=%.2f%s", cur.ao_blurred[0], tag_jump(bad, d, 0.06f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidReflRaw) {
+    const bool bad = HasNonFinite(cur.refl_raw, 4);
+    const float d = (pm & AcfaPixelProbeResult::kValidReflRaw)
+                        ? MaxAbsDiff(prev->refl_raw, cur.refl_raw, 3)
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " ReflRaw=(%.2f,%.2f,%.2f,a=%.2f)%s", cur.refl_raw[0],
+                  cur.refl_raw[1], cur.refl_raw[2], cur.refl_raw[3], tag_jump(bad, d, 0.25f));
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidReflHit) {
+    const bool bad = HasNonFinite(cur.refl_hit, 2);
+    std::snprintf(buf, sizeof(buf), " ReflHit=(d=%.1f,c=%.2f)%s", cur.refl_hit[0], cur.refl_hit[1],
+                  bad ? " [NaN/Inf!]" : "");
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidReflFinal) {
+    const bool bad = HasNonFinite(cur.refl_final, 4);
+    const float d = (pm & AcfaPixelProbeResult::kValidReflFinal)
+                        ? MaxAbsDiff(prev->refl_final, cur.refl_final, 3)
+                        : 0.0f;
+    if (pm & AcfaPixelProbeResult::kValidReflFinal) {
+      std::snprintf(buf, sizeof(buf), " ReflFin=(%.2f,%.2f,%.2f)->(%.2f,%.2f,%.2f)%s",
+                    prev->refl_final[0], prev->refl_final[1], prev->refl_final[2],
+                    cur.refl_final[0], cur.refl_final[1], cur.refl_final[2],
+                    tag_jump(bad, d, 0.10f));
+    } else {
+      std::snprintf(buf, sizeof(buf), " ReflFin=(%.2f,%.2f,%.2f)%s", cur.refl_final[0],
+                    cur.refl_final[1], cur.refl_final[2], tag_jump(bad, d, 0.10f));
+    }
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidGiRaw) {
+    const bool bad = HasNonFinite(cur.gi_raw, 4);
+    std::snprintf(buf, sizeof(buf), " GiRaw=(%.2f,%.2f,%.2f)%s", cur.gi_raw[0], cur.gi_raw[1],
+                  cur.gi_raw[2], bad ? " [NaN/Inf!]" : "");
+    oss << buf;
+  }
+  if (m & AcfaPixelProbeResult::kValidGiTemp) {
+    const bool bad = HasNonFinite(cur.gi_temp, 4);
+    const float d = (pm & AcfaPixelProbeResult::kValidGiTemp)
+                        ? MaxAbsDiff(prev->gi_temp, cur.gi_temp, 3)
+                        : 0.0f;
+    std::snprintf(buf, sizeof(buf), " GiTmp=(%.2f,%.2f,%.2f)%s", cur.gi_temp[0], cur.gi_temp[1],
+                  cur.gi_temp[2], tag_jump(bad, d, 0.08f));
+    oss << buf;
+  }
+  return oss.str();
+}
+
+void CaptureTwoFramePixelProbe(float u, float v, AcfaPixelProbeResult& f0, AcfaPixelProbeResult& f1,
+                               bool& have_f0, bool& have_f1,
+                               const AcfaPixelProbeResult* preprobed = nullptr) {
+  have_f0 = false;
+  have_f1 = false;
+  if (preprobed && preprobed->valid) {
+    f0 = *preprobed;
+    have_f0 = true;
+  } else {
+    const uint64_t s0 = RequestLivePixelProbeUv(u, v);
+    have_f0 = (s0 != 0) && WaitForPixelProbe(s0, f0, 300);
+  }
+  if (!have_f0) return;
+  WaitForGpuFrames(GetBridge(), 1, 60);
+  const uint64_t s1 = RequestLivePixelProbeUv(u, v);
+  have_f1 = (s1 != 0) && WaitForPixelProbe(s1, f1, 300);
+}
+
 fss::ipc::PixelInfo BuildPixelInfo(int x, int y, const AcfaPixelProbeResult* probe,
-                                   const rex::gpu::AcfaPixelHistoryResult* hist = nullptr) {
+                                   const rex::gpu::AcfaPixelHistoryResult* hist = nullptr,
+                                   const AcfaPixelProbeResult* prev_probe = nullptr) {
   fss::ipc::PixelInfo info;
   info.x = x;
   info.y = y;
@@ -771,6 +1078,10 @@ fss::ipc::PixelInfo BuildPixelInfo(int x, int y, const AcfaPixelProbeResult* pro
                   msnap.in_mission ? msnap.map_id.c_str() : "global",
                   msnap.loaded_file_label.c_str());
     info.pass_name = pbuf;
+    if (probe && probe->valid) {
+      info.pass_name += " | ";
+      info.pass_name += FormatPerPassProbeSummary(*probe, prev_probe);
+    }
   }
 
   if (probe && probe->valid) {
@@ -837,10 +1148,14 @@ constexpr const char* kAcfaShaderSlots[] = {
     "acfa_gi_temporal_cs",
     "acfa_gi_blur_h_cs",
     "acfa_gi_blur_v_cs",
+    "acfa_gi_sweep_seed_cs",
+    "acfa_gi_sweep_run_cs",
+    "acfa_gi_sweep_resolve_cs",
     "acfa_volfog_inject_cs",
     "acfa_volfog_integrate_cs",
     "acfa_volfog_composite_cs",
     "acfa_froxel_inject_cs",
+    "acfa_froxel_sun_sweep_cs",
     "acfa_froxel_inject_rt_cs",
     "acfa_froxel_inject_vsm_cs",
     "acfa_gi_rt_seed_cs",
@@ -849,6 +1164,14 @@ constexpr const char* kAcfaShaderSlots[] = {
     "acfa_rt_shadow_denoise_cs",
     "acfa_rtao_trace_cs",
     "acfa_rtao_temporal_cs",
+    "acfa_refl_hdr_pyr_cs",
+    "acfa_ssr_trace_cs",
+    "acfa_refl_temporal_cs",
+    "acfa_refl_spatial_h_cs",
+    "acfa_refl_spatial_v_cs",
+    "acfa_env_oct_update_cs",
+    "acfa_env_oct_mipgen_cs",
+    "acfa_rtr_trace_cs",
     "acfa_vsm_dyn_bounds_cs",
     "acfa_vsm_mark_cs",
     "acfa_vsm_alloc_cs",
@@ -945,7 +1268,7 @@ void StartWorkbenchIpc(rex::ui::IUISystem& ui) {
     fss::ipc::RegisterShaderSlot(slot_name, hot_reload_cb);
   }
 
-  fss::ipc::RegisterFrameCaptureCallback([](const std::string& /*target*/,
+  fss::ipc::RegisterFrameCaptureCallback([](const std::string& target,
                                             const std::string& out_path) {
     fss::ipc::FrameCaptureResult r;
     auto& state = GetWb();
@@ -954,9 +1277,31 @@ void StartWorkbenchIpc(rex::ui::IUISystem& ui) {
         out_path.empty() ? (GetPinsDirectory() / ("frame_" + std::to_string(idx) + ".png"))
                          : std::filesystem::path(out_path);
 
+    // If caller requested a named intermediate debug target (e.g. "rtao_raw", "refl", "mv",
+    // "shadow_mask", "debug:38"), temporarily switch debug_view, wait 3 GPU frames, capture,
+    // and restore the user's prior debug_view automatically!
+    AcfaFoundationBridge* b = GetBridge();
+    const int req_dv = ResolveCaptureTargetDebugView(target);
+    uint32_t saved_dv = 0;
+    bool switched_dv = false;
+    if (b && req_dv >= 0) {
+      saved_dv = b->debug_view.load(std::memory_order_relaxed);
+      if (static_cast<uint32_t>(req_dv) != saved_dv) {
+        b->debug_view.store(static_cast<uint32_t>(req_dv), std::memory_order_relaxed);
+        switched_dv = true;
+        WaitForGpuFrames(b, 3, 250);
+      }
+    }
+
     std::string err;
     uint32_t w = 0, h = 0;
-    if (!CaptureWindowToPng(state.ResolveHwnd(), dest, w, h, err)) {
+    const bool cap_ok = CaptureWindowToPng(state.ResolveHwnd(), dest, w, h, err);
+
+    if (switched_dv && b) {
+      b->debug_view.store(saved_dv, std::memory_order_relaxed);
+    }
+
+    if (!cap_ok) {
       r.ok = false;
       r.error = err;
       return r;
@@ -965,9 +1310,9 @@ void StartWorkbenchIpc(rex::ui::IUISystem& ui) {
     r.path = dest.string();
     r.width = w;
     r.height = h;
-    r.format = "PNG";
+    r.format = (req_dv >= 0) ? ("PNG:debug_view=" + std::to_string(req_dv)) : "PNG";
 
-    if (AcfaFoundationBridge* b = GetBridge()) {
+    if (b) {
       float vp[16] = {};
       if (TryReadCpuCameraVp(*b, vp)) {
         r.has_inv_view_proj = Invert4x4(vp, r.inv_view_proj);
@@ -989,13 +1334,16 @@ void StartWorkbenchIpc(rex::ui::IUISystem& ui) {
     }
     const float u = std::clamp((static_cast<float>(x) + 0.5f) / static_cast<float>(w), 0.0f, 1.0f);
     const float v = std::clamp((static_cast<float>(y) + 0.5f) / static_cast<float>(h), 0.0f, 1.0f);
-    const uint64_t seq = RequestLivePixelProbeUv(u, v);
     const uint64_t hseq = RequestPixelHistoryUv(u, v);
-    AcfaPixelProbeResult probe = {};
+    AcfaPixelProbeResult probe0 = {};
+    AcfaPixelProbeResult probe1 = {};
+    bool ok0 = false, ok1 = false;
+    CaptureTwoFramePixelProbe(u, v, probe0, probe1, ok0, ok1);
     rex::gpu::AcfaPixelHistoryResult hist = {};
-    const bool ok = (seq != 0) && WaitForPixelProbe(seq, probe, 400);
     const bool hok = (hseq != 0) && WaitForPixelHistory(hseq, hist, 400);
-    return BuildPixelInfo(x, y, ok ? &probe : nullptr, hok ? &hist : nullptr);
+    const AcfaPixelProbeResult* cur_p = ok1 ? &probe1 : (ok0 ? &probe0 : nullptr);
+    const AcfaPixelProbeResult* prev_p = (ok0 && ok1) ? &probe0 : nullptr;
+    return BuildPixelInfo(x, y, cur_p, hok ? &hist : nullptr, prev_p);
   });
 
   wb.sync_thread = std::thread([] {
@@ -1065,22 +1413,22 @@ PinArtifactSubmissionResult SubmitPinArtifact(int center_x, int center_y, int ra
   const bool cap_ok = CaptureWindowToPng(wb.ResolveHwnd(), png_path, cap_w, cap_h, cap_err, true,
                                          center_x, center_y, radius, viewport_w, viewport_h);
 
-  AcfaPixelProbeResult probe = {};
+  AcfaPixelProbeResult probe0 = {};
+  AcfaPixelProbeResult probe1 = {};
   rex::gpu::AcfaPixelHistoryResult hist = {};
-  bool have_probe = false;
+  bool have_probe0 = false;
+  bool have_probe1 = false;
   bool have_hist = false;
   const float pin_u = (viewport_w > 0) ? std::clamp((static_cast<float>(center_x) + 0.5f) / static_cast<float>(viewport_w), 0.0f, 1.0f) : 0.5f;
   const float pin_v = (viewport_h > 0) ? std::clamp((static_cast<float>(center_y) + 0.5f) / static_cast<float>(viewport_h), 0.0f, 1.0f) : 0.5f;
   const uint64_t hseq = RequestPixelHistoryUv(pin_u, pin_v);
-  if (preprobed && preprobed->valid) {
-    probe = *preprobed;
-    have_probe = true;
-  } else if (viewport_w > 0 && viewport_h > 0) {
-    const uint64_t seq = RequestLivePixelProbeUv(pin_u, pin_v);
-    have_probe = (seq != 0) && WaitForPixelProbe(seq, probe, 250);
+  if (viewport_w > 0 && viewport_h > 0) {
+    CaptureTwoFramePixelProbe(pin_u, pin_v, probe0, probe1, have_probe0, have_probe1, preprobed);
   }
+  const AcfaPixelProbeResult* cur_probe = have_probe1 ? &probe1 : (have_probe0 ? &probe0 : nullptr);
+  const AcfaPixelProbeResult* prev_probe = (have_probe0 && have_probe1) ? &probe0 : nullptr;
 
-  // Option A: capture 5-frame 256x256 temporal strip around pin while GPU pixel history runs!
+  // Option A: capture 5-frame 256x256 frame-synced temporal strip around pin while GPU pixel history runs!
   const auto strip_path = GetPinsDirectory() / ("pin_" + std::to_string(pin_num) + "_temporal.png");
   double flicker_mean = 0.0, flicker_max = 0.0;
   const bool strip_ok = CaptureTemporalStrip(wb.ResolveHwnd(), strip_path, center_x, center_y,
@@ -1094,7 +1442,7 @@ PinArtifactSubmissionResult SubmitPinArtifact(int center_x, int center_y, int ra
     std::snprintf(
         cbuf, sizeof(cbuf),
         " | Cam=(%.1f,%.1f,%.1f) FOV=%.1fdeg Near=%.2f Far=%.0f RevZ=%u"
-        " | Sun=(%.2f,%.2f,%.2f) Splits=[%.0f,%.0f,%.0f,%.0f] Shadow=%s"
+        " | Sun=(%.2f,%.2f,%.2f) Splits=[%.0f,%.0f,%.0f,%.0f] Shadow=%s(be=%u) AO=%u Refl=%u"
         " | Upscaler=%s GI=%u GTAO=%u VolFog=%u SynthN=%u",
         b->volfog_cam_x.load(std::memory_order_relaxed),
         b->volfog_cam_y.load(std::memory_order_relaxed),
@@ -1111,18 +1459,24 @@ PinArtifactSubmissionResult SubmitPinArtifact(int center_x, int center_y, int ra
         b->shadow_active_split2.load(std::memory_order_relaxed),
         b->shadow_active_split3.load(std::memory_order_relaxed),
         ShadowFilterName(b->shadow_filter_mode.load(std::memory_order_relaxed)),
+        b->shadow_backend_mode.load(std::memory_order_relaxed),
+        b->ao_backend_mode.load(std::memory_order_relaxed),
+        b->refl_backend_mode.load(std::memory_order_relaxed),
         UpscalerBackendName(b->upscaler_backend.load(std::memory_order_relaxed)),
         b->gi_enabled.load(std::memory_order_relaxed),
         b->gtao_enabled.load(std::memory_order_relaxed),
         b->volfog_enabled.load(std::memory_order_relaxed),
         b->synth_normal_enabled.load(std::memory_order_relaxed));
     note_oss << cbuf;
-    if (have_probe && probe.has_gbuf) {
+    if (cur_probe && cur_probe->has_gbuf) {
       char gbuf_str[128];
       std::snprintf(gbuf_str, sizeof(gbuf_str), " | Albedo=(%.2f,%.2f,%.2f) NormClass=%s",
-                    probe.albedo[0], probe.albedo[1], probe.albedo[2],
-                    NormalClassName(probe.normal_class));
+                    cur_probe->albedo[0], cur_probe->albedo[1], cur_probe->albedo[2],
+                    NormalClassName(cur_probe->normal_class));
       note_oss << gbuf_str;
+    }
+    if (cur_probe && cur_probe->valid) {
+      note_oss << " | Passes: " << FormatPerPassProbeSummary(*cur_probe, prev_probe);
     }
   }
 
@@ -1137,8 +1491,7 @@ PinArtifactSubmissionResult SubmitPinArtifact(int center_x, int center_y, int ra
     ann.temporal_flicker_mean = flicker_mean;
     ann.temporal_flicker_max = flicker_max;
   }
-  ann.pixel = BuildPixelInfo(center_x, center_y, have_probe ? &probe : nullptr,
-                             have_hist ? &hist : nullptr);
+  ann.pixel = BuildPixelInfo(center_x, center_y, cur_probe, have_hist ? &hist : nullptr, prev_probe);
 
   out.pin_id = fss::ipc::PushAnnotation(std::move(ann));
   out.ok = true;

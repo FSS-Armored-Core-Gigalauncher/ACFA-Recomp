@@ -151,11 +151,13 @@ resources {
     import g_GbufNormal     : Tex2D<RGBA16F>                state(SRV, restore: SRV);
     import g_DebugOutput    : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
 
-    // GbufResolve MSAA inputs/outputs
+    // GbufResolve MSAA inputs/outputs (Albedo, Normal, PBR Material)
     import g_TileAlbedo : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
     import g_TileNormal : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
+    import g_TileMat    : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
     import g_OutAlbedo  : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
     import g_OutNormal  : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
+    import g_OutMat     : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
 
     // HostResolveColor & HostResolveDepth
     import g_SrcColor : Tex2D<RGBA16F> state(SRV, restore: SRV);
@@ -1150,6 +1152,27 @@ float3 RenderShadowTile(float2 localUv, float tileAspect, Texture2D<float> shado
         outColor = float3(luma, luma, luma) * 0.42;
       }
     }
+  } else if (debug_view == 37u) {
+    // Material G-Buffer (o3): R=LinearRoughness, G=SpecF0, B=Glass/ReflBoost
+    if (!hasGbuf) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.05, 0.08, 0.14);
+    } else {
+      float4 gm = g_GbufAlbedo.SampleLevel(sClampPoint, uv, 0.0);
+      outColor = (gm.a > 0.15) ? saturate(gm.rgb) : float3(0.06, 0.06, 0.09);
+    }
+  } else if (debug_view == 38u) {
+    // Reflections Isolated (SSR / DXR RTR premultiplied RGBA16F bound to g_GiFinal)
+    if (!hasGi) {
+      outColor = float3(0.28, 0.03, 0.03);
+    } else if (isSky) {
+      outColor = float3(0.03, 0.04, 0.08);
+    } else {
+      float4 rf = g_GiFinal.SampleLevel(sClampLinear, uv, 0.0);
+      float3 rc = max(rf.rgb * 1.5, float3(0.0, 0.0, 0.0));
+      outColor = pow(saturate(rc / (1.0 + rc)), 1.0 / 2.2);
+    }
   }
 
   g_DebugOutput[dispatch_id.xy] = float4(outColor, 1.0);
@@ -1161,8 +1184,8 @@ float3 RenderShadowTile(float2 localUv, float tileAspect, Texture2D<float> shado
 // ============================================================================
 pass GbufResolve : compute(8, 8, 1) {
     cbuf(AcfaGbufResolveConstants);
-    reads(g_TileAlbedo, g_TileNormal);
-    writes(g_OutAlbedo, g_OutNormal);
+    reads(g_TileAlbedo, g_TileNormal, g_TileMat);
+    writes(g_OutAlbedo, g_OutNormal, g_OutMat);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_gbuf_resolve_cs");
     bytecode_sym("kAcfaGbufResolveCS");
@@ -1176,6 +1199,7 @@ pass GbufResolve : compute(8, 8, 1) {
   int2 px = int2(dispatch_id.xy);
   float4 a = g_TileAlbedo.Load(px, 0);
   float4 n = g_TileNormal.Load(px, 0);
+  float4 m = g_TileMat.Load(px, 0);
 
   if (a.a < 0.15 && g_SampleCount > 1u) {
     [loop]
@@ -1184,6 +1208,7 @@ pass GbufResolve : compute(8, 8, 1) {
       if (candA.a > 0.15) {
         a = candA;
         n = g_TileNormal.Load(px, int(s));
+        m = g_TileMat.Load(px, int(s));
         break;
       }
     }
@@ -1192,6 +1217,7 @@ pass GbufResolve : compute(8, 8, 1) {
   uint2 outPx = uint2(dispatch_id.x, dispatch_id.y + g_DstY);
   g_OutAlbedo[outPx] = a;
   g_OutNormal[outPx] = n;
+  g_OutMat[outPx] = m;
     }
 }
 

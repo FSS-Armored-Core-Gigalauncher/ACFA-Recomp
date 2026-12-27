@@ -178,8 +178,13 @@ cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
     gi_saturation         : f32;
     gi_max_brightness     : f32;
     gi_pad0               : u32;
-    gi_pad1               : u32;
-    gi_pad2               : u32;
+    refl_size             : u32x2;
+    refl_strength         : f32;
+    refl_max_roughness    : f32;
+    refl_fresnel_boost    : f32;
+    refl_max_brightness   : f32;
+    refl_pad0             : u32;
+    refl_pad1             : u32;
 }
 
 resources {
@@ -189,6 +194,8 @@ resources {
     import g_ShadowAtlas     : Tex2D<R32F,             Depth<StandardZ>> state(SRV, restore: SRV);
     import g_GbufAlbedo      : Tex2D<R8G8B8A8_UNORM,   Color<LinearHDR>> state(SRV, restore: SRV);
     import g_GbufNormal      : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
+    import g_GbufMat         : Tex2D<R8G8B8A8_UNORM,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_ReflFinal       : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_GtaoBlurH       : Tex2D<RG16F,            Color<LinearHDR>> state(SRV, restore: SRV);
     import g_VolFogHist      : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_VolFogHalfDepth : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
@@ -1193,7 +1200,8 @@ float3 ReconstructNormal(int2 depthPx, float linC) {
 pass GtaoComposite : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
     reads(g_SceneColor, g_GtaoBlurH, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
-          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal);
+          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
+          g_ReflFinal, g_GbufMat);
     writes(g_Output);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_cs");
@@ -1210,6 +1218,8 @@ static const uint kFlagGiActive = (1u << 6);
 static const uint kFlagHasGbufAlbedo = (1u << 7);
 static const uint kFlagHasGbufNormal = (1u << 8);
 static const uint kFlagSwapRbTarget = (1u << 9);
+static const uint kFlagReflActive = (1u << 10);
+static const uint kFlagHasGbufMat = (1u << 11);
 groupshared float2 gs_col[8][24];
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
@@ -1239,21 +1249,28 @@ float3 ReconstructNormal(int2 depthPx, float linC) {
 float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrueNormal,
                           float4 trueNormalSample) {
   float3 P = ReconstructViewPos(uv, linZ);
-  float3 Nv = ReconstructNormal(depthPx, linZ);
-  if (dot(Nv, normalize(-P)) < 0.0) {
-    Nv = -Nv;
-  }
-  float3 Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
+  float3 Vv = -P * rsqrt(max(dot(P, P), 1e-8));
+  float3 Nw = float3(0.0, 1.0, 0.0);
+  bool resolved = false;
   if (hasValidTrueNormal) {
     float3 cand = trueNormalSample.xyz * 2.0 - 1.0;
     float l2 = dot(cand, cand);
     if (l2 > 1e-4) {
       cand *= rsqrt(l2);
-      if (dot(cand, Nw) < -0.35) {
+      float3 Vw = view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z;
+      if (dot(cand, Vw) < 0.0) {
         cand = -cand;
       }
       Nw = cand;
+      resolved = true;
     }
+  }
+  if (!resolved) {
+    float3 Nv = ReconstructNormal(depthPx, linZ);
+    if (dot(Nv, Vv) < 0.0) {
+      Nv = -Nv;
+    }
+    Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
   }
   return Nw;
 }
@@ -1269,6 +1286,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
   bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
   bool swapRb = (flags & kFlagSwapRbTarget) != 0u;
+  bool reflActive = (flags & kFlagReflActive) != 0u;
+  bool hasGbufMat = (flags & kFlagHasGbufMat) != 0u;
 
   if (gtaoActive && !halfResGtao) {
     int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
@@ -1296,11 +1315,12 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     return;
   }
   bool giSkipBySplit = (debug_view == 21u && uv.x > split_pos);
+  bool reflSkipBySplit = (debug_view == 39u && uv.x > split_pos);
 
   int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float linZ = 65000.0;
   bool isSky = false;
-  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive) && depth_size.x > 0u && depth_size.y > 0u;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive) && depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
     linZ = g_LinearZHiz.Load(int3(depthPx, 0));
     isSky = (linZ >= 64000.0);
@@ -1532,6 +1552,100 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       outRgb = float3(SoftKneeChannel(outRgb.r),
                       SoftKneeChannel(outRgb.g),
                       SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  // Water surfaces use AC:FA's native half-res planar reflections (640x360 guest);
+  // SSR and DXR RT Reflections composite exclusively onto solid surfaces (!isWater).
+  if (reflActive && !reflSkipBySplit && !isSky && !isWater && refl_size.x > 0u && refl_size.y > 0u) {
+    float4 matSample = float4(0.72, 0.04, 0.0, 0.0);
+    if (hasGbufMat) {
+      uint mw = 0u, mh = 0u;
+      g_GbufMat.GetDimensions(mw, mh);
+      if (mw > 0u && mh > 0u) {
+        int2 mPx = ClampTexCoord(int2(uv * float2(mw, mh)), uint2(mw, mh));
+        matSample = g_GbufMat.Load(int3(mPx, 0));
+      }
+    }
+    float rough = (matSample.a > 0.15) ? clamp(matSample.r, 0.02, 1.0) : 0.72;
+    float specF0 = (matSample.a > 0.15) ? saturate(matSample.g) : 0.04;
+    float reflBoost = (matSample.a > 0.15) ? saturate(matSample.b) : 0.0;
+
+    if (rough <= refl_max_roughness || reflBoost > 0.05) {
+      float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
+      if (refl_size.x == size.x && refl_size.y == size.y) {
+        reflTap = g_ReflFinal.Load(int3(px, 0));
+      } else {
+        float2 rPos = uv * float2(refl_size) - 0.5;
+        int2 basePx = int2(floor(rPos));
+        float2 fPos = rPos - float2(basePx);
+        float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+        float sumW = 0.0;
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy) {
+          [unroll]
+          for (int dx = 0; dx <= 1; ++dx) {
+            int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
+            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+            int2 dtp = ClampTexCoord(tp * 2, depth_size);
+            float tz = g_LinearZHiz.Load(int3(dtp, 0));
+            float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+            float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
+            sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+            sumW += w;
+          }
+        }
+        reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
+      }
+
+      float conf = saturate(reflTap.a);
+      if (conf > 0.002) {
+        float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
+        // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
+        // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
+        float maxRefl = max(refl_max_brightness, 0.25);
+        float knee = maxRefl * 0.55;
+        float rPeak = max(reflCol.r, max(reflCol.g, reflCol.b));
+        if (rPeak > knee) {
+          float head = max(maxRefl - knee, 0.05);
+          float excess = rPeak - knee;
+          float compR = knee + (excess * head) / (excess + head);
+          reflCol *= (compR / rPeak);
+        }
+        if (swapRb) {
+          reflCol = reflCol.bgr;
+        }
+
+        if (!hasCachedNw) {
+          cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+          hasCachedNw = true;
+        }
+        float3 Pv = ReconstructViewPos(uv, linZ);
+        float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
+        float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
+        float ndv = saturate(dot(cachedNw, Vw));
+        float oneMinusNdv = 1.0 - ndv;
+        float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
+
+        float3 metalTint = hasValidTrueAlbedo ? max(trueAlbedoSample.rgb, float3(0.18, 0.18, 0.18)) : float3(0.55, 0.55, 0.55);
+        float metalness = saturate((specF0 - 0.18) * 3.0);
+        float3 F0 = lerp(max(specF0, 0.04).xxx, metalTint, metalness);
+        float3 F = F0 + (max((1.0 - rough).xxx, F0) - F0) * fresnel5;
+        F *= max(refl_fresnel_boost, 0.1);
+        if (reflBoost > 0.001) {
+          float fGlass = saturate(0.18 + 0.82 * (oneMinusNdv * oneMinusNdv * oneMinusNdv));
+          F = lerp(F, max(F, fGlass.xxx), reflBoost);
+        }
+
+        float roughFade = (reflBoost > 0.05) ? 1.0
+            : (1.0 - smoothstep(max(refl_max_roughness * 0.72, 0.05), max(refl_max_roughness, 0.08), rough));
+        float3 reflWeight = saturate(F * max(refl_strength, 0.0) * conf * roughFade);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * 0.45) + reflCol * reflWeight;
+        if (isUnorm) {
+          outRgb = SoftKneeRgb(outRgb);
+        }
+      }
     }
   }
 
@@ -1620,7 +1734,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 pass GtaoCompositeInPlace : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
     reads(g_GtaoBlurH @t1, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
-          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal);
+          g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
+          g_ReflFinal, g_GbufMat);
     writes(g_Output);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_inplace_cs");
@@ -1637,6 +1752,8 @@ static const uint kFlagGiActive = (1u << 6);
 static const uint kFlagHasGbufAlbedo = (1u << 7);
 static const uint kFlagHasGbufNormal = (1u << 8);
 static const uint kFlagSwapRbTarget = (1u << 9);
+static const uint kFlagReflActive = (1u << 10);
+static const uint kFlagHasGbufMat = (1u << 11);
 groupshared float2 gs_col[8][24];
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
@@ -1666,21 +1783,28 @@ float3 ReconstructNormal(int2 depthPx, float linC) {
 float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrueNormal,
                           float4 trueNormalSample) {
   float3 P = ReconstructViewPos(uv, linZ);
-  float3 Nv = ReconstructNormal(depthPx, linZ);
-  if (dot(Nv, normalize(-P)) < 0.0) {
-    Nv = -Nv;
-  }
-  float3 Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
+  float3 Vv = -P * rsqrt(max(dot(P, P), 1e-8));
+  float3 Nw = float3(0.0, 1.0, 0.0);
+  bool resolved = false;
   if (hasValidTrueNormal) {
     float3 cand = trueNormalSample.xyz * 2.0 - 1.0;
     float l2 = dot(cand, cand);
     if (l2 > 1e-4) {
       cand *= rsqrt(l2);
-      if (dot(cand, Nw) < -0.35) {
+      float3 Vw = view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z;
+      if (dot(cand, Vw) < 0.0) {
         cand = -cand;
       }
       Nw = cand;
+      resolved = true;
     }
+  }
+  if (!resolved) {
+    float3 Nv = ReconstructNormal(depthPx, linZ);
+    if (dot(Nv, Vv) < 0.0) {
+      Nv = -Nv;
+    }
+    Nw = normalize(view_row0.xyz * Nv.x + view_row1.xyz * Nv.y + view_row2.xyz * Nv.z);
   }
   return Nw;
 }
@@ -1696,6 +1820,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   bool hasGbufAlbedo = (flags & kFlagHasGbufAlbedo) != 0u;
   bool hasGbufNormal = (flags & kFlagHasGbufNormal) != 0u;
   bool swapRb = (flags & kFlagSwapRbTarget) != 0u;
+  bool reflActive = (flags & kFlagReflActive) != 0u;
+  bool hasGbufMat = (flags & kFlagHasGbufMat) != 0u;
 
   if (gtaoActive && !halfResGtao) {
     int xC = clamp((int)dispatch_id.x, 0, (int)max(1u, gtao_size.x) - 1);
@@ -1722,11 +1848,12 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     return;
   }
   bool giSkipBySplit = (debug_view == 21u && uv.x > split_pos);
+  bool reflSkipBySplit = (debug_view == 39u && uv.x > split_pos);
 
   int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float linZ = 65000.0;
   bool isSky = false;
-  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive) && depth_size.x > 0u && depth_size.y > 0u;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive) && depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
     linZ = g_LinearZHiz.Load(int3(depthPx, 0));
     isSky = (linZ >= 64000.0);
@@ -1958,6 +2085,100 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       outRgb = float3(SoftKneeChannel(outRgb.r),
                       SoftKneeChannel(outRgb.g),
                       SoftKneeChannel(outRgb.b));
+    }
+  }
+
+  // Water surfaces use AC:FA's native half-res planar reflections (640x360 guest);
+  // SSR and DXR RT Reflections composite exclusively onto solid surfaces (!isWater).
+  if (reflActive && !reflSkipBySplit && !isSky && !isWater && refl_size.x > 0u && refl_size.y > 0u) {
+    float4 matSample = float4(0.72, 0.04, 0.0, 0.0);
+    if (hasGbufMat) {
+      uint mw = 0u, mh = 0u;
+      g_GbufMat.GetDimensions(mw, mh);
+      if (mw > 0u && mh > 0u) {
+        int2 mPx = ClampTexCoord(int2(uv * float2(mw, mh)), uint2(mw, mh));
+        matSample = g_GbufMat.Load(int3(mPx, 0));
+      }
+    }
+    float rough = (matSample.a > 0.15) ? clamp(matSample.r, 0.02, 1.0) : 0.72;
+    float specF0 = (matSample.a > 0.15) ? saturate(matSample.g) : 0.04;
+    float reflBoost = (matSample.a > 0.15) ? saturate(matSample.b) : 0.0;
+
+    if (rough <= refl_max_roughness || reflBoost > 0.05) {
+      float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
+      if (refl_size.x == size.x && refl_size.y == size.y) {
+        reflTap = g_ReflFinal.Load(int3(px, 0));
+      } else {
+        float2 rPos = uv * float2(refl_size) - 0.5;
+        int2 basePx = int2(floor(rPos));
+        float2 fPos = rPos - float2(basePx);
+        float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+        float sumW = 0.0;
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy) {
+          [unroll]
+          for (int dx = 0; dx <= 1; ++dx) {
+            int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
+            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+            int2 dtp = ClampTexCoord(tp * 2, depth_size);
+            float tz = g_LinearZHiz.Load(int3(dtp, 0));
+            float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+            float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
+            sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+            sumW += w;
+          }
+        }
+        reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
+      }
+
+      float conf = saturate(reflTap.a);
+      if (conf > 0.002) {
+        float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
+        // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
+        // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
+        float maxRefl = max(refl_max_brightness, 0.25);
+        float knee = maxRefl * 0.55;
+        float rPeak = max(reflCol.r, max(reflCol.g, reflCol.b));
+        if (rPeak > knee) {
+          float head = max(maxRefl - knee, 0.05);
+          float excess = rPeak - knee;
+          float compR = knee + (excess * head) / (excess + head);
+          reflCol *= (compR / rPeak);
+        }
+        if (swapRb) {
+          reflCol = reflCol.bgr;
+        }
+
+        if (!hasCachedNw) {
+          cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+          hasCachedNw = true;
+        }
+        float3 Pv = ReconstructViewPos(uv, linZ);
+        float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
+        float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
+        float ndv = saturate(dot(cachedNw, Vw));
+        float oneMinusNdv = 1.0 - ndv;
+        float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
+
+        float3 metalTint = hasValidTrueAlbedo ? max(trueAlbedoSample.rgb, float3(0.18, 0.18, 0.18)) : float3(0.55, 0.55, 0.55);
+        float metalness = saturate((specF0 - 0.18) * 3.0);
+        float3 F0 = lerp(max(specF0, 0.04).xxx, metalTint, metalness);
+        float3 F = F0 + (max((1.0 - rough).xxx, F0) - F0) * fresnel5;
+        F *= max(refl_fresnel_boost, 0.1);
+        if (reflBoost > 0.001) {
+          float fGlass = saturate(0.18 + 0.82 * (oneMinusNdv * oneMinusNdv * oneMinusNdv));
+          F = lerp(F, max(F, fGlass.xxx), reflBoost);
+        }
+
+        float roughFade = (reflBoost > 0.05) ? 1.0
+            : (1.0 - smoothstep(max(refl_max_roughness * 0.72, 0.05), max(refl_max_roughness, 0.08), rough));
+        float3 reflWeight = saturate(F * max(refl_strength, 0.0) * conf * roughFade);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * 0.45) + reflCol * reflWeight;
+        if (isUnorm) {
+          outRgb = SoftKneeRgb(outRgb);
+        }
+      }
     }
   }
 

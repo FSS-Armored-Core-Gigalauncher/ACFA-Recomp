@@ -692,7 +692,6 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
 
   int2 depthPx = sameDepthSize ? px : ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float rawCenter = sameDepthSize ? gs_rawZ[group_thread_id.y + 1u][group_thread_id.x + 1u] : LoadDepthSeamSafe(depthPx, isReversed);
-  float linCenter = LinearizeDepth(rawCenter, isReversed);
   bool isSky = IsSkyDepth(rawCenter, isReversed);
 
   float bestRaw = rawCenter;
@@ -738,21 +737,23 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
   float disocc = 0.0;
 
   if (hasDynVel && !IsSkyDepth(bestRaw, isReversed)) {
-    float dynZ = g_DynVelDepth.Load(int3(bestPx, 0));
-    if (!IsSkyDepth(dynZ, isReversed)) {
-      float dynLinZ = LinearizeDepth(dynZ, isReversed);
-      float bestLinZ = LinearizeDepth(bestRaw, isReversed);
-      if (abs(dynLinZ - bestLinZ) < max(bestLinZ * 0.025, 0.08)) {
-        isDynamic = 1.0;
-        float2 dynMv = g_DynVel.Load(int3(bestPx, 0));
-        if (abs(dynMv.x) > 100.0 || abs(dynMv.y) > 100.0) {
-          surfMv = staticMv;
-          disocc = 1.0;
+    float2 dynMv = g_DynVel.Load(int3(bestPx, 0));
+    if (dynMv.x != 0.0 || dynMv.y != 0.0) {
+      float dynZ = g_DynVelDepth.Load(int3(bestPx, 0));
+      if (!IsSkyDepth(dynZ, isReversed)) {
+        float dynLinZ = LinearizeDepth(dynZ, isReversed);
+        float bestLinZ = LinearizeDepth(bestRaw, isReversed);
+        if (abs(dynLinZ - bestLinZ) < max(bestLinZ * 0.025, 0.08)) {
+          isDynamic = 1.0;
+          if (abs(dynMv.x) > 100.0 || abs(dynMv.y) > 100.0) {
+            surfMv = staticMv;
+            disocc = 1.0;
+          } else {
+            surfMv = dynMv;
+          }
         } else {
-          surfMv = dynMv;
+          isDynamic = 0.25;
         }
-      } else {
-        isDynamic = 0.25;
       }
     }
   }
@@ -776,6 +777,8 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
     }
     return;
   }
+
+  float linCenter = LinearizeDepth(rawCenter, isReversed);
 
   float2 prevUv = uv - surfMv;
   float2 dispSize = float2(size);

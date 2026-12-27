@@ -6,6 +6,7 @@
 #include "generated/default/acfa_funcs.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -32,9 +33,10 @@ namespace {
 
 rex::gpu::AcfaFoundationBridge* GetBridge() {
 #ifdef _WIN32
-  static rex::gpu::AcfaFoundationBridge* cached = nullptr;
-  if (cached) {
-    return cached;
+  static std::atomic<rex::gpu::AcfaFoundationBridge*> cached{nullptr};
+  rex::gpu::AcfaFoundationBridge* bridge = cached.load(std::memory_order_acquire);
+  if (bridge) {
+    return bridge;
   }
   HMODULE module = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   if (!module) {
@@ -51,8 +53,11 @@ rex::gpu::AcfaFoundationBridge* GetBridge() {
   if (!proc) {
     return nullptr;
   }
-  cached = proc();
-  return cached;
+  bridge = proc();
+  if (bridge) {
+    cached.store(bridge, std::memory_order_release);
+  }
+  return bridge;
 #else
   return nullptr;
 #endif
@@ -81,17 +86,18 @@ SkySunAlignState& GetSkySunAlignState() {
 
 REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 light_dir)) {
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (shadow_mgr == 0 || !frame || !frame->base) {
-    original(shadow_mgr, camera, light_dir);
-    return;
-  }
-
-  rex::u8* base = frame->base;
   constexpr rex::u32 kCascadeSplitsOffset = 0xC530;
   constexpr rex::u32 kFadeOffset = 0xC548;  // 0xC548 = fade_start, 0xC54C = fade_range (meters)
   constexpr rex::u32 kBiasOffset = 0xC550;
   constexpr rex::u32 kCasterExtrusionOffset = 0xC570;
   constexpr rex::u32 kCameraFarOffset = 0x48;
+  if (!frame || !frame->base ||
+      !acfa::IsGuestSpanReadable(frame->base, shadow_mgr, kCasterExtrusionOffset + 4u, 4u)) {
+    original(shadow_mgr, camera, light_dir);
+    return;
+  }
+
+  rex::u8* base = frame->base;
 
   float cur[5];
   for (int i = 0; i < 5; ++i) {
@@ -107,9 +113,10 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   }
   const float cur_extrusion =
       rex::memory::load_and_swap<rex::f32>(base + shadow_mgr + kCasterExtrusionOffset);
+  const bool camera_readable = acfa::IsGuestSpanReadable(base, camera, 400u, 4u);
   const float cam_far =
-      (camera != 0) ? rex::memory::load_and_swap<rex::f32>(base + camera + kCameraFarOffset)
-                    : 10000.0f;
+      camera_readable ? rex::memory::load_and_swap<rex::f32>(base + camera + kCameraFarOffset)
+                      : 10000.0f;
 
   static rex::u32 last_mgr = 0;
   static float orig_splits[5] = {};
@@ -298,7 +305,7 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   {
     auto& sky = acfa::GetSkySunAlignState();
     const uint64_t cur_frame = sky.sun_frame.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (light_dir >= 0x10000u && light_dir <= 0xFFFFFE00u) {
+    if (acfa::IsGuestSpanReadable(base, light_dir, 12u, 4u)) {
       const float sx = rex::memory::load_and_swap<rex::f32>(base + light_dir + 0u);
       const float sy = rex::memory::load_and_swap<rex::f32>(base + light_dir + 4u);
       const float sz = rex::memory::load_and_swap<rex::f32>(base + light_dir + 8u);
@@ -319,7 +326,7 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
     }
   }
 
-  if (bridge && camera != 0) {
+  if (bridge && camera_readable) {
     float raw_v[16]{};
     float raw_vp[16]{};
     bool all_finite = true;
@@ -428,6 +435,9 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
   rex::u8* base = frame->base;
   // sub_8263EB60() returns 0x82D7F550; sub_82716FE8 adds +16 -> 0x82D7F560.
   constexpr rex::u32 kGlobalShadowConstBase = 0x82D7F560u;
+  if (!acfa::IsGuestSpanReadable(base, kGlobalShadowConstBase, 400u, 4u)) {
+    return;
+  }
 
   float rows[16 * 4];
   float c73[4];
@@ -495,13 +505,17 @@ REX_DETOUR(sub_82640718, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg
   }
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
-  if (tiling_mgr != 0u && frame && frame->base) {
+  if (frame && frame->base && acfa::IsGuestSpanReadable(frame->base, tiling_mgr, 6164u, 4u)) {
     rex::u8* base = frame->base;
     const rex::i32 idx = rex::memory::load_and_swap<rex::i32>(base + tiling_mgr + 0u);
     const rex::i32 count = rex::memory::load_and_swap<rex::i32>(base + tiling_mgr + 6160u);
     if (idx >= 0 && idx < count && idx < 16) {
       // sub_82640E80 computes entry = (tiling_mgr + 16) + idx * 384.
       const rex::u32 entry = tiling_mgr + 16u + static_cast<rex::u32>(idx) * 384u;
+      if (!acfa::IsGuestSpanReadable(base, entry, 52u, 4u)) {
+        original(tiling_mgr, arg1, arg2);
+        return;
+      }
       static rex::i32 orig_tiling_enabled[16] = {-1, -1, -1, -1, -1, -1, -1, -1,
                                                  -1, -1, -1, -1, -1, -1, -1, -1};
       const rex::u32 cur_flag = rex::memory::load_and_swap<rex::u32>(base + entry + 48u);
@@ -538,7 +552,8 @@ REX_DETOUR(sub_82750D08, void, (PPCContext& ctx)) {
     const rex::u32 p_rects = ctx.r6.u32;
     bridge->perf_begin_tiling_last_rects.store(num_rects, std::memory_order_relaxed);
     rex::ppc::detail::DetourFrame* frame = ctx.detour_frame;
-    if (num_rects > 0u && p_rects != 0u && frame && frame->base) {
+    if (num_rects > 0u && frame && frame->base &&
+        acfa::IsGuestSpanReadable(frame->base, p_rects, 16u, 4u)) {
       rex::u8* base = frame->base;
       const rex::i32 x1 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 0u);
       const rex::i32 y1 = rex::memory::load_and_swap<rex::i32>(base + p_rects + 4u);
@@ -556,13 +571,16 @@ REX_DETOUR(sub_82750D08, void, (PPCContext& ctx)) {
 }
 
 // Planar Water Reflection Resolution Upgrade:
-// sub_822020D0 (4-slot water reflection ring pool, fmt=57) and sub_821FA690 (HDR planar reflection,
-// fmt=93) both call sub_82710220(obj, 512, 288, fmt, msaa=2, edram_base=0). Upgrading guest size
-// 512x288 -> 640x360 makes the host reflection target exact half rendering resolution at every
-// scale (960x540 @ 1080p, 1280x720 @ 1440p, 1920x1080 @ 4K) while staying well inside the
-// 2048-tile EDRAM budget (360+360 = 720 tiles).
+// sub_822020D0 (4-slot ocean/water reflection ring pool, fmt=57, msaa=2) and sub_821FA690
+// (per-plane HDR planar reflection, fmt=93, msaa=2) call sub_82710220(obj, w, h, fmt, msaa=2, 0)
+// with w=512, h=288. Upgrading guest size -> 640x360 ensures EVERY ocean/water planar reflection
+// runs at exact half internal rendering resolution at every host scale (960x540 @ 1080p,
+// 1280x720 @ 1440p, 1920x1080 @ 4K) while staying well inside the 2048-tile EDRAM budget (720 tiles).
 REX_DETOUR(sub_82710220, void, (PPCContext& ctx)) {
-  if (ctx.r4.u32 == 512u && ctx.r5.u32 == 288u && (ctx.r6.u32 == 93u || ctx.r6.u32 == 57u)) {
+  const bool is_planar_rt =
+      (ctx.r6.u32 == 93u || ctx.r6.u32 == 57u) && ctx.r7.u32 == 2u &&
+      ctx.r4.u32 >= 128u && ctx.r4.u32 <= 512u && ctx.r5.u32 >= 72u && ctx.r5.u32 <= 288u;
+  if (is_planar_rt) {
     rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
     const bool half_res =
         !bridge || (bridge->planar_reflection_half_res.load(std::memory_order_relaxed) != 0u);
@@ -587,7 +605,7 @@ namespace {
 bool ResolveHighestDetailDrawable(const rex::u8* base, rex::u32 model_inst, rex::u32 state,
                                   rex::u32 slot, acfa::MeshLodState& lod_state,
                                   rex::u32& out_lod, rex::u32& out_drawable) {
-  if (!base || model_inst == 0u || model_inst > 0xFFFFFE00u || slot >= 4u) {
+  if (!acfa::IsGuestSpanReadable(base, model_inst, 292u, 4u) || slot >= 4u) {
     return false;
   }
   if (state == 4u) {
@@ -689,6 +707,7 @@ namespace {
 
 std::shared_mutex g_promoted_draw_infos_mtx;
 std::unordered_set<rex::u32> g_promoted_draw_infos;
+std::unordered_set<rex::u32> g_promoted_refl_draw_infos;
 
 struct PendingSynthSmd {
   acfa::Smd4SynthResult synth;
@@ -711,12 +730,12 @@ struct ModelLoadScope {
 // for optional sparse-retail replacement (e.g., m060 stripped 152-tri hallway shadows).
 bool TryReadRetailSmd4TriCount(const rex::u8* base, rex::u32 slot3_res,
                                uint32_t& out_tris) noexcept {
-  if (!base || slot3_res < 0x10000u || slot3_res > 0xFFFFFE00u) {
+  if (!acfa::IsGuestSpanReadable(base, slot3_res, 60u, 4u)) {
     return false;
   }
   // smd_obj + 16 is inner SMD4 object; +40 is pointer to 96B SMD4 header ("SMD4").
   const rex::u32 hdr_ptr = rex::memory::load_and_swap<rex::u32>(base + slot3_res + 16u + 40u);
-  if (hdr_ptr < 0x10000u || hdr_ptr > 0xFFFFFE00u) {
+  if (!acfa::IsGuestSpanReadable(base, hdr_ptr, 0x3Cu, 4u)) {
     return false;
   }
   if (std::memcmp(base + hdr_ptr, "SMD4", 4) != 0) {
@@ -729,27 +748,58 @@ bool TryReadRetailSmd4TriCount(const rex::u8* base, rex::u32 slot3_res,
 }  // namespace
 
 // Gate 1: MSB PARTS_PARAM_ST unpacker -> draw_info + 6 (u16 flags).
-// Bit 6 (0x0040) = IsShadowSrc, Bit 5 (0x0020) = IsShadowDest,
-// Bit 4 (0x0010) = vis1 (visible in main pass), Bits 14..15 (0xC000) = skybox/backdrop.
+// Bit 3 (0x0008) = IsReflectSrc (pass_type == 2 planar water reflection),
+// Bit 4 (0x0010) = vis1 (visible in main pass),
+// Bit 5 (0x0020) = IsShadowDest, Bit 6 (0x0040) = IsShadowSrc,
+// Bit 13 (0x2000) = IsReflectiveSurface (water plane itself),
+// Bits 14..15 (0xC000) = backdrop/skybox.
 REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
   original(draw_info, msb_part);
 
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (!frame || !frame->base || draw_info < 0x10000u || draw_info > 0xFFFFFE00u) {
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, draw_info, 8u, 2u)) {
     return;
   }
   rex::u8* base = frame->base;
   auto& ms = acfa::GetMapShadowState();
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
 
   const rex::u8 part_type = base[draw_info + 0u];
   rex::u16 flags = rex::memory::load_and_swap<rex::u16>(base + draw_info + 6u);
+  bool flags_dirty = false;
 
   const bool is_map_piece = (part_type == 0u);
   const bool is_object = (part_type == 1u);
+
+  // Planar Reflection Promotion — Gate 1 (independent of shadow promotion):
+  // Promote EVERY visible non-water scene part (vis1 && !IsReflectiveSurface) — including
+  // MapPieces (part_type == 0), Buildings/Objects (part_type == 1, e.g. all 724 Line Ark
+  // structures on m010, 484 objects on m040 B7, 178 objects on m070 Big Box), and
+  // Enemies/Ships/Arms Forts (part_type == 2) — into AC:FA's planar water reflection pass
+  // (pass_type == 2 -> flags & 0x0008). Gate 2 (sub_8254F5D0) provides the matching
+  // slot-1 -> slot-0 FLVER0 fallback when no dedicated *_r.flv reflection mesh exists.
+  const bool refl_part_type = (part_type == 0u || part_type == 1u || part_type == 2u);
+  const bool refl_eligible =
+      refl_part_type && ((flags & 0x0010u) != 0u) && ((flags & 0x2000u) == 0u);
+  const bool already_refl_src = ((flags & 0x0008u) != 0u);
+  if (refl_eligible && !already_refl_src) {
+    flags |= 0x0008u;
+    flags_dirty = true;
+    {
+      std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
+      g_promoted_refl_draw_infos.insert(draw_info);
+    }
+    if (bridge) {
+      bridge->planar_promoted_map_parts.fetch_add(1u, std::memory_order_relaxed);
+    }
+  } else {
+    std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
+    g_promoted_refl_draw_infos.erase(draw_info);
+  }
+
+  // Shadow Caster Promotion (never promote invisible parts or skyboxes/backdrops 0xC000).
   const bool want_type =
       is_map_piece || (is_object && ms.enable_object_shadows.load(std::memory_order_relaxed) != 0u);
-
-  // Never promote invisible parts (!vis1) or skyboxes/backdrops (0xC000).
   const bool eligible = want_type && ((flags & 0x0010u) != 0u) && ((flags & 0xC000u) == 0u);
   const bool already_caster = ((flags & 0x0040u) != 0u);
 
@@ -757,20 +807,17 @@ REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
     // Clear stale tracking if this guest address was recycled across missions.
     std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
     g_promoted_draw_infos.erase(draw_info);
-    return;
-  }
-
-  // Always promote at load time when enabled (or keep tracked so live A/B toggle in
-  // sub_8229CD10 can flip promoted casters ON/OFF in real time without mission reload).
-  const bool want_promote_recv =
-      ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u ||
-      (GetBridge() && GetBridge()->shadow_backend_mode.load(std::memory_order_relaxed) != 0u);
-  if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+  } else if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+    // Always promote at load time when enabled (or keep tracked so live A/B toggle in
+    // sub_8229CD10 can flip promoted casters ON/OFF in real time without mission reload).
+    const bool want_promote_recv =
+        ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u ||
+        (bridge && bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u);
     flags |= 0x0040u;
     if (want_promote_recv) {
       flags |= 0x0020u;
     }
-    rex::memory::store_and_swap<rex::u16>(base + draw_info + 6u, flags);
+    flags_dirty = true;
 
     if (is_map_piece) {
       ms.promoted_map_parts.fetch_add(1u, std::memory_order_relaxed);
@@ -779,6 +826,10 @@ REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
     }
     std::unique_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
     g_promoted_draw_infos.insert(draw_info);
+  }
+
+  if (flags_dirty) {
+    rex::memory::store_and_swap<rex::u16>(base + draw_info + 6u, flags);
   }
 }
 
@@ -799,14 +850,32 @@ REX_DETOUR(sub_8229DC30, void, (rex::u32 obj)) {
   original(obj);
 }
 
-// Live A/B toggle for Gate 1 promoted casters:
-// When enable_all_map_shadows == 1 (default), tail-calls original with ~1ns overhead.
-// When unchecked in F6, suppresses promoted draw_infos during pass_type == 3 (shadow pass)
-// so you can compare vanilla vs all-FLVER shadows live without reloading the mission.
+// Per-submesh visibility mutation hook (destructible parts / partial breaks):
+// sub_8254E9E0 toggles visibility bits in model_inst+28 and updates model_inst+403..408 via
+// sub_8254E328. When bits change on a live scene object during gameplay, notify AcfaMeshCache so
+// partially-broken Objects hand off from the intact static CPU BLAS (Track A) to live GPU draws
+// (Track B) without stale ghost RT shadows or RTAO.
+REX_DETOUR(sub_8254E9E0, rex::u32,
+           (rex::u32 model_inst, rex::u32 state, rex::u32 arg2, rex::u32 val0, rex::u32 val1)) {
+  const rex::u32 changed = original(model_inst, state, arg2, val0, val1);
+  if (changed > 0u && model_inst >= 0x10000u && model_inst <= 0xFFFFFE00u) {
+    acfa::NotifyModelInstSubmeshVisibilityChanged(model_inst);
+  }
+  return changed;
+}
+
+// Live A/B toggle for Gate 1 promoted shadow casters (pass_type == 3) and promoted
+// planar reflection MapPieces (pass_type == 2):
+// When both are enabled (default), tail-calls original with ~1ns overhead.
 REX_EXTERN(__imp__sub_8229CD10);
 REX_HOOK_RAW(sub_8229CD10) {
   auto& ms = acfa::GetMapShadowState();
-  if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  const bool allow_promoted_shadows =
+      ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u;
+  const bool allow_promoted_planar =
+      !bridge || (bridge->planar_reflect_all_mappieces.load(std::memory_order_relaxed) != 0u);
+  if (allow_promoted_shadows && allow_promoted_planar) {
     __imp__sub_8229CD10(ctx, base);
     return;
   }
@@ -814,28 +883,91 @@ REX_HOOK_RAW(sub_8229CD10) {
   const rex::u32 obj = ctx.r3.u32;
   const rex::u32 render_ctx = ctx.r4.u32;
   __imp__sub_8229CD10(ctx, base);
-  if (ctx.r3.u32 == 0u || obj < 0x10000u || render_ctx < 0x10000u) {
+  if (ctx.r3.u32 == 0u || !acfa::IsGuestSpanReadable(base, obj, 328u, 4u) ||
+      !acfa::IsGuestSpanReadable(base, render_ctx, 4u, 4u)) {
     return;
   }
 
-  // Only inspect pass_type if this object's draw_info (obj + 320) was promoted by us.
   const rex::u32 draw_info = obj + 320u;
-  bool was_promoted = false;
+  bool suppress_shadow = false;
+  bool suppress_planar = false;
   {
     std::shared_lock<std::shared_mutex> lk(g_promoted_draw_infos_mtx);
-    was_promoted = (g_promoted_draw_infos.find(draw_info) != g_promoted_draw_infos.end());
+    if (!allow_promoted_shadows) {
+      suppress_shadow = (g_promoted_draw_infos.find(draw_info) != g_promoted_draw_infos.end());
+    }
+    if (!allow_promoted_planar) {
+      suppress_planar =
+          (g_promoted_refl_draw_infos.find(draw_info) != g_promoted_refl_draw_infos.end());
+    }
   }
-  if (!was_promoted) {
+  if (!suppress_shadow && !suppress_planar) {
     return;
   }
 
   const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, sub_821B45D0, render_ctx);
-  if (pass_info >= 0x10000u && pass_info <= 0xFFFFFE00u) {
+  if (acfa::IsGuestSpanReadable(base, pass_info, 16u, 4u)) {
     const rex::u32 pass_type = rex::memory::load_and_swap<rex::u32>(base + pass_info + 12u);
-    if (pass_type == 3u) {
+    if ((suppress_shadow && pass_type == 3u) || (suppress_planar && pass_type == 2u)) {
       ctx.r3.u64 = 0u;
     }
   }
+}
+
+// Planar Reflection Promotion — Gate 2 (slot 1 -> slot 0 FLVER0 visibility fallback):
+// Retail sub_8254F5D0 (model_inst->vtable[1]) checks model_inst[state][lod][slot=1] directly
+// via sub_8254E1E0 during pass_type == 2 and returns 0 (invisible) whenever no dedicated
+// *_r.flv reflection mesh exists — culling ~99% of MapPieces, Buildings, and Objects before
+// sub_8254F1F0/sub_8254F148 ever run. When pass_type == 2 fails solely because slot 1 is NULL,
+// temporarily run AC:FA's own pass_type == 1 path (loc_8254F774) against the mirrored reflection
+// camera frustum in render_ctx+1024 to select slot 0 and cache (+388 drawable, +392 lod, +396 slot=0).
+REX_EXTERN(__imp__sub_8254F5D0);
+REX_HOOK_RAW(sub_8254F5D0) {
+  const rex::u32 model_inst = ctx.r3.u32;
+  const rex::u32 render_ctx = ctx.r4.u32;
+  const rex::u32 xform = ctx.r5.u32;
+
+  __imp__sub_8254F5D0(ctx, base);
+  if (ctx.r3.u32 != 0u || !acfa::IsGuestSpanReadable(base, model_inst, 292u, 4u) ||
+      !acfa::IsGuestSpanReadable(base, render_ctx, 4u, 4u)) {
+    return;
+  }
+
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  if (bridge && bridge->planar_reflect_all_mappieces.load(std::memory_order_relaxed) == 0u) {
+    return;
+  }
+
+  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, sub_821B45D0, render_ctx);
+  if (!acfa::IsGuestSpanReadable(base, pass_info, 16u, 4u)) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+  const rex::u32 pass_type = rex::memory::load_and_swap<rex::u32>(base + pass_info + 12u);
+  if (pass_type != 2u) {
+    ctx.r3.u64 = 0u;
+    return;
+  }
+
+  // Only fall back to slot 0 if slot 1 is genuinely absent for the model's current state;
+  // if slot 1 exists, retail sub_8254F5D0 already rejected it via mirrored frustum culling.
+  const rex::u32 cur_state = rex::memory::load_and_swap<rex::u32>(base + model_inst + 288u);
+  if (cur_state < 3u) {
+    for (rex::u32 lod = 0u; lod < 4u; ++lod) {
+      const rex::u32 off1 = ((cur_state * 5u + lod + 3u) * 4u + 1u) * 4u;
+      if (rex::memory::load_and_swap<rex::u32>(base + model_inst + off1) != 0u) {
+        ctx.r3.u64 = 0u;
+        return;
+      }
+    }
+  }
+
+  rex::memory::store_and_swap<rex::u32>(base + pass_info + 12u, 1u);
+  ctx.r3.u64 = model_inst;
+  ctx.r4.u64 = render_ctx;
+  ctx.r5.u64 = xform;
+  __imp__sub_8254F5D0(ctx, base);
+  rex::memory::store_and_swap<rex::u32>(base + pass_info + 12u, 2u);
 }
 
 // Gate 2A: Capture raw FLVER0 bytes inside sub_825327F8 before the BND/loose loader
@@ -848,14 +980,14 @@ REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u3
 
   auto& ms = acfa::GetMapShadowState();
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (frame && frame->base && raw_flv_ptr >= 0x10000u && raw_flv_ptr <= 0xFFFF0000u) {
+  if (frame && frame->base && acfa::IsGuestSpanReadable(frame->base, raw_flv_ptr, 0x80u, 4u)) {
     const rex::u8* flv = frame->base + raw_flv_ptr;
     if (std::memcmp(flv, "FLVER\0", 6) == 0 && flv[6] == 'B') {
       const rex::u32 data_off = rex::memory::load_and_swap<rex::u32>(flv + 0x0Cu);
       const rex::u32 data_sz = rex::memory::load_and_swap<rex::u32>(flv + 0x10u);
       const uint64_t total_sz = static_cast<uint64_t>(data_off) + static_cast<uint64_t>(data_sz);
       if (data_off >= 0x80u && data_sz > 0u && total_sz <= (64ull * 1024ull * 1024ull) &&
-          static_cast<uint64_t>(raw_flv_ptr) + total_sz <= 0xFFFFFFFFull) {
+          acfa::IsGuestSpanReadable(frame->base, raw_flv_ptr, static_cast<uint32_t>(total_sz), 4u)) {
         // Always extract lightweight backend-agnostic geometry into the Unified Host Mesh Cache
         // so live switching between CSM / DXR / VSM works mid-mission without reload.
         have_host_mesh = acfa::ExtractHostMeshFromFlver0(flv, static_cast<size_t>(total_sz),
@@ -902,7 +1034,7 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
   }
 
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (!frame || !frame->base) {
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, model_res, 0x100u, 4u)) {
     return ret;
   }
   rex::u8* base = frame->base;
@@ -914,12 +1046,12 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
   for (rex::u32 state = 0u; state < 3u; ++state) {
     const rex::u32 state_table =
         rex::memory::load_and_swap<rex::u32>(base + model_res + (state + 8u) * 4u);
-    if (state_table < 0x10000u || state_table > 0xFFFFFE00u) {
+    if (!acfa::IsGuestSpanReadable(base, state_table, 20u, 4u)) {
       continue;
     }
     for (rex::u32 lod = 0u; lod < 5u; ++lod) {
       const rex::u32 lod_ptr = rex::memory::load_and_swap<rex::u32>(base + state_table + lod * 4u);
-      if (lod_ptr < 0x10000u || lod_ptr > 0xFFFFFE00u) {
+      if (!acfa::IsGuestSpanReadable(base, lod_ptr, 16u, 4u)) {
         continue;
       }
       const rex::u32 slot0_res = rex::memory::load_and_swap<rex::u32>(base + lod_ptr + 0u);
@@ -1087,24 +1219,45 @@ REX_HOOK_RAW(sub_822033D8) {
 // matches retail semantics for valid strings and returns end_ptr (-1 bone index) on misses.
 namespace {
 #ifdef _WIN32
+bool IsHostByteReadable(const void* ptr) noexcept {
+  return acfa::IsHostMemoryReadable(ptr, 1u);
+}
+
 bool SafeGuestStrEq(const char* a, const char* b) noexcept {
-  __try {
-    for (size_t i = 0; i < 256u; ++i) {
-      const char ca = a[i];
-      const char cb = b[i];
-      if (ca != cb) {
+  // Never rely on SEH (__try/__except) to catch bad guest reads: ReXGlue installs a Vectored
+  // Exception Handler (VEH) that runs BEFORE SEH and terminates the process on any uncommitted
+  // guest address (e.g. a float 1.0f = 0x3F800000 in a non-pointer/garbage bone-name slot).
+  // Pre-validate every touched 4 KB page via the hoisted VirtualQuery cache so no fault is raised.
+  uintptr_t last_page_a = UINTPTR_MAX;
+  uintptr_t last_page_b = UINTPTR_MAX;
+  for (size_t i = 0; i < 256u; ++i) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a + i) & ~uintptr_t(0xFFFu);
+    if (pa != last_page_a) {
+      if (!IsHostByteReadable(a + i)) {
         return false;
       }
-      if (ca == '\0') {
-        return true;
-      }
+      last_page_a = pa;
     }
-    return false;
-  } __except (EXCEPTION_EXECUTE_HANDLER) {
-    return false;
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b + i) & ~uintptr_t(0xFFFu);
+    if (pb != last_page_b) {
+      if (!IsHostByteReadable(b + i)) {
+        return false;
+      }
+      last_page_b = pb;
+    }
+    const char ca = a[i];
+    const char cb = b[i];
+    if (ca != cb) {
+      return false;
+    }
+    if (ca == '\0') {
+      return true;
+    }
   }
+  return false;
 }
 #else
+bool IsHostByteReadable(const void*) noexcept { return true; }
 bool SafeGuestStrEq(const char* a, const char* b) noexcept {
   return std::strncmp(a, b, 256u) == 0;
 }
@@ -1131,7 +1284,16 @@ REX_HOOK_RAW(sub_82556868) {
 
   if (cur < end_ptr && is_valid_guest_ptr(cur) && is_valid_guest_ptr(end_ptr)) {
     const rex::u32 max_steps = std::min<rex::u32>((end_ptr - cur) / 4u, 4096u);
+    uintptr_t last_cur_page = UINTPTR_MAX;
     for (rex::u32 step = 0u; step < max_steps && cur < end_ptr; ++step) {
+      const uintptr_t cur_page = reinterpret_cast<uintptr_t>(base + cur) & ~uintptr_t(0xFFFu);
+      if (cur_page != last_cur_page) {
+        if (!IsHostByteReadable(base + cur) || !IsHostByteReadable(base + cur + 3u)) {
+          cur = end_ptr;
+          break;
+        }
+        last_cur_page = cur_page;
+      }
       const rex::u32 entry = rex::memory::load_and_swap<rex::u32>(base + cur);
       if (entry == needle) {
         break;
@@ -1157,7 +1319,9 @@ REX_HOOK_RAW(sub_82556868) {
     const uint32_t n = s_diag_logs.fetch_add(1u, std::memory_order_relaxed);
     if (n < 16u) {
       const char* nstr =
-          is_valid_guest_ptr(needle) ? reinterpret_cast<const char*>(base + needle) : "<invalid>";
+          (is_valid_guest_ptr(needle) && IsHostByteReadable(base + needle))
+              ? reinterpret_cast<const char*>(base + needle)
+              : "<invalid>";
       REXSYS_WARN(
           "AcfaBoneLookup: sub_82556868 miss cur=0x{:08X} end=0x{:08X} needle=0x{:08X} ('{}') "
           "skipped_null={}",
@@ -1183,25 +1347,26 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
     return table;
   }
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (!frame || !frame->base) {
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, helper, 16u, 4u) ||
+      !acfa::IsGuestSpanReadable(frame->base, table, 12u, 4u)) {
     return table;
   }
   rex::u8* base = frame->base;
-  auto is_valid_ptr = [](rex::u32 p) -> bool {
-    return (p >= 0x10000u && p <= 0x7EFFFF00u) || (p >= 0x80000000u && p <= 0xFFCFFF00u);
-  };
 
   constexpr rex::u32 kIdentityMatAddr = 0x82BB85A0u;
   const rex::u32 skel = rex::memory::load_and_swap<rex::u32>(base + helper + 4u);
   const rex::u32 syncer = rex::memory::load_and_swap<rex::u32>(base + helper + 12u);
-  const rex::u32 bone_cnt =
-      is_valid_ptr(skel) ? rex::memory::load_and_swap<rex::u32>(base + skel + 4u) : 0u;
-  const rex::u32 bone_array =
-      is_valid_ptr(syncer) ? rex::memory::load_and_swap<rex::u32>(base + syncer + 12u) : 0u;
+  const rex::u32 bone_cnt = acfa::IsGuestSpanReadable(base, skel, 8u, 4u)
+                                ? rex::memory::load_and_swap<rex::u32>(base + skel + 4u)
+                                : 0u;
+  const rex::u32 bone_array = acfa::IsGuestSpanReadable(base, syncer, 16u, 4u)
+                                  ? rex::memory::load_and_swap<rex::u32>(base + syncer + 12u)
+                                  : 0u;
 
   const rex::u32 tbl_cnt = rex::memory::load_and_swap<rex::u32>(base + table + 4u);
   const rex::u32 tbl_ptrs = rex::memory::load_and_swap<rex::u32>(base + table + 8u);
-  if (tbl_cnt == 0u || tbl_cnt > 1024u || !is_valid_ptr(tbl_ptrs)) {
+  if (tbl_cnt == 0u || tbl_cnt > 1024u ||
+      !acfa::IsGuestSpanReadable(base, tbl_ptrs, tbl_cnt * 4u, 4u)) {
     return table;
   }
 
@@ -1214,7 +1379,7 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
     if (ptr == kIdentityMatAddr) {
       continue;
     }
-    const bool in_bounds = (bone_cnt > 0u && is_valid_ptr(bone_array) &&
+    const bool in_bounds = (bone_cnt > 0u && acfa::IsGuestSpanReadable(base, bone_array, 64u, 4u) &&
                             static_cast<uint64_t>(ptr) >= valid_lo &&
                             static_cast<uint64_t>(ptr) + 64ull <= valid_hi &&
                             ((ptr - bone_array) & 63u) == 0u);
@@ -1250,7 +1415,8 @@ REX_DETOUR(sub_82630E40, void, (rex::u32 flare_mgr, rex::u32 camera, rex::u32 fl
   }
 
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (!frame || !frame->base) {
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, camera, 1356u, 4u) ||
+      !acfa::IsGuestSpanReadable(frame->base, flare_inst, 116u, 4u)) {
     return;
   }
   rex::u8* base = frame->base;
@@ -1348,7 +1514,7 @@ REX_DETOUR(sub_82202728, void, (rex::u32 scene_renderer, rex::u32 render_ctx, re
   }
 
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
-  if (!frame || !frame->base) {
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, obj, 328u, 4u)) {
     original(scene_renderer, render_ctx, obj);
     return;
   }

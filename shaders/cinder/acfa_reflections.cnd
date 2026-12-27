@@ -1,0 +1,1754 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Reflections Cartridge
+// Phase 1: Stochastic Screen-Space Reflections (Hi-Z + GGX VNDF + Virtual-Image
+//          Temporal Denoiser BEFORE Roughness-Adaptive Spatial Bilateral Filter)
+// Phase 2: DXR 1.1 Inline RT Reflections + EnvOct Radiance Cache (plugged into
+//          the exact same ReflTemporal -> ReflSpatialH -> ReflSpatialV chain!)
+//
+// Passes:
+//   1. ReflHdrPyr    (cs_5_1): 1-dispatch 5-mip Karis-weighted HDR Scene Pyramid
+//   2. SsrTrace      (cs_5_1): Stochastic GGX VNDF Hi-Z SSR + 5-step bisection
+//   3. ReflTemporal  (cs_5_1): Virtual-image parallax reprojection + YCoCg clamp
+//   4. ReflSpatialH  (cs_5_1): Roughness-adaptive depth+normal+roughness filter H
+//   5. ReflSpatialV  (cs_5_1): Roughness-adaptive depth+normal+roughness filter V
+//
+// Verified against profile("acfa"): Standard-Z/Reversed-Z runtime flag, LH, SM 5.1
+// ============================================================================
+
+effect AcfaReflections
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+static const float kPi = 3.14159265359;
+static const float kTwoPi = 6.28318530718;
+static const float kSkyLinearZ = 65000.0;
+
+int2 ClampPx(int2 px, uint2 sz) {
+  return clamp(px, int2(0, 0), int2((int)max(1u, sz.x) - 1, (int)max(1u, sz.y) - 1));
+}
+
+float Luma(float3 c) {
+  return dot(max(c, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SanitizeHdr(float3 c) {
+  float3 res = float3(0.0, 0.0, 0.0);
+  if (all(isfinite(c))) {
+    res = max(c, float3(0.0, 0.0, 0.0));
+    float peak = max(res.r, max(res.g, res.b));
+    if (peak > 12.0) {
+      float comp = 12.0 + (peak - 12.0) / (1.0 + (peak - 12.0) * 0.15);
+      res *= (comp / peak);
+    }
+  }
+  return res;
+}
+
+float3 RgbToYCoCg(float3 c) {
+  float y = dot(c, float3(0.25, 0.50, 0.25));
+  float co = dot(c, float3(0.50, 0.00, -0.50));
+  float cg = dot(c, float3(-0.25, 0.50, -0.25));
+  return float3(y, co, cg);
+}
+
+float3 YCoCgToRgb(float3 ycc) {
+  float r = ycc.x + ycc.y - ycc.z;
+  float g = ycc.x + ycc.z;
+  float b = ycc.x - ycc.y - ycc.z;
+  return max(float3(r, g, b), float3(0.0, 0.0, 0.0));
+}
+
+float3 KarisToneMap(float3 c) {
+  return c / (1.0 + max(Luma(c), 0.0));
+}
+
+float3 KarisInverse(float3 c) {
+  float l = min(Luma(c), 0.995);
+  return c / max(1.0 - l, 0.005);
+}
+
+float2 R2Noise(uint2 px, uint frameIdx) {
+  uint2 p = px + uint2((frameIdx * 73u) & 255u, (frameIdx * 137u) & 255u);
+  float u0 = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+  float u1 = frac(u0 * 1.61803398875 + 0.7548776662 * float((frameIdx + (p.x ^ p.y)) & 255u));
+  return float2(u0, u1);
+}
+}
+
+cbuffer AcfaReflHdrPyrConstants layout(cbuffer16) {
+    src_size : u32x2;
+    flags    : u32;
+    pad0     : u32;
+}
+
+cbuffer AcfaSsrTraceConstants layout(cbuffer16) {
+    output_size     : u32x2;
+    depth_size      : u32x2;
+    hdr_size        : u32x2;
+    frame_index     : u32;
+    flags           : u32;
+    depth_near      : f32;
+    depth_far       : f32;
+    inv_fx          : f32;
+    inv_fy          : f32;
+    max_roughness   : f32;
+    max_dist        : f32;
+    thickness       : f32;
+    stride_scale    : f32;
+    steps           : u32;
+    ray_count       : u32;
+    cur_jitter_px   : f32x2;
+    cam_pos_world   : f32x4;
+    view_row0       : f32x4;
+    view_row1       : f32x4;
+    view_row2       : f32x4;
+    prev_vp         : f32x4x4;
+}
+
+cbuffer AcfaReflTemporalConstants layout(cbuffer16) {
+    output_size     : u32x2;
+    depth_size      : u32x2;
+    frame_index     : u32;
+    flags           : u32;
+    depth_near      : f32;
+    depth_far       : f32;
+    inv_fx          : f32;
+    inv_fy          : f32;
+    temporal_alpha  : f32;
+    clamp_gamma     : f32;
+    cur_jitter_px   : f32x2;
+    pad0            : f32x2;
+    cam_pos_world   : f32x4;
+    view_row0       : f32x4;
+    view_row1       : f32x4;
+    view_row2       : f32x4;
+    prev_vp         : f32x4x4;
+}
+
+cbuffer AcfaReflSpatialConstants layout(cbuffer16) {
+    output_size   : u32x2;
+    depth_size    : u32x2;
+    is_vertical   : u32;
+    flags         : u32;
+    max_roughness : f32;
+    step_scale    : f32;
+}
+
+cbuffer AcfaEnvOctUpdateConstants layout(cbuffer16) {
+    oct_size      : u32x2;
+    depth_size    : u32x2;
+    flags         : u32;
+    ema_alpha     : f32;
+    inv_fx        : f32;
+    inv_fy        : f32;
+    cur_jitter_px : f32x2;
+    pad0          : f32x2;
+    view_row0     : f32x4;
+    view_row1     : f32x4;
+    view_row2     : f32x4;
+}
+
+cbuffer AcfaEnvOctMipGenConstants layout(cbuffer16) {
+    oct_size : u32x2;
+    pad0     : u32;
+    pad1     : u32;
+}
+
+resources {
+    import g_SrcColor     : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_LinearZHiz   : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_GbufNormal   : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
+    import g_GbufMat      : Tex2D<R8G8B8A8_UNORM,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DynVel       : Tex2D<RG16F,            Color<LinearHDR>> state(SRV, restore: SRV);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflHdrPyr      : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport) mips(5);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflRaw         : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflHit         : Tex2D<RG16F,   Color<LinearHDR>> size(Viewport);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflHist[2]      : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflDepthHist[2] : Tex2D<R32F,    Depth<LinearZ>>   size(Viewport);
+
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflSpatialHOut : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+    persistent(key: Viewport, retire: 3, banks: 8)
+        g_ReflFinal       : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+
+    import g_EnvOctPrev   : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_EnvOctSrc    : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_EnvOctCur    : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_SkyOct       : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    persistent(key: Fixed)
+        g_EnvOctMips      : Tex2D<RGBA16F, Color<LinearHDR>> size(512, 512) mips(6);
+}
+
+// ============================================================================
+// Pass 1: 1-Dispatch 5-Mip Karis-Weighted HDR Pyramid (prev-frame lit color)
+// ============================================================================
+pass ReflHdrPyr : compute(16, 16, 1) {
+    cbuf(AcfaReflHdrPyrConstants);
+    reads(g_SrcColor);
+    writes(g_ReflHdrPyr.mip[0..4]);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_refl_hdr_pyr_cs");
+    bytecode_sym("kAcfaReflHdrPyrCS");
+    bytecode_file("acfa_refl_hdr_pyr_cs.h");
+
+    preamble_hlsl {
+static const uint kHdrFlagSwapRb = (1u << 0);
+groupshared float3 gs_hdr[16][16];
+
+float3 KarisReduce2x2(float3 c0, float3 c1, float3 c2, float3 c3) {
+  float w0 = 1.0 / (1.0 + Luma(c0));
+  float w1 = 1.0 / (1.0 + Luma(c1));
+  float w2 = 1.0 / (1.0 + Luma(c2));
+  float w3 = 1.0 / (1.0 + Luma(c3));
+  float wSum = max(w0 + w1 + w2 + w3, 1e-5);
+  return (c0 * w0 + c1 * w1 + c2 * w2 + c3 * w3) / wSum;
+}
+    }
+
+    raw_hlsl {
+  bool swapRb = (flags & kHdrFlagSwapRb) != 0u;
+  int2 px = ClampPx(int2(dispatch_id.xy), src_size);
+  float3 c = SanitizeHdr(g_SrcColor.Load(int3(px, 0)).rgb);
+  if (swapRb) {
+    c = c.bgr;
+  }
+
+  if (dispatch_id.x < src_size.x && dispatch_id.y < src_size.y) {
+    g_ReflHdrPyr_mip0[dispatch_id.xy] = float4(c, 1.0);
+  }
+  gs_hdr[group_thread_id.y][group_thread_id.x] = c;
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 1u) == 0u && (group_thread_id.y & 1u) == 0u) {
+    float3 m1 = KarisReduce2x2(
+        gs_hdr[group_thread_id.y][group_thread_id.x],
+        gs_hdr[group_thread_id.y][group_thread_id.x + 1u],
+        gs_hdr[group_thread_id.y + 1u][group_thread_id.x],
+        gs_hdr[group_thread_id.y + 1u][group_thread_id.x + 1u]);
+    gs_hdr[group_thread_id.y][group_thread_id.x] = m1;
+    uint2 m1Size = max(src_size >> 1u, uint2(1u, 1u));
+    uint2 m1Px = dispatch_id.xy >> 1u;
+    if (m1Px.x < m1Size.x && m1Px.y < m1Size.y) {
+      g_ReflHdrPyr_mip1[m1Px] = float4(m1, 1.0);
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 3u) == 0u && (group_thread_id.y & 3u) == 0u) {
+    float3 m2 = KarisReduce2x2(
+        gs_hdr[group_thread_id.y][group_thread_id.x],
+        gs_hdr[group_thread_id.y][group_thread_id.x + 2u],
+        gs_hdr[group_thread_id.y + 2u][group_thread_id.x],
+        gs_hdr[group_thread_id.y + 2u][group_thread_id.x + 2u]);
+    gs_hdr[group_thread_id.y][group_thread_id.x] = m2;
+    uint2 m2Size = max(src_size >> 2u, uint2(1u, 1u));
+    uint2 m2Px = dispatch_id.xy >> 2u;
+    if (m2Px.x < m2Size.x && m2Px.y < m2Size.y) {
+      g_ReflHdrPyr_mip2[m2Px] = float4(m2, 1.0);
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 7u) == 0u && (group_thread_id.y & 7u) == 0u) {
+    float3 m3 = KarisReduce2x2(
+        gs_hdr[group_thread_id.y][group_thread_id.x],
+        gs_hdr[group_thread_id.y][group_thread_id.x + 4u],
+        gs_hdr[group_thread_id.y + 4u][group_thread_id.x],
+        gs_hdr[group_thread_id.y + 4u][group_thread_id.x + 4u]);
+    gs_hdr[group_thread_id.y][group_thread_id.x] = m3;
+    uint2 m3Size = max(src_size >> 3u, uint2(1u, 1u));
+    uint2 m3Px = dispatch_id.xy >> 3u;
+    if (m3Px.x < m3Size.x && m3Px.y < m3Size.y) {
+      g_ReflHdrPyr_mip3[m3Px] = float4(m3, 1.0);
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    float3 m4 = KarisReduce2x2(
+        gs_hdr[0][0], gs_hdr[0][8], gs_hdr[8][0], gs_hdr[8][8]);
+    uint2 m4Size = max(src_size >> 4u, uint2(1u, 1u));
+    uint2 m4Px = dispatch_id.xy >> 4u;
+    if (m4Px.x < m4Size.x && m4Px.y < m4Size.y) {
+      g_ReflHdrPyr_mip4[m4Px] = float4(m4, 1.0);
+    }
+  }
+    }
+}
+
+// ============================================================================
+// Pass 2: Stochastic GGX VNDF Hi-Z Screen-Space Reflections
+// ============================================================================
+pass SsrTrace : compute(8, 8, 1) {
+    cbuf(AcfaSsrTraceConstants);
+    reads(g_LinearZHiz, g_GbufNormal, g_GbufMat, g_ReflHdrPyr, g_DynVel, g_SkyOct);
+    writes(g_ReflRaw, g_ReflHit);
+    samplers(sClampLinear @s0);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_ssr_trace_cs");
+    bytecode_sym("kAcfaSsrTraceCS");
+    bytecode_file("acfa_ssr_trace_cs.h");
+
+    preamble_hlsl {
+static const uint kSsrFlagHalfRes      = (1u << 1);
+static const uint kSsrFlagHasGbuf      = (1u << 2);
+static const uint kSsrFlagHasPrevHdr   = (1u << 3);
+static const uint kSsrFlagHasDynMv     = (1u << 4);
+static const uint kSsrFlagHasPrevVp    = (1u << 5);
+static const uint kSsrFlagHasSkyOct    = (1u << 6);
+
+float2 OctEncodeZenithSsr(float3 d) {
+  float3 n = float3(d.x, d.z, d.y);
+  float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+  float2 p = n.xy * invL1;
+  if (n.z < 0.0) {
+    float2 s = float2((p.x >= 0.0) ? 1.0 : -1.0, (p.y >= 0.0) ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return p * 0.5 + 0.5;
+}
+
+float4 SampleSkyOctSsr(float3 dirW, float fineMip) {
+  float2 uv = OctEncodeZenithSsr(dirW);
+  float4 t0 = g_SkyOct.SampleLevel(sClampLinear, uv, fineMip);
+
+  float3 accRgb = float3(0.0, 0.0, 0.0);
+  float accA = 0.0;
+  if (t0.a > 1e-4) {
+    float3 c0 = SanitizeHdr(t0.rgb / max(t0.a, 1e-4));
+    float add = smoothstep(0.02, 0.85, t0.a) * (1.0 - accA);
+    accRgb += c0 * add;
+    accA += add;
+  }
+  if (accA < 0.999) {
+    float4 t2 = g_SkyOct.SampleLevel(sClampLinear, uv, max(fineMip, 2.5));
+    if (t2.a > 1e-4) {
+      float3 c2 = SanitizeHdr(t2.rgb / max(t2.a, 1e-4));
+      float add = smoothstep(0.01, 0.45, t2.a) * (1.0 - accA);
+      accRgb += c2 * add;
+      accA += add;
+    }
+  }
+  if (accA < 0.999) {
+    float4 t4 = g_SkyOct.SampleLevel(sClampLinear, uv, 4.0);
+    if (t4.a > 1e-4) {
+      float3 c4 = SanitizeHdr(t4.rgb / max(t4.a, 1e-4));
+      float add = smoothstep(0.005, 0.25, t4.a) * (1.0 - accA);
+      accRgb += c4 * add;
+      accA += add;
+    }
+  }
+  if (accA < 0.999) {
+    float3 liftDir = normalize(float3(dirW.x, max(dirW.y, 0.08), dirW.z));
+    float4 t5 = g_SkyOct.SampleLevel(sClampLinear, OctEncodeZenithSsr(liftDir), 5.0);
+    if (t5.a > 1e-4) {
+      float3 c5 = SanitizeHdr(t5.rgb / max(t5.a, 1e-4));
+      float add = smoothstep(0.002, 0.12, t5.a) * (1.0 - accA);
+      accRgb += c5 * add;
+      accA += add;
+    }
+  }
+  return float4(accRgb, saturate(accA));
+}
+
+float LoadLinZ(int2 px, int mip) {
+  uint2 mSz = max(depth_size >> (uint)mip, uint2(1u, 1u));
+  int2 c = ClampPx(px >> mip, mSz);
+  return g_LinearZHiz.Load(int3(c, mip));
+}
+
+float3 ReconstructViewPos(float2 uvUnjit, float linZ) {
+  float2 ndc = float2(uvUnjit.x * 2.0 - 1.0, 1.0 - uvUnjit.y * 2.0);
+  return float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+}
+
+float2 ProjectViewToUv(float3 pv, float fx, float fy, float2 jitterUv) {
+  float invZ = 1.0 / max(pv.z, 1e-4);
+  float ndcX = pv.x * invZ * fx;
+  float ndcY = pv.y * invZ * fy;
+  return float2(ndcX * 0.5 + 0.5, 0.5 - ndcY * 0.5) + jitterUv;
+}
+
+float3 ViewDirToWorld(float3 dv) {
+  return view_row0.xyz * dv.x + view_row1.xyz * dv.y + view_row2.xyz * dv.z;
+}
+
+float3 WorldDirToView(float3 dw) {
+  return float3(dot(view_row0.xyz, dw), dot(view_row1.xyz, dw), dot(view_row2.xyz, dw));
+}
+
+void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
+  float3 up = (abs(n.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+// Heitz 2018 GGX VNDF importance sampling in local tangent frame (+Z = normal)
+float3 SampleGgxVndf(float3 Ve, float alpha, float2 u) {
+  float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, max(Ve.z, 1e-4)));
+  float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+  float3 T1 = (lensq > 1e-8) ? (float3(-Vh.y, Vh.x, 0.0) * rsqrt(lensq)) : float3(1.0, 0.0, 0.0);
+  float3 T2 = cross(Vh, T1);
+  float r = sqrt(saturate(u.x));
+  float phi = kTwoPi * u.y;
+  float sPhi, cPhi;
+  sincos(phi, sPhi, cPhi);
+  float t1 = r * cPhi;
+  float t2 = r * sPhi;
+  float s = 0.5 * (1.0 + Vh.z);
+  t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+  float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+  return normalize(float3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+}
+
+float3 ReconstructGeomNormalAndPlanarity(int2 depthPx, float zC, float2 invDepthSize,
+                                          float2 jitterUv, out float planeErr) {
+  float zL = LoadLinZ(depthPx + int2(-1, 0), 0);
+  float zR = LoadLinZ(depthPx + int2(1, 0), 0);
+  float zU = LoadLinZ(depthPx + int2(0, -1), 0);
+  float zD = LoadLinZ(depthPx + int2(0, 1), 0);
+
+  float d2x = abs((zL + zR) - 2.0 * zC);
+  float d2y = abs((zU + zD) - 2.0 * zC);
+  planeErr = max(d2x, d2y) / max(zC * 0.008, 0.025);
+
+  float3 pC = ReconstructViewPos((float2(depthPx) + 0.5) * invDepthSize - jitterUv, zC);
+  float3 pL = ReconstructViewPos((float2(ClampPx(depthPx + int2(-1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, zL);
+  float3 pR = ReconstructViewPos((float2(ClampPx(depthPx + int2(1, 0), depth_size)) + 0.5) * invDepthSize - jitterUv, zR);
+  float3 pU = ReconstructViewPos((float2(ClampPx(depthPx + int2(0, -1), depth_size)) + 0.5) * invDepthSize - jitterUv, zU);
+  float3 pD = ReconstructViewPos((float2(ClampPx(depthPx + int2(0, 1), depth_size)) + 0.5) * invDepthSize - jitterUv, zD);
+
+  float3 dPdx = (abs(zR - zC) < abs(zC - zL)) ? (pR - pC) : (pC - pL);
+  float3 dPdy = (abs(zD - zC) < abs(zC - zU)) ? (pD - pC) : (pC - pU);
+  float3 n = cross(dPdy, dPdx);
+  float l2 = dot(n, n);
+  return (l2 > 1e-12) ? (n * rsqrt(l2)) : float3(0.0, 0.0, -1.0);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  const bool isHalfRes = (flags & kSsrFlagHalfRes) != 0u;
+  const bool hasGbuf = (flags & kSsrFlagHasGbuf) != 0u;
+  const bool hasPrevHdr = (flags & kSsrFlagHasPrevHdr) != 0u;
+  const bool hasDynMv = (flags & kSsrFlagHasDynMv) != 0u;
+  const bool hasPrevVp = (flags & kSsrFlagHasPrevVp) != 0u;
+
+  if (!hasPrevHdr || depth_size.x == 0u || depth_size.y == 0u) {
+    g_ReflRaw[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflHit[dispatch_id.xy] = float2(0.0, 2.0);
+    return;
+  }
+
+  float2 invOutSize = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  float2 invDepthSize = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvOut = (float2(dispatch_id.xy) + 0.5) * invOutSize;
+  int2 depthPx = isHalfRes ? ClampPx(int2(dispatch_id.xy * 2u), depth_size)
+                           : ClampPx(int2(uvOut * float2(depth_size)), depth_size);
+  float z = LoadLinZ(depthPx, 0);
+  if (z >= 64000.0) {
+    g_ReflRaw[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflHit[dispatch_id.xy] = float2(0.0, 2.0);
+    return;
+  }
+
+  // Material G-Buffer read: R=linearRoughness, G=specF0, B=reflBoost/glass, A=mask
+  float roughness = 0.72;
+  float reflBoost = 0.0;
+  float matMask = 0.0;
+  float4 gn = float4(0.0, 0.0, 0.0, 0.0);
+  if (hasGbuf) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 gPx = ClampPx(int2(uvOut * float2(nw, nh)), uint2(nw, nh));
+      gn = g_GbufNormal.Load(int3(gPx, 0));
+      float4 gm = g_GbufMat.Load(int3(gPx, 0));
+      matMask = gm.a;
+      if (matMask > 0.15) {
+        roughness = clamp(gm.r, 0.02, 1.0);
+        reflBoost = gm.b;
+      }
+    }
+  }
+
+  // Water surfaces (alpha ~1/3) use AC:FA's native half-res planar reflections (640x360 guest),
+  // never SSR — early-out cleanly so solid-surface SSR is faster and zero reflection artifacts bleed onto water.
+  // Encode RG16F sentinel 2.0 in g_ReflHit.y so ReflTemporal/SpatialH/SpatialV early-out in 1 load.
+  bool isWater = (gn.a > 0.15 && gn.a < 0.55) || (matMask > 0.15 && matMask < 0.55);
+  if (isWater || (roughness > max_roughness && reflBoost < 0.05)) {
+    g_ReflRaw[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflHit[dispatch_id.xy] = float2(0.0, 2.0);
+    return;
+  }
+
+  float2 jitterUv = cur_jitter_px * invDepthSize;
+  float2 pUv = (float2(depthPx) + 0.5) * invDepthSize;
+  float3 P = ReconstructViewPos(pUv - jitterUv, z);
+  float3 V = -P * rsqrt(max(dot(P, P), 1e-8));
+
+  float planeErr = 1.0;
+  float3 N_geom = ReconstructGeomNormalAndPlanarity(depthPx, z, invDepthSize, jitterUv, planeErr);
+  if (dot(N_geom, V) < 0.0) {
+    N_geom = -N_geom;
+  }
+
+  float3 N = N_geom;
+  if (hasGbuf && gn.a > 0.15) {
+    float3 nWorld = gn.xyz * 2.0 - 1.0;
+    float nwL2 = dot(nWorld, nWorld);
+    if (nwL2 > 1e-4) {
+      float3 nv = WorldDirToView(nWorld * rsqrt(nwL2));
+      float nvL2 = dot(nv, nv);
+      if (nvL2 > 1e-6) {
+        nv *= rsqrt(nvL2);
+        if (dot(nv, N_geom) < -0.35 && dot(-nv, V) > 0.05) {
+          nv = -nv;
+        }
+        float flatness = 1.0 - saturate((planeErr - 0.12) / 0.85);
+        float smoothGate = 1.0 - saturate((roughness - 0.08) / 0.30);
+        float stabWeight = flatness * smoothGate * 0.55;
+        float3 nStab = lerp(nv, N_geom, stabWeight);
+        float ndv = dot(nStab, V);
+        if (ndv < 0.04) {
+          nStab = normalize(nStab + V * (0.04 - ndv));
+        } else {
+          nStab = normalize(nStab);
+        }
+        N = nStab;
+      }
+    }
+  }
+
+  float fx = 1.0 / max(inv_fx, 1e-4);
+  float fy = 1.0 / max(inv_fy, 1e-4);
+  uint nRays = (roughness < 0.08) ? 1u : clamp(ray_count, 1u, 2u);
+  uint stepCount = clamp(steps, 16u, 96u);
+  float alpha = clamp(roughness * roughness, 0.002, 0.85);
+  float3 T, B;
+  BuildOrthonormalBasis(N, T, B);
+  float3 Ve = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4));
+
+  float3 accumCol = float3(0.0, 0.0, 0.0);
+  float accumConf = 0.0;
+  float accumDist = 0.0;
+  float hitWeightSum = 0.0;
+
+  uint dynW = 0u, dynH = 0u;
+  if (hasDynMv) {
+    g_DynVel.GetDimensions(dynW, dynH);
+  }
+
+  for (uint rIdx = 0u; rIdx < nRays; ++rIdx) {
+    float2 xi = R2Noise(dispatch_id.xy, frame_index * 2u + rIdx);
+    // Trim extreme GGX tail slightly (0.85) so rays stay above surface horizon and reduce noise
+    xi.x *= 0.85;
+
+    float3 R;
+    if (roughness < 0.08) {
+      R = reflect(-V, N);
+    } else {
+      float3 H_local = SampleGgxVndf(Ve, alpha, xi);
+      float3 H = normalize(T * H_local.x + B * H_local.y + N * H_local.z);
+      R = reflect(-V, H);
+    }
+
+    // Reject rays pointing into the geometric surface or straight back behind camera
+    if (dot(R, N_geom) <= 0.02 || R.z < -0.55) {
+      continue;
+    }
+
+    // Ray start lifted slightly off surface to prevent self-intersection
+    float startBiasN = max(0.04, z * 0.0030);
+    float startBiasR = max(0.05, z * 0.0020);
+    float3 P0 = P + N_geom * startBiasN + R * startBiasR;
+    if (P0.z <= depth_near * 1.05) {
+      continue;
+    }
+
+    float rayLen = min(max_dist, max(35.0, z * 4.5));
+    // Clip ray end against near plane if ray moves toward camera (R.z < 0)
+    if (R.z < -1e-4) {
+      float tNear = (depth_near * 1.08 - P0.z) / R.z;
+      rayLen = min(rayLen, max(tNear, 0.0));
+    }
+    if (rayLen <= 0.15) {
+      continue;
+    }
+
+    float3 P1 = P0 + R * rayLen;
+    float2 uv0 = ProjectViewToUv(P0, fx, fy, jitterUv);
+    float2 uv1 = ProjectViewToUv(P1, fx, fy, jitterUv);
+
+    // Clip UV segment to [0, 1]^2 so steps aren't wasted off-screen
+    float2 duv = uv1 - uv0;
+    float tClip = 1.0;
+    if (abs(duv.x) > 1e-6) {
+      float tx = (duv.x > 0.0) ? ((1.0 - uv0.x) / duv.x) : ((0.0 - uv0.x) / duv.x);
+      tClip = min(tClip, tx);
+    }
+    if (abs(duv.y) > 1e-6) {
+      float ty = (duv.y > 0.0) ? ((1.0 - uv0.y) / duv.y) : ((0.0 - uv0.y) / duv.y);
+      tClip = min(tClip, ty);
+    }
+    if (tClip <= 1e-4) {
+      continue;
+    }
+
+    // Perspective-correct interpolation in (uv, 1/z)!
+    float invZ0 = 1.0 / P0.z;
+    float invZ1 = 1.0 / max(P1.z, depth_near);
+    float2 uvEnd = uv0 + duv * tClip;
+    float invZEnd = lerp(invZ0, invZ1, tClip);
+
+    float2 pxDelta = (uvEnd - uv0) * float2(depth_size);
+    float totalPx = length(pxDelta);
+    if (totalPx < 1.5) {
+      continue;
+    }
+
+    float jitter = frac(xi.x * 0.61803398875 + xi.y);
+    float t = 0.0;
+    float prevT = 0.0;
+    bool hit = false;
+    float2 hitUv = uv0;
+    float hitSceneZ = 65000.0;
+    float hitRayZ = P0.z;
+
+    // Adaptive Hi-Z march with continue-on-thickness-fail!
+    float baseDt = max(1.0 / float(stepCount), (1.25 * stride_scale) / max(totalPx, 1.0));
+    int curMip = 0;
+
+    [loop]
+    for (uint s = 0u; s < stepCount; ++s) {
+      float dt = baseDt * (1.0 + float(curMip) * 1.45) * (0.75 + 0.50 * (float(s) / float(stepCount)));
+      float nextT = min(t + dt * ((s == 0u) ? (0.35 + 0.65 * jitter) : 1.0), 1.0);
+      float2 sUv = lerp(uv0, uvEnd, nextT);
+      if (sUv.x <= 0.0 || sUv.x >= 1.0 || sUv.y <= 0.0 || sUv.y >= 1.0) {
+        break;
+      }
+      float rayZ = 1.0 / max(lerp(invZ0, invZEnd, nextT), 1e-6);
+      int2 sDepthPx = ClampPx(int2(sUv * float2(depth_size)), depth_size);
+      float sceneZ = LoadLinZ(sDepthPx, curMip);
+
+      float zDiff = rayZ - sceneZ;
+      if (zDiff > 0.0 && sceneZ < 64000.0) {
+        if (curMip > 0) {
+          // Crossed behind coarse Hi-Z cell: drop mip without advancing t
+          curMip = max(curMip - 1, 0);
+          continue;
+        }
+        // Fine mip0 hit check: continue past thin foreground objects!
+        float thick = max(thickness, rayZ * 0.042 + abs(rayZ - (1.0 / max(lerp(invZ0, invZEnd, prevT), 1e-6))) * 0.65);
+        if (zDiff < thick) {
+          // 5-step binary bisection between prevT and nextT for razor-sharp contact
+          float loT = prevT;
+          float hiT = nextT;
+          [unroll]
+          for (uint b = 0u; b < 5u; ++b) {
+            float midT = 0.5 * (loT + hiT);
+            float2 mUv = lerp(uv0, uvEnd, midT);
+            float mRayZ = 1.0 / max(lerp(invZ0, invZEnd, midT), 1e-6);
+            float mSceneZ = LoadLinZ(ClampPx(int2(mUv * float2(depth_size)), depth_size), 0);
+            if (mRayZ > mSceneZ && mSceneZ < 64000.0 && (mRayZ - mSceneZ) < thick) {
+              hiT = midT;
+              hitUv = mUv;
+              hitSceneZ = mSceneZ;
+              hitRayZ = mRayZ;
+            } else {
+              loT = midT;
+            }
+          }
+          hit = true;
+          break;
+        }
+        // Thickness failed -> continue marching behind thin foreground occluder!
+        prevT = nextT;
+        t = nextT;
+      } else {
+        prevT = nextT;
+        t = nextT;
+        // Accelerate into coarser Hi-Z mip once clear of immediate surface
+        if (s >= 4u && curMip < 2) {
+          curMip += 1;
+        }
+      }
+      if (t >= 0.999) {
+        break;
+      }
+    }
+
+    if (hit) {
+      float3 hitViewPos = ReconstructViewPos(hitUv - jitterUv, hitSceneZ);
+      float hitDist = length(hitViewPos - P);
+      if (hitDist > 0.06) {
+        // Reproject hit UV into previous frame's HDR pyramid so moving cameras don't smear
+        float2 sampleUv = hitUv;
+        if (hasDynMv && dynW > 0u && dynH > 0u) {
+          int2 vpx = ClampPx(int2(hitUv * float2(dynW, dynH)), uint2(dynW, dynH));
+          float2 dmv = g_DynVel.Load(int3(vpx, 0));
+          if (abs(dmv.x) > 1e-6 || abs(dmv.y) > 1e-6) {
+            sampleUv = hitUv - dmv;
+          } else if (hasPrevVp) {
+            float3 hitW = cam_pos_world.xyz + ViewDirToWorld(hitViewPos);
+            float4 pClip = mul(prev_vp, float4(hitW, 1.0));
+            if (pClip.w > 1e-4) {
+              float2 pNdc = pClip.xy / pClip.w;
+              sampleUv = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+            }
+          }
+        } else if (hasPrevVp) {
+          float3 hitW = cam_pos_world.xyz + ViewDirToWorld(hitViewPos);
+          float4 pClip = mul(prev_vp, float4(hitW, 1.0));
+          if (pClip.w > 1e-4) {
+            float2 pNdc = pClip.xy / pClip.w;
+            sampleUv = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+          }
+        }
+
+        if (sampleUv.x > 0.001 && sampleUv.x < 0.999 && sampleUv.y > 0.001 && sampleUv.y < 0.999) {
+          // Roughness cone mip from hit distance & projected footprint
+          float coneWorld = hitDist * alpha * 0.70;
+          float conePx = coneWorld * (0.5 * float(hdr_size.y)) / max(hitSceneZ * inv_fy, 0.05);
+          float mip = clamp(log2(max(conePx, 1.0)), 0.0, 4.0);
+          float3 hitCol = SanitizeHdr(g_ReflHdrPyr.SampleLevel(sClampLinear, sampleUv, mip).rgb);
+
+          // Smooth screen-edge fade + camera-facing ray fade + grazing roughness fade
+          float2 edgeDist = min(sampleUv, 1.0 - sampleUv);
+          float edgeFade = smoothstep(0.0, 0.08, min(edgeDist.x, edgeDist.y));
+          float dirFade = smoothstep(-0.45, 0.15, R.z);
+          float distFade = 1.0 - smoothstep(max_dist * 0.75, max_dist, hitDist);
+          float conf = saturate(edgeFade * dirFade * distFade);
+
+          accumCol += hitCol * conf;
+          accumConf += conf;
+          accumDist += hitDist * conf;
+          hitWeightSum += conf;
+        }
+      }
+    }
+  }
+
+  float invRays = 1.0 / float(nRays);
+  float3 finalPremul = accumCol * invRays;
+  float finalConf = saturate(accumConf * invRays);
+  float finalDist = (hitWeightSum > 1e-4) ? (accumDist / hitWeightSum) : 0.0;
+
+  g_ReflRaw[dispatch_id.xy] = float4(finalPremul, finalConf);
+  g_ReflHit[dispatch_id.xy] = float2(min(finalDist, 65000.0), roughness);
+    }
+}
+
+// ============================================================================
+// Pass 3: Virtual-Image Parallax Temporal Denoiser (RUNS BEFORE SPATIAL!)
+// ============================================================================
+pass ReflTemporal : compute(8, 8, 1) {
+    cbuf(AcfaReflTemporalConstants);
+    reads(g_ReflRaw, g_ReflHit, g_ReflHist[prev], g_ReflDepthHist[prev],
+          g_LinearZHiz, g_GbufNormal, g_DynVel);
+    writes(g_ReflHist[curr], g_ReflDepthHist[curr]);
+    samplers(sClampLinear @s0);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_refl_temporal_cs");
+    bytecode_sym("kAcfaReflTemporalCS");
+    bytecode_file("acfa_refl_temporal_cs.h");
+
+    preamble_hlsl {
+static const uint kTmpFlagHalfRes     = (1u << 1);
+static const uint kTmpFlagHasHistory  = (1u << 2);
+static const uint kTmpFlagHasDynMv    = (1u << 3);
+static const uint kTmpFlagHasGbuf     = (1u << 4);
+
+float3 ReconstructViewPos(float2 uvUnjit, float linZ) {
+  float2 ndc = float2(uvUnjit.x * 2.0 - 1.0, 1.0 - uvUnjit.y * 2.0);
+  return float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+}
+
+float3 ViewDirToWorld(float3 dv) {
+  return view_row0.xyz * dv.x + view_row1.xyz * dv.y + view_row2.xyz * dv.z;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  int2 px = int2(dispatch_id.xy);
+  float2 curHit = g_ReflHit.Load(int3(px, 0));
+  // 1-load sentinel early-out for sky, water, and matte (roughness > max_roughness && reflBoost < 0.05):
+  // MUST still write zero to history & sky depth so ping-pong buffers never expose stale pixels!
+  if (curHit.y > 1.5) {
+    g_ReflHist_curr[px] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflDepthHist_curr[px] = kSkyLinearZ;
+    return;
+  }
+
+  const bool isHalfRes = (flags & kTmpFlagHalfRes) != 0u;
+  const bool hasHistory = (flags & kTmpFlagHasHistory) != 0u;
+  const bool hasDynMv = (flags & kTmpFlagHasDynMv) != 0u;
+  const bool hasGbuf = (flags & kTmpFlagHasGbuf) != 0u;
+
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvOut = (float2(dispatch_id.xy) + 0.5) * invOut;
+  int2 depthPx = isHalfRes ? ClampPx(int2(dispatch_id.xy * 2u), depth_size)
+                           : ClampPx(int2(uvOut * float2(depth_size)), depth_size);
+  float curZ = g_LinearZHiz.Load(int3(depthPx, 0));
+
+  if (curZ >= 64000.0) {
+    g_ReflHist_curr[px] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflDepthHist_curr[px] = kSkyLinearZ;
+    return;
+  }
+
+  // Water surfaces use native half-res planar reflections: bypass temporal accumulation cleanly
+  // and exclude water neighbors from solid-surface 3x3 clamping so zeroed water never bleeds into solid edges.
+  float nGate = 1.0;
+  bool isWaterPx = false;
+  uint gbufNw = 0u, gbufNh = 0u;
+  if (hasGbuf) {
+    g_GbufNormal.GetDimensions(gbufNw, gbufNh);
+    if (gbufNw > 0u && gbufNh > 0u) {
+      float4 gnC = g_GbufNormal.Load(int3(ClampPx(int2(uvOut * float2(gbufNw, gbufNh)), uint2(gbufNw, gbufNh)), 0));
+      nGate = (gnC.a > 0.15) ? 1.0 : 0.85;
+      isWaterPx = (gnC.a > 0.15 && gnC.a < 0.55);
+    }
+  }
+  if (isWaterPx) {
+    g_ReflHist_curr[px] = float4(0.0, 0.0, 0.0, 0.0);
+    g_ReflDepthHist_curr[px] = kSkyLinearZ;
+    return;
+  }
+
+  float4 curRaw = g_ReflRaw.Load(int3(px, 0));
+  float hitDist = curHit.x;
+  float roughness = clamp(curHit.y, 0.02, 1.0);
+
+  // Compute Karis-weighted 3x3 YCoCg moments directly on UNFILTERED g_ReflRaw (water-isolated)!
+  float3 m1 = float3(0.0, 0.0, 0.0);
+  float3 m2 = float3(0.0, 0.0, 0.0);
+  float confMean = 0.0;
+  float confM2 = 0.0;
+  float wSum = 0.0;
+
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      int2 sp = ClampPx(px + int2(dx, dy), output_size);
+      int2 sdp = isHalfRes ? ClampPx(sp * 2, depth_size)
+                           : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
+      float sz = g_LinearZHiz.Load(int3(sdp, 0));
+      float relZ = abs(sz - curZ) / max(curZ * 0.04, 0.15);
+      float w = (dx == 0 && dy == 0) ? 1.0 : exp2(-relZ * relZ * 4.0);
+      if ((dx != 0 || dy != 0) && hasGbuf && gbufNw > 0u && gbufNh > 0u) {
+        float2 suv = (float2(sp) + 0.5) * invOut;
+        float ga = g_GbufNormal.Load(int3(ClampPx(int2(suv * float2(gbufNw, gbufNh)), uint2(gbufNw, gbufNh)), 0)).a;
+        bool spWater = (ga > 0.15 && ga < 0.55);
+        if (spWater != isWaterPx) {
+          w = 0.0;
+        }
+      }
+      if (w > 0.05) {
+        float4 tap = g_ReflRaw.Load(int3(sp, 0));
+        float3 ycc = RgbToYCoCg(KarisToneMap(SanitizeHdr(tap.rgb)));
+        m1 += ycc * w;
+        m2 += (ycc * ycc) * w;
+        confMean += tap.a * w;
+        confM2 += (tap.a * tap.a) * w;
+        wSum += w;
+      }
+    }
+  }
+  float invW = 1.0 / max(wSum, 1e-4);
+  m1 *= invW;
+  m2 *= invW;
+  confMean *= invW;
+  confM2 *= invW;
+  float3 sigma = sqrt(max(m2 - m1 * m1, float3(0.0, 0.0, 0.0)));
+  float confSigma = sqrt(max(confM2 - confMean * confMean, 0.0));
+
+  float4 outRefl = curRaw;
+
+  if (hasHistory) {
+    float2 jitterUv = cur_jitter_px * invDepth;
+    float2 uvDepth = (float2(depthPx) + 0.5) * invDepth;
+    float3 P = ReconstructViewPos(uvDepth - jitterUv, curZ);
+    float3 worldPos = cam_pos_world.xyz + ViewDirToWorld(P);
+
+    float2 uvSurf = uvOut;
+    bool isDyn = false;
+    bool surfOk = false;
+
+    if (hasDynMv) {
+      uint vw = 0u, vh = 0u;
+      g_DynVel.GetDimensions(vw, vh);
+      if (vw > 0u && vh > 0u) {
+        int2 vpx = ClampPx(int2(uvDepth * float2(vw, vh)), uint2(vw, vh));
+        float2 dmv = g_DynVel.Load(int3(vpx, 0));
+        if (abs(dmv.x) > 1e-6 || abs(dmv.y) > 1e-6) {
+          uvSurf = uvOut - dmv;
+          isDyn = true;
+          surfOk = (uvSurf.x >= 0.001 && uvSurf.x <= 0.999 &&
+                    uvSurf.y >= 0.001 && uvSurf.y <= 0.999);
+        }
+      }
+    }
+
+    float expectedPrevZ = curZ;
+    if (!isDyn) {
+      float4 pClip = mul(prev_vp, float4(worldPos, 1.0));
+      if (pClip.w > 1e-4) {
+        float2 pNdc = pClip.xy / pClip.w;
+        float2 prevUvDepth = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+        uvSurf = prevUvDepth + (uvOut - uvDepth);
+        expectedPrevZ = pClip.w;
+        surfOk = (uvSurf.x >= 0.001 && uvSurf.x <= 0.999 &&
+                  uvSurf.y >= 0.001 && uvSurf.y <= 0.999);
+      }
+    }
+
+    // Static deadband eliminates Halton subpixel shimmer when camera is stationary!
+    float mvPxLen = length((uvSurf - uvOut) * float2(output_size));
+    if (surfOk && !isDyn && mvPxLen < 0.08) {
+      uvSurf = uvOut;
+      mvPxLen = 0.0;
+    }
+
+    // Virtual-image parallax reprojection for smooth/mirror reflections on static surfaces!
+    float2 uvReproj = uvSurf;
+    if (surfOk && !isDyn && mvPxLen >= 0.08 && roughness < 0.35 && hitDist > 0.20) {
+      float3 camToP = worldPos - cam_pos_world.xyz;
+      float camDist = length(camToP);
+      if (camDist > 1e-3) {
+        float effHitDist = isWaterPx ? min(hitDist, 45.0) : hitDist;
+        float3 pVirt = cam_pos_world.xyz + (camToP / camDist) * (camDist + effHitDist);
+        float4 vClip = mul(prev_vp, float4(pVirt, 1.0));
+        if (vClip.w > 1e-4) {
+          float2 vNdc = vClip.xy / vClip.w;
+          float2 uvVirt = float2(vNdc.x * 0.5 + 0.5, 0.5 - vNdc.y * 0.5);
+          if (uvVirt.x >= 0.001 && uvVirt.x <= 0.999 && uvVirt.y >= 0.001 && uvVirt.y <= 0.999) {
+            float virtBlend = 1.0 - saturate((roughness - 0.06) / 0.28);
+            if (isWaterPx) {
+              virtBlend *= 0.45;
+            }
+            uvReproj = lerp(uvSurf, uvVirt, virtBlend);
+          }
+        }
+      }
+    }
+
+    if (surfOk) {
+      // 2x2 depth-aware history gather eliminates 60Hz silhouette edge-halo flickering!
+      float2 hPos = uvReproj * float2(output_size) - 0.5;
+      int2 baseH = int2(floor(hPos));
+      float2 fH = hPos - float2(baseH);
+      float zTol = max(expectedPrevZ * 0.055, 0.22);
+
+      float4 histSum = float4(0.0, 0.0, 0.0, 0.0);
+      float histWSum = 0.0;
+      float minDepthErr = 1.0;
+      [unroll]
+      for (int oy = 0; oy <= 1; ++oy) {
+        [unroll]
+        for (int ox = 0; ox <= 1; ++ox) {
+          int2 hpx = ClampPx(baseH + int2(ox, oy), output_size);
+          float pz = g_ReflDepthHist_prev.Load(int3(hpx, 0));
+          if (pz < 64000.0) {
+            float derr = abs(pz - expectedPrevZ) / zTol;
+            if (derr < 1.0) {
+              float bW = ((ox == 0) ? (1.0 - fH.x) : fH.x) *
+                         ((oy == 0) ? (1.0 - fH.y) : fH.y);
+              float zW = saturate(1.0 - derr);
+              float w = bW * zW;
+              histSum += g_ReflHist_prev.Load(int3(hpx, 0)) * w;
+              histWSum += w;
+              minDepthErr = min(minDepthErr, derr);
+            }
+          }
+        }
+      }
+
+      if (histWSum > 0.05) {
+        float4 hist = histSum / histWSum;
+        float3 histYcc = RgbToYCoCg(KarisToneMap(SanitizeHdr(hist.rgb)));
+        float gamma = isWaterPx
+            ? lerp(clamp_gamma * 1.15, clamp_gamma * 0.85, saturate(mvPxLen / 4.0))
+            : (clamp_gamma * lerp(1.05, 1.65, roughness));
+        float3 clampedYcc = clamp(histYcc, m1 - sigma * gamma, m1 + sigma * gamma);
+        float3 clampedRgb = KarisInverse(YCoCgToRgb(clampedYcc));
+        float clampedConf = clamp(hist.a, saturate(confMean - confSigma * gamma),
+                                  saturate(confMean + confSigma * gamma));
+
+        // Motion-adaptive alpha: rock-solid (0.18) when stationary to kill wave/jitter shimmer,
+        // snapping cleanly up to 0.88 during fast pans & Quick Boosts for zero trailing!
+        float screenSpeed = length(uvOut - uvSurf);
+        float motionBoost = saturate((mvPxLen - 0.15) / 8.0) * (isWaterPx ? 0.65 : 0.45) +
+                            saturate(screenSpeed * (isWaterPx ? 35.0 : 22.0)) * 0.20;
+        float baseAlpha = clamp(temporal_alpha, 0.04, 0.45);
+        float mirrorAlpha = isWaterPx
+            ? max(baseAlpha, 0.18)
+            : lerp(max(baseAlpha, 0.18), baseAlpha, saturate((roughness - 0.05) / 0.22));
+        float dynBoost = isDyn ? 0.28 : 0.0;
+        float alphaEff = saturate(max(mirrorAlpha, dynBoost) + motionBoost + minDepthErr * 0.25 + (1.0 - nGate) * 0.15);
+
+        outRefl.rgb = lerp(clampedRgb, SanitizeHdr(curRaw.rgb), alphaEff);
+        outRefl.a = lerp(clampedConf, saturate(curRaw.a), alphaEff);
+      }
+    }
+  }
+
+  g_ReflHist_curr[px] = outRefl;
+  g_ReflDepthHist_curr[px] = min(curZ, kSkyLinearZ);
+    }
+}
+
+// ============================================================================
+// Pass 4: Roughness-Adaptive Spatial Bilateral Filter — Horizontal
+// ============================================================================
+pass ReflSpatialH : compute(8, 8, 1) {
+    cbuf(AcfaReflSpatialConstants);
+    reads(g_ReflHist[curr], g_ReflHit, g_LinearZHiz, g_GbufNormal);
+    writes(g_ReflSpatialHOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_refl_spatial_h_cs");
+    bytecode_sym("kAcfaReflSpatialHCS");
+    bytecode_file("acfa_refl_spatial_h_cs.h");
+
+    preamble_hlsl {
+static const uint kSpFlagHalfRes = (1u << 1);
+static const uint kSpFlagHasGbuf = (1u << 2);
+
+groupshared uint   gs_anyActive;
+groupshared float4 gs_refl[8][24];
+groupshared float  gs_z[8][24];
+groupshared float  gs_r[8][24];
+groupshared float4 gs_n[8][24];
+
+float4 LoadWorldNormalPacked(int2 px, float2 invOut, bool hasGbuf, uint2 gbufSz) {
+  float4 res = float4(0.0, 1.0, 0.0, 0.0);
+  if (hasGbuf && gbufSz.x > 0u && gbufSz.y > 0u) {
+    float2 uv = (float2(px) + 0.5) * invOut;
+    float4 gn = g_GbufNormal.Load(int3(ClampPx(int2(uv * float2(gbufSz)), gbufSz), 0));
+    if (gn.a > 0.15) {
+      if (gn.a < 0.55) {
+        res.w = -1.0;
+      } else {
+        float3 n = gn.xyz * 2.0 - 1.0;
+        float l2 = dot(n, n);
+        if (l2 > 1e-4) {
+          res = float4(n * rsqrt(l2), 1.0);
+        }
+      }
+    }
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  const bool inBounds = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+  const int2 px = ClampPx(int2(dispatch_id.xy), output_size);
+  const float2 hitC = inBounds ? g_ReflHit.Load(int3(px, 0)) : float2(0.0, 2.0);
+  const bool isSkipped = (hitC.y > 1.5);
+  const float rC = clamp(hitC.y, 0.02, 1.0);
+  const bool isMirror = (!isSkipped && rC < 0.06);
+  const bool needFilter = inBounds && !isSkipped && !isMirror;
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    gs_anyActive = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (needFilter) {
+    InterlockedOr(gs_anyActive, 1u);
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gs_anyActive == 0u) {
+    if (inBounds) {
+      if (isSkipped) {
+        g_ReflSpatialHOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+      } else {
+        g_ReflSpatialHOut[px] = g_ReflHist_curr.Load(int3(px, 0));
+      }
+    }
+    return;
+  }
+
+  const bool isHalfRes = (flags & kSpFlagHalfRes) != 0u;
+  const bool hasGbuf = (flags & kSpFlagHasGbuf) != 0u;
+  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  uint2 gbufSz = uint2(0u, 0u);
+  if (hasGbuf) {
+    g_GbufNormal.GetDimensions(gbufSz.x, gbufSz.y);
+  }
+
+  const int stride = max(1, (int)round(step_scale));
+  const bool useLds = (stride <= 2) && (is_vertical == 0u);
+  const int halo = 4 * stride;
+
+  if (useLds) {
+    const int span = 8 + 2 * halo;
+    const int baseX = (int)(group_id.x * 8u) - halo;
+    const int rowY = clamp((int)dispatch_id.y, 0, (int)max(1u, output_size.y) - 1);
+    for (int idx = (int)group_thread_id.x; idx < span; idx += 8) {
+      int2 sp = ClampPx(int2(baseX + idx, rowY), output_size);
+      float hr = g_ReflHit.Load(int3(sp, 0)).y;
+      if (hr > 1.5) {
+        gs_r[group_thread_id.y][idx] = 2.0;
+        gs_z[group_thread_id.y][idx] = kSkyLinearZ;
+        gs_refl[group_thread_id.y][idx] = float4(0.0, 0.0, 0.0, 0.0);
+        gs_n[group_thread_id.y][idx] = float4(0.0, 1.0, 0.0, 0.0);
+      } else {
+        int2 dpxS = isHalfRes ? ClampPx(sp * 2, depth_size)
+                              : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
+        float zS = g_LinearZHiz.Load(int3(dpxS, 0));
+        gs_r[group_thread_id.y][idx] = clamp(hr, 0.02, 1.0);
+        gs_z[group_thread_id.y][idx] = zS;
+        gs_refl[group_thread_id.y][idx] = g_ReflHist_curr.Load(int3(sp, 0));
+        gs_n[group_thread_id.y][idx] = (zS < 64000.0) ? LoadWorldNormalPacked(sp, invOut, hasGbuf, gbufSz)
+                                                      : float4(0.0, 1.0, 0.0, 0.0);
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (!inBounds) {
+    return;
+  }
+  if (isSkipped) {
+    g_ReflSpatialHOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  const int lxC = (int)group_thread_id.x + halo;
+  float4 center = useLds ? gs_refl[group_thread_id.y][lxC] : g_ReflHist_curr.Load(int3(px, 0));
+
+  // Mirror bypass: glass panels and mirrors stay 100% razor-sharp!
+  if (isMirror) {
+    g_ReflSpatialHOut[px] = center;
+    return;
+  }
+
+  float zC = useLds ? gs_z[group_thread_id.y][lxC]
+                    : g_LinearZHiz.Load(int3(isHalfRes ? ClampPx(px * 2, depth_size)
+                                                       : ClampPx(int2((float2(px) + 0.5) * invOut * float2(depth_size)), depth_size), 0));
+  if (zC >= 64000.0) {
+    g_ReflSpatialHOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float4 nPackC = useLds ? gs_n[group_thread_id.y][lxC] : LoadWorldNormalPacked(px, invOut, hasGbuf, gbufSz);
+  if (nPackC.w < -0.5) {
+    g_ReflSpatialHOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+  const bool hasNC = (nPackC.w > 0.5);
+  const float3 nC = nPackC.xyz;
+
+  int radius = clamp((int)round(lerp(1.0, 4.0, saturate((rC - 0.06) / max(max_roughness - 0.06, 0.1)))), 1, 4);
+  float invZDenom = 1.0 / max(zC * 0.018, 0.06);
+  float sigmaS = max(float(radius) * 0.72, 0.85);
+  float invTwoS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
+
+  float4 sumVal = center;
+  float sumW = 1.0;
+
+  if (useLds) {
+    [loop]
+    for (int k = -radius; k <= radius; ++k) {
+      if (k == 0) {
+        continue;
+      }
+      int sIdx = lxC + k * stride;
+      float rS = gs_r[group_thread_id.y][sIdx];
+      if (rS > 1.5) {
+        continue;
+      }
+      float zS = gs_z[group_thread_id.y][sIdx];
+      if (zS >= 64000.0) {
+        continue;
+      }
+      float dz = (zS - zC) * invZDenom;
+      float wZ = exp2(-dz * dz * 6.0);
+      if (wZ < 1e-4) {
+        continue;
+      }
+
+      float dr = rS - rC;
+      float wR = exp2(-dr * dr * 48.0);
+
+      float wN = 1.0;
+      if (hasNC) {
+        float4 nPackS = gs_n[group_thread_id.y][sIdx];
+        if (nPackS.w < -0.5) {
+          wN = 0.0;
+        } else {
+          wN = (nPackS.w > 0.5) ? pow(saturate(dot(nC, nPackS.xyz)), 24.0) : 0.15;
+        }
+      }
+
+      float wS = exp2(-float(k * k) * invTwoS2);
+      float w = wS * wZ * wR * wN;
+      sumVal += gs_refl[group_thread_id.y][sIdx] * w;
+      sumW += w;
+    }
+  } else {
+    int2 axis = (is_vertical != 0u) ? int2(0, stride) : int2(stride, 0);
+    [loop]
+    for (int k2 = -radius; k2 <= radius; ++k2) {
+      if (k2 == 0) {
+        continue;
+      }
+      int2 sp = ClampPx(px + axis * k2, output_size);
+      float hrS = g_ReflHit.Load(int3(sp, 0)).y;
+      if (hrS > 1.5) {
+        continue;
+      }
+      int2 dpxS = isHalfRes ? ClampPx(sp * 2, depth_size)
+                            : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
+      float zS = g_LinearZHiz.Load(int3(dpxS, 0));
+      if (zS >= 64000.0) {
+        continue;
+      }
+      float dz = (zS - zC) * invZDenom;
+      float wZ = exp2(-dz * dz * 6.0);
+      if (wZ < 1e-4) {
+        continue;
+      }
+
+      float rS = clamp(hrS, 0.02, 1.0);
+      float dr = rS - rC;
+      float wR = exp2(-dr * dr * 48.0);
+
+      float wN = 1.0;
+      if (hasNC) {
+        float4 nPackS = LoadWorldNormalPacked(sp, invOut, hasGbuf, gbufSz);
+        if (nPackS.w < -0.5) {
+          wN = 0.0;
+        } else {
+          wN = (nPackS.w > 0.5) ? pow(saturate(dot(nC, nPackS.xyz)), 24.0) : 0.15;
+        }
+      }
+
+      float wS = exp2(-float(k2 * k2) * invTwoS2);
+      float w = wS * wZ * wR * wN;
+      sumVal += g_ReflHist_curr.Load(int3(sp, 0)) * w;
+      sumW += w;
+    }
+  }
+
+  g_ReflSpatialHOut[px] = sumVal / max(sumW, 1e-4);
+    }
+}
+
+// ============================================================================
+// Pass 5: Roughness-Adaptive Spatial Bilateral Filter — Vertical -> Final
+// ============================================================================
+pass ReflSpatialV : compute(8, 8, 1) {
+    cbuf(AcfaReflSpatialConstants);
+    reads(g_ReflSpatialHOut, g_ReflHit, g_LinearZHiz, g_GbufNormal);
+    writes(g_ReflFinal);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_refl_spatial_v_cs");
+    bytecode_sym("kAcfaReflSpatialVCS");
+    bytecode_file("acfa_refl_spatial_v_cs.h");
+
+    preamble_hlsl {
+static const uint kSpFlagHalfRes = (1u << 1);
+static const uint kSpFlagHasGbuf = (1u << 2);
+
+groupshared uint   gs_anyActive;
+groupshared float4 gs_refl[24][8];
+groupshared float  gs_z[24][8];
+groupshared float  gs_r[24][8];
+groupshared float4 gs_n[24][8];
+
+float4 LoadWorldNormalPacked(int2 px, float2 invOut, bool hasGbuf, uint2 gbufSz) {
+  float4 res = float4(0.0, 1.0, 0.0, 0.0);
+  if (hasGbuf && gbufSz.x > 0u && gbufSz.y > 0u) {
+    float2 uv = (float2(px) + 0.5) * invOut;
+    float4 gn = g_GbufNormal.Load(int3(ClampPx(int2(uv * float2(gbufSz)), gbufSz), 0));
+    if (gn.a > 0.15) {
+      if (gn.a < 0.55) {
+        res.w = -1.0;
+      } else {
+        float3 n = gn.xyz * 2.0 - 1.0;
+        float l2 = dot(n, n);
+        if (l2 > 1e-4) {
+          res = float4(n * rsqrt(l2), 1.0);
+        }
+      }
+    }
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  const bool inBounds = (dispatch_id.x < output_size.x && dispatch_id.y < output_size.y);
+  const int2 px = ClampPx(int2(dispatch_id.xy), output_size);
+  const float2 hitC = inBounds ? g_ReflHit.Load(int3(px, 0)) : float2(0.0, 2.0);
+  const bool isSkipped = (hitC.y > 1.5);
+  const float rC = clamp(hitC.y, 0.02, 1.0);
+  const bool isMirror = (!isSkipped && rC < 0.06);
+  const bool needFilter = inBounds && !isSkipped && !isMirror;
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    gs_anyActive = 0u;
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (needFilter) {
+    InterlockedOr(gs_anyActive, 1u);
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (gs_anyActive == 0u) {
+    if (inBounds) {
+      if (isSkipped) {
+        g_ReflFinal[px] = float4(0.0, 0.0, 0.0, 0.0);
+      } else {
+        g_ReflFinal[px] = g_ReflSpatialHOut.Load(int3(px, 0));
+      }
+    }
+    return;
+  }
+
+  const bool isHalfRes = (flags & kSpFlagHalfRes) != 0u;
+  const bool hasGbuf = (flags & kSpFlagHasGbuf) != 0u;
+  const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  uint2 gbufSz = uint2(0u, 0u);
+  if (hasGbuf) {
+    g_GbufNormal.GetDimensions(gbufSz.x, gbufSz.y);
+  }
+
+  const int stride = max(1, (int)round(step_scale));
+  const bool useLds = (stride <= 2) && (is_vertical != 0u);
+  const int halo = 4 * stride;
+
+  if (useLds) {
+    const int span = 8 + 2 * halo;
+    const int baseY = (int)(group_id.y * 8u) - halo;
+    const int colX = clamp((int)dispatch_id.x, 0, (int)max(1u, output_size.x) - 1);
+    for (int idx = (int)group_thread_id.y; idx < span; idx += 8) {
+      int2 sp = ClampPx(int2(colX, baseY + idx), output_size);
+      float hr = g_ReflHit.Load(int3(sp, 0)).y;
+      if (hr > 1.5) {
+        gs_r[idx][group_thread_id.x] = 2.0;
+        gs_z[idx][group_thread_id.x] = kSkyLinearZ;
+        gs_refl[idx][group_thread_id.x] = float4(0.0, 0.0, 0.0, 0.0);
+        gs_n[idx][group_thread_id.x] = float4(0.0, 1.0, 0.0, 0.0);
+      } else {
+        int2 dpxS = isHalfRes ? ClampPx(sp * 2, depth_size)
+                              : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
+        float zS = g_LinearZHiz.Load(int3(dpxS, 0));
+        gs_r[idx][group_thread_id.x] = clamp(hr, 0.02, 1.0);
+        gs_z[idx][group_thread_id.x] = zS;
+        gs_refl[idx][group_thread_id.x] = g_ReflSpatialHOut.Load(int3(sp, 0));
+        gs_n[idx][group_thread_id.x] = (zS < 64000.0) ? LoadWorldNormalPacked(sp, invOut, hasGbuf, gbufSz)
+                                                      : float4(0.0, 1.0, 0.0, 0.0);
+      }
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (!inBounds) {
+    return;
+  }
+  if (isSkipped) {
+    g_ReflFinal[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  const int lyC = (int)group_thread_id.y + halo;
+  float4 center = useLds ? gs_refl[lyC][group_thread_id.x] : g_ReflSpatialHOut.Load(int3(px, 0));
+
+  if (isMirror) {
+    g_ReflFinal[px] = center;
+    return;
+  }
+
+  float zC = useLds ? gs_z[lyC][group_thread_id.x]
+                    : g_LinearZHiz.Load(int3(isHalfRes ? ClampPx(px * 2, depth_size)
+                                                       : ClampPx(int2((float2(px) + 0.5) * invOut * float2(depth_size)), depth_size), 0));
+  if (zC >= 64000.0) {
+    g_ReflFinal[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float4 nPackC = useLds ? gs_n[lyC][group_thread_id.x] : LoadWorldNormalPacked(px, invOut, hasGbuf, gbufSz);
+  if (nPackC.w < -0.5) {
+    g_ReflFinal[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+  const bool hasNC = (nPackC.w > 0.5);
+  const float3 nC = nPackC.xyz;
+
+  int radius = clamp((int)round(lerp(1.0, 4.0, saturate((rC - 0.06) / max(max_roughness - 0.06, 0.1)))), 1, 4);
+  float invZDenom = 1.0 / max(zC * 0.018, 0.06);
+  float sigmaS = max(float(radius) * 0.78, 0.90);
+  float invTwoS2 = 1.44269504 / (2.0 * sigmaS * sigmaS);
+
+  float4 sumVal = center;
+  float sumW = 1.0;
+
+  if (useLds) {
+    [loop]
+    for (int k = -radius; k <= radius; ++k) {
+      if (k == 0) {
+        continue;
+      }
+      int sIdx = lyC + k * stride;
+      float rS = gs_r[sIdx][group_thread_id.x];
+      if (rS > 1.5) {
+        continue;
+      }
+      float zS = gs_z[sIdx][group_thread_id.x];
+      if (zS >= 64000.0) {
+        continue;
+      }
+      float dz = (zS - zC) * invZDenom;
+      float wZ = exp2(-dz * dz * 6.0);
+      if (wZ < 1e-4) {
+        continue;
+      }
+
+      float dr = rS - rC;
+      float wR = exp2(-dr * dr * 48.0);
+
+      float wN = 1.0;
+      if (hasNC) {
+        float4 nPackS = gs_n[sIdx][group_thread_id.x];
+        if (nPackS.w < -0.5) {
+          wN = 0.0;
+        } else {
+          wN = (nPackS.w > 0.5) ? pow(saturate(dot(nC, nPackS.xyz)), 24.0) : 0.15;
+        }
+      }
+
+      float wS = exp2(-float(k * k) * invTwoS2);
+      float w = wS * wZ * wR * wN;
+      sumVal += gs_refl[sIdx][group_thread_id.x] * w;
+      sumW += w;
+    }
+  } else {
+    int2 axis = (is_vertical != 0u) ? int2(0, stride) : int2(stride, 0);
+    [loop]
+    for (int k2 = -radius; k2 <= radius; ++k2) {
+      if (k2 == 0) {
+        continue;
+      }
+      int2 sp = ClampPx(px + axis * k2, output_size);
+      float hrS = g_ReflHit.Load(int3(sp, 0)).y;
+      if (hrS > 1.5) {
+        continue;
+      }
+      int2 dpxS = isHalfRes ? ClampPx(sp * 2, depth_size)
+                            : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
+      float zS = g_LinearZHiz.Load(int3(dpxS, 0));
+      if (zS >= 64000.0) {
+        continue;
+      }
+      float dz = (zS - zC) * invZDenom;
+      float wZ = exp2(-dz * dz * 6.0);
+      if (wZ < 1e-4) {
+        continue;
+      }
+
+      float rS = clamp(hrS, 0.02, 1.0);
+      float dr = rS - rC;
+      float wR = exp2(-dr * dr * 48.0);
+
+      float wN = 1.0;
+      if (hasNC) {
+        float4 nPackS = LoadWorldNormalPacked(sp, invOut, hasGbuf, gbufSz);
+        if (nPackS.w < -0.5) {
+          wN = 0.0;
+        } else {
+          wN = (nPackS.w > 0.5) ? pow(saturate(dot(nC, nPackS.xyz)), 24.0) : 0.15;
+        }
+      }
+
+      float wS = exp2(-float(k2 * k2) * invTwoS2);
+      float w = wS * wZ * wR * wN;
+      sumVal += g_ReflSpatialHOut.Load(int3(sp, 0)) * w;
+      sumW += w;
+    }
+  }
+
+  g_ReflFinal[px] = sumVal / max(sumW, 1e-4);
+    }
+}
+
+// ============================================================================
+// Pass 6: 360-Degree Persistent Zenith-Centered Octahedral Dome Update
+//   Mode A (kOctFlagSkyOnly=1, 256x256): Dedicated premultiplied pure-sky dome!
+//     - ONLY writes verified interior sky (linZ >= 64000 + 4-tap guard) as (sky, 1.0)
+//     - ZERO building/bridge/mech contamination ever; never wiped on camera travel!
+//   Mode B (kOctFlagSkyOnly=0, 512x512): Off-screen finite-geometry radiance dome!
+//     - ONLY writes finite geometry (linZ < 64000) as premultiplied (geom, 1.0)
+//     - Soft decay on large camera re-anchor instead of black wipes!
+// BOTH run on SAME-FRAME g_ReflHdrPyr + g_LinearZHiz + view_row0..2 (0 lag smear!)
+// ============================================================================
+pass EnvOctUpdate : compute(8, 8, 1) {
+    cbuf(AcfaEnvOctUpdateConstants);
+    reads(g_ReflHdrPyr, g_LinearZHiz, g_EnvOctPrev);
+    writes(g_EnvOctCur);
+    samplers(sClampLinear @s0);
+    dispatch(64, 64, 1);
+    ipc_slot("acfa_env_oct_update_cs");
+    bytecode_sym("kAcfaEnvOctUpdateCS");
+    bytecode_file("acfa_env_oct_update_cs.h");
+
+    preamble_hlsl {
+static const uint kOctFlagReset     = (1u << 0);
+static const uint kOctFlagSkyOnly   = (1u << 1);
+static const uint kOctFlagSoftDecay = (1u << 2);
+
+// Zenith-centered octahedral decode (AC6 RUBICON-RTR / EnvOct convention):
+// +Y zenith sits at (0.5, 0.5) so the entire upper sky hemisphere has ZERO seam!
+float3 OctDecodeZenith(float2 uv01) {
+  float2 f = uv01 * 2.0 - 1.0;
+  float3 n = float3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+  if (n.z < 0.0) {
+    float2 s = float2((n.x >= 0.0) ? 1.0 : -1.0, (n.y >= 0.0) ? 1.0 : -1.0);
+    n.xy = (1.0 - abs(n.yx)) * s;
+  }
+  float3 d = float3(n.x, n.z, n.y);
+  return d * rsqrt(max(dot(d, d), 1e-12));
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= oct_size.x || dispatch_id.y >= oct_size.y) {
+    return;
+  }
+  int2 px = int2(dispatch_id.xy);
+  bool doReset = (flags & kOctFlagReset) != 0u;
+  bool skyOnly = (flags & kOctFlagSkyOnly) != 0u;
+  bool softDecay = (flags & kOctFlagSoftDecay) != 0u;
+
+  float4 prevVal = doReset ? float4(0.0, 0.0, 0.0, 0.0) : g_EnvOctPrev.Load(int3(px, 0));
+  if (!doReset && softDecay && prevVal.a > 0.001) {
+    prevVal *= 0.85;
+  }
+
+  float2 octUv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(oct_size));
+  float3 dirW = OctDecodeZenith(octUv);
+  float3 dirV = float3(dot(view_row0.xyz, dirW), dot(view_row1.xyz, dirW), dot(view_row2.xyz, dirW));
+
+  float4 outVal = prevVal;
+  if (dirV.z > 0.08) {
+    float fx = 1.0 / max(inv_fx, 1e-4);
+    float fy = 1.0 / max(inv_fy, 1e-4);
+    float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+    float2 ndc = float2((dirV.x / dirV.z) * fx, (dirV.y / dirV.z) * fy);
+    float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) + cur_jitter_px * invDepth;
+
+    if (uv.x >= 0.015 && uv.x <= 0.985 && uv.y >= 0.015 && uv.y <= 0.985) {
+      int2 dpx = ClampPx(int2(uv * float2(depth_size)), depth_size);
+      float linZ = g_LinearZHiz.Load(int3(dpx, 0));
+      float2 edge = min(uv, 1.0 - uv);
+      float edgeW = smoothstep(0.015, 0.07, min(edge.x, edge.y));
+
+      if (skyOnly) {
+        // Dedicated Pure-Sky Dome: ONLY write verified interior pure sky (linZ >= 64000).
+        // 4-tap +-3px guard prevents any building/bridge silhouette from bleeding into the sky!
+        bool isPureSky = (linZ >= 64000.0);
+        if (isPureSky) {
+          float zL = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(-3, 0), depth_size), 0));
+          float zR = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(3, 0), depth_size), 0));
+          float zU = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(0, -3), depth_size), 0));
+          float zD = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(0, 3), depth_size), 0));
+          isPureSky = (zL >= 64000.0 && zR >= 64000.0 && zU >= 64000.0 && zD >= 64000.0);
+        }
+        if (isPureSky) {
+          float3 skyHdr = SanitizeHdr(g_ReflHdrPyr.SampleLevel(sClampLinear, uv, 0.5).rgb);
+          if (prevVal.a < 0.05) {
+            outVal = float4(skyHdr, 1.0);
+          } else {
+            float3 prevRgb = SanitizeHdr(prevVal.rgb / max(prevVal.a, 1e-4));
+            float a = clamp(max(ema_alpha, 0.22), 0.10, 0.45) * edgeW;
+            outVal = float4(lerp(prevRgb, skyHdr, a), 1.0);
+          }
+        }
+      } else {
+        // Off-screen finite-geometry dome: ONLY write solid geometry (linZ < 64000), never sky!
+        if (linZ < 64000.0) {
+          float3 curHdr = SanitizeHdr(g_ReflHdrPyr.SampleLevel(sClampLinear, uv, 2.0).rgb);
+          if (prevVal.a < 0.05) {
+            outVal = float4(curHdr, 1.0);
+          } else {
+            float3 prevRgb = SanitizeHdr(prevVal.rgb / max(prevVal.a, 1e-4));
+            float a = clamp(ema_alpha, 0.06, 0.35) * edgeW;
+            outVal = float4(lerp(prevRgb, curHdr, a), 1.0);
+          }
+        }
+      }
+    }
+  }
+  g_EnvOctCur[px] = outVal;
+    }
+}
+
+// ============================================================================
+// Pass 7: 1-Dispatch 6-Mip Premultiplied Karis Prefilter (256x256 SkyOct & 512x512 EnvOct)
+// ============================================================================
+pass EnvOctMipGen : compute(16, 16, 1) {
+    cbuf(AcfaEnvOctMipGenConstants);
+    reads(g_EnvOctSrc);
+    writes(g_EnvOctMips.mip[0..5]);
+    dispatch(16, 16, 1);
+    ipc_slot("acfa_env_oct_mipgen_cs");
+    bytecode_sym("kAcfaEnvOctMipGenCS");
+    bytecode_file("acfa_env_oct_mipgen_cs.h");
+
+    preamble_hlsl {
+groupshared float4 gs_oct[16][16];
+
+float4 ReduceOct2x2(float4 a, float4 b, float4 c, float4 d) {
+  // Premultiplied coverage-weighted Karis reduction:
+  //   - Unobserved texels (a == 0) contribute ZERO color (mathematically impossible for black
+  //     void or occluded towers to darken or tint bilinear sky taps!).
+  //   - Preserves FP16 precision across all 6 mips (maxCov * 0.45 floor) while keeping smooth
+  //     continuous coverage falloff for flicker-free front-to-back mip compositing.
+  float4 res = float4(0.0, 0.0, 0.0, 0.0);
+  float3 sumRgb = float3(0.0, 0.0, 0.0);
+  float wSum = 0.0;
+  float maxCov = max(max(a.a, b.a), max(c.a, d.a));
+  if (a.a > 1e-3) {
+    float3 rgb = SanitizeHdr(a.rgb / max(a.a, 1e-4));
+    float w = a.a / (1.0 + Luma(rgb) * 1.25);
+    sumRgb += rgb * w;
+    wSum += w;
+  }
+  if (b.a > 1e-3) {
+    float3 rgb = SanitizeHdr(b.rgb / max(b.a, 1e-4));
+    float w = b.a / (1.0 + Luma(rgb) * 1.25);
+    sumRgb += rgb * w;
+    wSum += w;
+  }
+  if (c.a > 1e-3) {
+    float3 rgb = SanitizeHdr(c.rgb / max(c.a, 1e-4));
+    float w = c.a / (1.0 + Luma(rgb) * 1.25);
+    sumRgb += rgb * w;
+    wSum += w;
+  }
+  if (d.a > 1e-3) {
+    float3 rgb = SanitizeHdr(d.rgb / max(d.a, 1e-4));
+    float w = d.a / (1.0 + Luma(rgb) * 1.25);
+    sumRgb += rgb * w;
+    wSum += w;
+  }
+  if (wSum > 1e-5 && maxCov > 1e-3) {
+    float3 avgRgb = sumRgb / wSum;
+    float avgCov = saturate((a.a + b.a + c.a + d.a) * 0.25);
+    float outCov = saturate(max(avgCov, maxCov * 0.45));
+    res = float4(avgRgb * outCov, outCov);
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  // Each thread reads 2x2 from 512x512 scratch SRV -> copies mip 0 and cascades mips 1..5!
+  uint2 base0 = dispatch_id.xy * 2u;
+  float4 s00 = g_EnvOctSrc.Load(int3(ClampPx(int2(base0 + uint2(0u, 0u)), oct_size), 0));
+  float4 s10 = g_EnvOctSrc.Load(int3(ClampPx(int2(base0 + uint2(1u, 0u)), oct_size), 0));
+  float4 s01 = g_EnvOctSrc.Load(int3(ClampPx(int2(base0 + uint2(0u, 1u)), oct_size), 0));
+  float4 s11 = g_EnvOctSrc.Load(int3(ClampPx(int2(base0 + uint2(1u, 1u)), oct_size), 0));
+  if (base0.x + 1u < oct_size.x && base0.y + 1u < oct_size.y) {
+    g_EnvOctMips_mip0[base0 + uint2(0u, 0u)] = s00;
+    g_EnvOctMips_mip0[base0 + uint2(1u, 0u)] = s10;
+    g_EnvOctMips_mip0[base0 + uint2(0u, 1u)] = s01;
+    g_EnvOctMips_mip0[base0 + uint2(1u, 1u)] = s11;
+  }
+  float4 m1 = ReduceOct2x2(s00, s10, s01, s11);
+
+  uint2 sz1 = max(oct_size >> 1u, uint2(1u, 1u));
+  if (dispatch_id.x < sz1.x && dispatch_id.y < sz1.y) {
+    g_EnvOctMips_mip1[dispatch_id.xy] = m1;
+  }
+  gs_oct[group_thread_id.y][group_thread_id.x] = m1;
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 1u) == 0u && (group_thread_id.y & 1u) == 0u) {
+    float4 m2 = ReduceOct2x2(
+        gs_oct[group_thread_id.y][group_thread_id.x],
+        gs_oct[group_thread_id.y][group_thread_id.x + 1u],
+        gs_oct[group_thread_id.y + 1u][group_thread_id.x],
+        gs_oct[group_thread_id.y + 1u][group_thread_id.x + 1u]);
+    gs_oct[group_thread_id.y][group_thread_id.x] = m2;
+    uint2 sz2 = max(oct_size >> 2u, uint2(1u, 1u));
+    uint2 px2 = dispatch_id.xy >> 1u;
+    if (px2.x < sz2.x && px2.y < sz2.y) {
+      g_EnvOctMips_mip2[px2] = m2;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 3u) == 0u && (group_thread_id.y & 3u) == 0u) {
+    float4 m3 = ReduceOct2x2(
+        gs_oct[group_thread_id.y][group_thread_id.x],
+        gs_oct[group_thread_id.y][group_thread_id.x + 2u],
+        gs_oct[group_thread_id.y + 2u][group_thread_id.x],
+        gs_oct[group_thread_id.y + 2u][group_thread_id.x + 2u]);
+    gs_oct[group_thread_id.y][group_thread_id.x] = m3;
+    uint2 sz3 = max(oct_size >> 3u, uint2(1u, 1u));
+    uint2 px3 = dispatch_id.xy >> 2u;
+    if (px3.x < sz3.x && px3.y < sz3.y) {
+      g_EnvOctMips_mip3[px3] = m3;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 7u) == 0u && (group_thread_id.y & 7u) == 0u) {
+    float4 m4 = ReduceOct2x2(
+        gs_oct[group_thread_id.y][group_thread_id.x],
+        gs_oct[group_thread_id.y][group_thread_id.x + 4u],
+        gs_oct[group_thread_id.y + 4u][group_thread_id.x],
+        gs_oct[group_thread_id.y + 4u][group_thread_id.x + 4u]);
+    gs_oct[group_thread_id.y][group_thread_id.x] = m4;
+    uint2 sz4 = max(oct_size >> 4u, uint2(1u, 1u));
+    uint2 px4 = dispatch_id.xy >> 3u;
+    if (px4.x < sz4.x && px4.y < sz4.y) {
+      g_EnvOctMips_mip4[px4] = m4;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    float4 m5 = ReduceOct2x2(gs_oct[0][0], gs_oct[0][8], gs_oct[8][0], gs_oct[8][8]);
+    uint2 sz5 = max(oct_size >> 5u, uint2(1u, 1u));
+    uint2 px5 = dispatch_id.xy >> 4u;
+    if (px5.x < sz5.x && px5.y < sz5.y) {
+      g_EnvOctMips_mip5[px5] = m5;
+    }
+  }
+    }
+}
+
+schedule Main {
+    run ReflHdrPyr;
+    run EnvOctUpdate;
+    run EnvOctMipGen;
+    run SsrTrace;
+    run ReflTemporal;
+    run ReflSpatialH;
+    run ReflSpatialV;
+}

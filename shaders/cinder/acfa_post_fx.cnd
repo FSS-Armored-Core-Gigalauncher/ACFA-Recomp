@@ -304,30 +304,30 @@ void PreloadTile(uint3 gid, uint3 gtid) {
 }
 
 // ============================================================================
-// Pass 4: Scharr Structure-Tensor 5-Cue Intelligent Sharpen (LDS 10x10 Tile)
+// Pass 4: Scharr Structure-Tensor 5-Cue Intelligent Sharpen (LDS 18x18 Tile)
 // ============================================================================
-pass SharpenIntelligent : compute(8, 8, 1) {
+pass SharpenIntelligent : compute(16, 16, 1) {
     cbuf(AcfaSharpenConstants);
     reads(g_Input);
     writes(g_Output);
-    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_sharpen_intelligent_cs");
     bytecode_sym("kAcfaSharpenIntelligentCS");
     bytecode_file("acfa_sharpen_intelligent_cs.h");
 
     preamble_hlsl {
-groupshared float4 gs_rgba[10][10];
+groupshared float4 gs_rgba[18][18];
 
 void PreloadTile(uint3 gid, uint3 gtid) {
   int2 maxCoord = int2((int)max(width, 1u) - 1, (int)max(height, 1u) - 1);
-  int2 tileBase = int2((int)(gid.x * 8u) - 1, (int)(gid.y * 8u) - 1);
-  uint flat = gtid.y * 8u + gtid.x;
+  int2 tileBase = int2((int)(gid.x * 16u) - 1, (int)(gid.y * 16u) - 1);
+  uint flat = gtid.y * 16u + gtid.x;
   [unroll]
   for (uint k = 0u; k < 2u; ++k) {
-    uint idx = flat + k * 64u;
-    if (idx < 100u) {
-      uint ly = idx / 10u;
-      uint lx = idx - ly * 10u;
+    uint idx = flat + k * 256u;
+    if (idx < 324u) {
+      uint ly = idx / 18u;
+      uint lx = idx - ly * 18u;
       int2 p = clamp(tileBase + int2((int)lx, (int)ly), int2(0, 0), maxCoord);
       gs_rgba[ly][lx] = g_Input.Load(int3(p, 0));
     }

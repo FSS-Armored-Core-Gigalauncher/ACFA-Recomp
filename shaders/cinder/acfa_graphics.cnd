@@ -337,7 +337,11 @@ float AcfaFetchPinWeight(uint vid) {
 float ComputeSymmetricEdgeTess(float3 pa, float3 pb) {
   float edge_len = length(pb - pa);
   float3 mid = 0.5 * (pa + pb);
-  float dist = max(length(mid - g_CamPosAndFocal.xyz), 2.0);
+  float dist = length(mid - g_CamPosAndFocal.xyz);
+  if (g_BiomeHint == 4u) {
+    dist = min(dist, min(length(pa - g_CamPosAndFocal.xyz), length(pb - g_CamPosAndFocal.xyz)));
+  }
+  dist = max(dist, 2.0);
 
   float screen_px = (edge_len / dist) * g_CamPosAndFocal.w;
   float raw_tf = screen_px / max(g_TargetTriPx, 4.0);
@@ -377,9 +381,9 @@ AcfaTessPatchConst PatchConstMain(InputPatch<AcfaTessVsOut, 3> patch) {
     return o;
   }
 
-  float pin0 = AcfaFetchPinWeight(patch[0].acfa_vid);
-  float pin1 = AcfaFetchPinWeight(patch[1].acfa_vid);
-  float pin2 = AcfaFetchPinWeight(patch[2].acfa_vid);
+  float pin0 = (g_BiomeHint == 4u) ? 1.0 : AcfaFetchPinWeight(patch[0].acfa_vid);
+  float pin1 = (g_BiomeHint == 4u) ? 1.0 : AcfaFetchPinWeight(patch[1].acfa_vid);
+  float pin2 = (g_BiomeHint == 4u) ? 1.0 : AcfaFetchPinWeight(patch[2].acfa_vid);
 
   float e0 = (pin1 < 0.5 && pin2 < 0.5) ? 1.0 : ComputeSymmetricEdgeTess(wp1, wp2);
   float e1 = (pin2 < 0.5 && pin0 < 0.5) ? 1.0 : ComputeSymmetricEdgeTess(wp2, wp0);
@@ -415,7 +419,7 @@ AcfaTessHsOut main(InputPatch<AcfaTessVsOut, 3> patch, uint cp_id : SV_OutputCon
   AcfaFetchVertexWorld(g_SharedMemory, patch[cp_id].acfa_vid, wp, wn, uv);
   o.world_pos = wp;
   o.world_nrm = wn;
-  o.uv0_pin = float3(uv, AcfaFetchPinWeight(patch[cp_id].acfa_vid));
+  o.uv0_pin = float3(uv, (g_BiomeHint == 4u) ? 1.0 : AcfaFetchPinWeight(patch[cp_id].acfa_vid));
   return o;
 }
     }
@@ -477,6 +481,46 @@ float EvalWorldTerrainRelief(float3 wp, float3 wn) {
 
   return h - 0.15;
 }
+
+// 4-Octave Trochoidal 3D Gerstner Ocean Waves (g_BiomeHint == 4u).
+// Strictly upward-biased Y >= 0 so wave crests rise cleanly above flat pre-pass depth with zero clipping.
+float3 EvalGerstnerOcean(float2 xz, float t_sec, float amp) {
+  float3 disp = float3(0.0, 0.0, 0.0);
+
+  // Wave 1: 68m macro ocean swell
+  float2 d0 = float2(0.86, 0.51);
+  float ph0 = dot(xz, d0) * 0.0924 + t_sec * 1.15;
+  float s0, c0;
+  sincos(ph0, s0, c0);
+  disp.xz += d0 * (c0 * 0.42 * amp);
+  disp.y  += (s0 * 0.5 + 0.5) * 0.46 * amp;
+
+  // Wave 2: 33m cross-swell
+  float2 d1 = float2(-0.42, 0.91);
+  float ph1 = dot(xz, d1) * 0.1904 + t_sec * 1.65;
+  float s1, c1;
+  sincos(ph1, s1, c1);
+  disp.xz += d1 * (c1 * 0.24 * amp);
+  disp.y  += (s1 * 0.5 + 0.5) * 0.28 * amp;
+
+  // Wave 3: 15m wind chop
+  float2 d2 = float2(0.31, -0.95);
+  float ph2 = dot(xz, d2) * 0.4189 + t_sec * 2.35;
+  float s2, c2;
+  sincos(ph2, s2, c2);
+  disp.xz += d2 * (c2 * 0.12 * amp);
+  disp.y  += (s2 * 0.5 + 0.5) * 0.16 * amp;
+
+  // Wave 4: 7.5m surface chop
+  float2 d3 = float2(-0.88, -0.47);
+  float ph3 = dot(xz, d3) * 0.8378 + t_sec * 3.10;
+  float s3, c3;
+  sincos(ph3, s3, c3);
+  disp.xz += d3 * (c3 * 0.06 * amp);
+  disp.y  += (s3 * 0.5 + 0.5) * 0.10 * amp;
+
+  return disp;
+}
     }
 
     raw_hlsl {
@@ -511,49 +555,60 @@ AcfaTessDsOut main(AcfaTessPatchConst patch_const,
   float nlen2 = dot(n_lin, n_lin);
   float3 n_unit = (nlen2 > 1e-6) ? (n_lin * rsqrt(nlen2)) : float3(0.0, 1.0, 0.0);
 
-  float3 q0 = p_lin - dot(p_lin - p0, n0) * n0;
-  float3 q1 = p_lin - dot(p_lin - p1, n1) * n1;
-  float3 q2 = p_lin - dot(p_lin - p2, n2) * n2;
-  float3 p_phong = bary.x * q0 + bary.y * q1 + bary.z * q2;
+  float3 p_final;
+  if (g_BiomeHint == 4u) {
+    // Dynamic 3D Gerstner Ocean Waves (g_PhongAlpha carries continuous elapsed seconds).
+    float cam_dist = abs(clip_lin.w);
+    float disp_fade = 1.0 - smoothstep(g_DispFadeNear, g_DispFadeFar, cam_dist);
+    float3 wave_dp = (g_DispAmp > 1e-4 && disp_fade > 1e-4)
+        ? EvalGerstnerOcean(p_lin.xz, g_PhongAlpha, g_DispAmp * disp_fade)
+        : float3(0.0, 0.0, 0.0);
+    p_final = p_lin + wave_dp;
+  } else {
+    float3 q0 = p_lin - dot(p_lin - p0, n0) * n0;
+    float3 q1 = p_lin - dot(p_lin - p1, n1) * n1;
+    float3 q2 = p_lin - dot(p_lin - p2, n2) * n2;
+    float3 p_phong = bary.x * q0 + bary.y * q1 + bary.z * q2;
 
-  float c01 = smoothstep(0.35, 0.65, dot(n0, n1));
-  float c12 = smoothstep(0.35, 0.65, dot(n1, n2));
-  float c20 = smoothstep(0.35, 0.65, dot(n2, n0));
-  float w01 = bary.x * bary.y;
-  float w12 = bary.y * bary.z;
-  float w20 = bary.z * bary.x;
-  float wsum = w01 + w12 + w20;
-  float crease_fade = (wsum > 1e-5) ? ((w01 * c01 + w12 * c12 + w20 * c20) / wsum) : 1.0;
+    float c01 = smoothstep(0.35, 0.65, dot(n0, n1));
+    float c12 = smoothstep(0.35, 0.65, dot(n1, n2));
+    float c20 = smoothstep(0.35, 0.65, dot(n2, n0));
+    float w01 = bary.x * bary.y;
+    float w12 = bary.y * bary.z;
+    float w20 = bary.z * bary.x;
+    float wsum = w01 + w12 + w20;
+    float crease_fade = (wsum > 1e-5) ? ((w01 * c01 + w12 * c12 + w20 * c20) / wsum) : 1.0;
 
-  float pin_w = bary.x * cp[0].uv0_pin.z + bary.y * cp[1].uv0_pin.z + bary.z * cp[2].uv0_pin.z;
-  float smooth_w = crease_fade * pin_w;
-  float3 p_smooth = lerp(p_lin, p_phong, g_PhongAlpha * smooth_w);
+    float pin_w = bary.x * cp[0].uv0_pin.z + bary.y * cp[1].uv0_pin.z + bary.z * cp[2].uv0_pin.z;
+    float smooth_w = crease_fade * pin_w;
+    float3 p_smooth = lerp(p_lin, p_phong, g_PhongAlpha * smooth_w);
 
-  float cam_dist = length(p_smooth - g_CamPosAndFocal.xyz);
-  float disp_fade = 1.0 - smoothstep(g_DispFadeNear, g_DispFadeFar, cam_dist);
+    float cam_dist = length(p_smooth - g_CamPosAndFocal.xyz);
+    float disp_fade = 1.0 - smoothstep(g_DispFadeNear, g_DispFadeFar, cam_dist);
 
-  float disp_m = 0.0;
-  if (g_DispAmp > 1e-4 && disp_fade > 1e-4 && smooth_w > 1e-4) {
-    float h_world = EvalWorldTerrainRelief(p_smooth, n_unit);
+    float disp_m = 0.0;
+    if (g_DispAmp > 1e-4 && disp_fade > 1e-4 && smooth_w > 1e-4) {
+      float h_world = EvalWorldTerrainRelief(p_smooth, n_unit);
 
-    float h_tex = 0.0;
-    float tex_fade = 1.0 - smoothstep(140.0, 420.0, cam_dist);
-    if (g_TexReliefWeight > 1e-4 && tex_fade > 1e-4 &&
-        g_AlbedoBindlessIdx != 0xFFFFFFFFu && g_UvOffsetBytes != 0xFFFFu) {
-      float2 uv = bary.x * cp[0].uv0_pin.xy + bary.y * cp[1].uv0_pin.xy + bary.z * cp[2].uv0_pin.xy;
-      float mip = clamp(log2(max(cam_dist * 0.025, 1.0)), 0.0, 4.0);
-      float3 alb = g_BindlessTex2D[g_AlbedoBindlessIdx]
-                       .SampleLevel(g_LinearWrapSampler, float3(uv, 0.0), mip)
-                       .rgb;
-      float luma = dot(alb, float3(0.299, 0.587, 0.114));
-      float interior_w = saturate(27.0 * bary.x * bary.y * bary.z);
-      h_tex = (luma - 0.42) * g_TexReliefWeight * tex_fade * lerp(0.35, 1.0, interior_w);
+      float h_tex = 0.0;
+      float tex_fade = 1.0 - smoothstep(140.0, 420.0, cam_dist);
+      if (g_TexReliefWeight > 1e-4 && tex_fade > 1e-4 &&
+          g_AlbedoBindlessIdx != 0xFFFFFFFFu && g_UvOffsetBytes != 0xFFFFu) {
+        float2 uv = bary.x * cp[0].uv0_pin.xy + bary.y * cp[1].uv0_pin.xy + bary.z * cp[2].uv0_pin.xy;
+        float mip = clamp(log2(max(cam_dist * 0.025, 1.0)), 0.0, 4.0);
+        float3 alb = g_BindlessTex2D[g_AlbedoBindlessIdx]
+                         .SampleLevel(g_LinearWrapSampler, float3(uv, 0.0), mip)
+                         .rgb;
+        float luma = dot(alb, float3(0.299, 0.587, 0.114));
+        float interior_w = saturate(27.0 * bary.x * bary.y * bary.z);
+        h_tex = (luma - 0.42) * g_TexReliefWeight * tex_fade * lerp(0.35, 1.0, interior_w);
+      }
+
+      disp_m = (h_world + h_tex * 0.55) * g_DispAmp * disp_fade * smooth_w;
     }
 
-    disp_m = (h_world + h_tex * 0.55) * g_DispAmp * disp_fade * smooth_w;
+    p_final = p_smooth + n_unit * disp_m;
   }
-
-  float3 p_final = p_smooth + n_unit * disp_m;
 
   float3 dp = p_final - p_lin;
   float4 dclip = float4(

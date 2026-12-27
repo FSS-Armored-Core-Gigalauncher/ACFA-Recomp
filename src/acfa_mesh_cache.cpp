@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <rex/gpu/acfa_foundation_bridge.h>
 #include <rex/logging/log_category.h>
@@ -344,32 +346,39 @@ inline void TransformPointRowVec(const Mat4& m, const float in[3], float out[3])
 
 #ifdef _WIN32
 HMODULE GetD3d12Module() noexcept {
-  static HMODULE cached = nullptr;
-  if (cached) return cached;
-  HMODULE mod = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
+  static std::atomic<HMODULE> cached{nullptr};
+  HMODULE mod = cached.load(std::memory_order_acquire);
+  if (mod) return mod;
+  mod = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   if (!mod) mod = GetModuleHandleW(L"rexgpu-xenos-d3d12rd.dll");
   if (!mod) mod = GetModuleHandleW(L"rexgpu-xenos-d3d12d.dll");
-  cached = mod;
-  return cached;
+  if (mod) cached.store(mod, std::memory_order_release);
+  return mod;
 }
 
 rex::gpu::AcfaFoundationBridge* GetBridge() noexcept {
-  static rex::gpu::AcfaFoundationBridge* cached = nullptr;
-  if (cached) return cached;
+  static std::atomic<rex::gpu::AcfaFoundationBridge*> cached{nullptr};
+  rex::gpu::AcfaFoundationBridge* bridge = cached.load(std::memory_order_acquire);
+  if (bridge) return bridge;
   if (HMODULE mod = GetD3d12Module()) {
     auto* fn = reinterpret_cast<rex::gpu::AcfaGetFoundationBridgeFn>(
         GetProcAddress(mod, "AcfaGetFoundationBridge"));
-    if (fn) cached = fn();
+    if (fn) {
+      bridge = fn();
+      if (bridge) cached.store(bridge, std::memory_order_release);
+    }
   }
-  return cached;
+  return bridge;
 }
 
 void InvokeSubmitHostMesh(const rex::gpu::AcfaHostMeshUploadDesc& desc) noexcept {
-  static rex::gpu::AcfaHostMeshSubmitFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaHostMeshSubmitFn> cached_fn{nullptr};
+  auto fn = cached_fn.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaHostMeshSubmitFn>(
           GetProcAddress(mod, "AcfaHostMeshSubmit"));
+      if (fn) cached_fn.store(fn, std::memory_order_release);
     }
   }
   if (fn) fn(&desc);
@@ -377,22 +386,26 @@ void InvokeSubmitHostMesh(const rex::gpu::AcfaHostMeshUploadDesc& desc) noexcept
 
 void InvokeUpdateSceneInstances(const rex::gpu::AcfaSceneInstanceUpload* insts,
                                 uint32_t count) noexcept {
-  static rex::gpu::AcfaSceneInstancesUpdateFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaSceneInstancesUpdateFn> cached_fn{nullptr};
+  auto fn = cached_fn.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaSceneInstancesUpdateFn>(
           GetProcAddress(mod, "AcfaSceneInstancesUpdate"));
+      if (fn) cached_fn.store(fn, std::memory_order_release);
     }
   }
   if (fn) fn(insts, count);
 }
 
 void InvokeSubmitTerrainSubmesh(const rex::gpu::AcfaTerrainSubmeshDesc& desc) noexcept {
-  static rex::gpu::AcfaTerrainSubmeshSubmitFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaTerrainSubmeshSubmitFn> cached_fn{nullptr};
+  auto fn = cached_fn.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaTerrainSubmeshSubmitFn>(
           GetProcAddress(mod, "AcfaTerrainSubmeshSubmit"));
+      if (fn) cached_fn.store(fn, std::memory_order_release);
     }
   }
   if (fn) fn(&desc);
@@ -404,16 +417,120 @@ void InvokeUpdateSceneInstances(const rex::gpu::AcfaSceneInstanceUpload*, uint32
 void InvokeSubmitTerrainSubmesh(const rex::gpu::AcfaTerrainSubmeshDesc&) noexcept {}
 #endif
 
+#ifdef _WIN32
+// Fast thread-local page-region cache for VirtualQuery.
+// ReXGlue's 4 GiB guest VA aperture can contain thousands of mappings, making raw VirtualQuery
+// ~0.5 ms per call; caching committed readable (and uncommitted invalid) regions for a 25 ms
+// window reduces validation to ~3 ns per hot check while staying 100% VEH-safe (never raising
+// hardware 0xC0000005 faults into ReXGlue's Vectored Exception Handler on unmapped guest pages).
+struct GuestRangeCache {
+  struct Range {
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+  };
+  static constexpr size_t kGoodSlots = 16;
+  static constexpr size_t kBadSlots = 8;
+  Range good[kGoodSlots]{};
+  Range bad[kBadSlots]{};
+  size_t good_count = 0;
+  size_t good_next = 0;
+  size_t bad_count = 0;
+  size_t bad_next = 0;
+  ULONGLONG epoch_ms = 0;
+
+  bool IsReadable(const void* ptr, size_t size) noexcept {
+    if (!ptr || size == 0u) {
+      return false;
+    }
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    if (size > (std::numeric_limits<uintptr_t>::max() - start)) {
+      return false;
+    }
+    const uintptr_t end = start + size;
+    const ULONGLONG now_ms = GetTickCount64();
+    if (now_ms - epoch_ms >= 25ull) {
+      good_count = 0;
+      good_next = 0;
+      bad_count = 0;
+      bad_next = 0;
+      epoch_ms = now_ms;
+    }
+    // Fast path: entire [start, end) lives inside one cached committed readable region.
+    for (size_t i = 0; i < good_count; ++i) {
+      if (start >= good[i].lo && end <= good[i].hi) {
+        return true;
+      }
+    }
+    uintptr_t cursor = start;
+    while (cursor < end) {
+      uintptr_t matched_hi = 0;
+      for (size_t i = 0; i < good_count; ++i) {
+        if (cursor >= good[i].lo && cursor < good[i].hi) {
+          matched_hi = good[i].hi;
+          break;
+        }
+      }
+      if (matched_hi != 0) {
+        cursor = (matched_hi >= end) ? end : matched_hi;
+        continue;
+      }
+      for (size_t i = 0; i < bad_count; ++i) {
+        if (cursor >= bad[i].lo && cursor < bad[i].hi) {
+          return false;
+        }
+      }
+      MEMORY_BASIC_INFORMATION mbi{};
+      if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) == 0) {
+        return false;
+      }
+      const uintptr_t lo = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+      const uintptr_t hi = lo + mbi.RegionSize;
+      const DWORD p = mbi.Protect;
+      const bool ok =
+          (mbi.State == MEM_COMMIT) && ((p & (PAGE_NOACCESS | PAGE_GUARD)) == 0u) &&
+          ((p & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0u);
+      if (ok && hi > lo) {
+        good[good_next] = {lo, hi};
+        good_next = (good_next + 1u) % kGoodSlots;
+        if (good_count < kGoodSlots) {
+          ++good_count;
+        }
+        cursor = (hi >= end) ? end : hi;
+      } else {
+        if (hi > lo) {
+          bad[bad_next] = {lo, hi};
+          bad_next = (bad_next + 1u) % kBadSlots;
+          if (bad_count < kBadSlots) {
+            ++bad_count;
+          }
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+thread_local GuestRangeCache g_guest_range_cache;
+#endif
+
 struct RegisteredSceneObj {
   uint8_t part_type = 0;
   uint16_t flags = 0;
-  uint32_t last_slot0_res = 0;
+  uint32_t last_model_inst = 0;
+  std::array<uint32_t, 3> last_slot0_res{};
   std::array<float, 12> last_world_3x4{};
   bool has_last = false;
 };
 
 std::shared_mutex g_scene_objs_mtx;
 std::unordered_map<uint32_t, RegisteredSceneObj> g_scene_objs;
+// Live model_inst pointers that have been observed in at least one SyncSceneInstancesAndSun frame.
+// Only mutations on already-live model_insts (from sub_8254E9E0) count as runtime destruction,
+// avoiding load-time initialization false positives.
+std::unordered_set<uint32_t> g_live_model_insts;
+std::unordered_set<uint32_t> g_mutated_model_insts;
 
 bool IsValidGuestHeapPtr32(uint32_t ptr) noexcept {
   // Xbox 360 heap/data pointers are 4-byte aligned and live in user virtual (0x00010000..0x5FFFFFFF)
@@ -424,46 +541,108 @@ bool IsValidGuestHeapPtr32(uint32_t ptr) noexcept {
   return (ptr >= 0x10000u && ptr <= 0x5FFFFF00u) || (ptr >= 0x82000000u && ptr <= 0xDFFFFF00u);
 }
 
-bool ResolveLod0Slot0(const uint8_t* base, uint32_t model_inst, uint32_t& out_slot0) noexcept {
-  if (!base || !IsValidGuestHeapPtr32(model_inst)) {
+bool ResolveStateSlot0(const uint8_t* base, uint32_t model_inst, uint32_t state,
+                       uint32_t& out_slot0) noexcept {
+  if (!base || state >= 3u || !IsGuestHeapReadable(base, model_inst, 288u, 4u)) {
     return false;
   }
-  // Verified from sub_8254E478 + sub_82551428:
+  // Verified from sub_8254E478 + sub_82551428 + sub_8254E1E0:
   // model_inst + 44 = model_res (shared resource containing slot0_res from sub_825327F8).
-  // (model_inst's sub_8254E1E0 array holds per-instance drawable wrappers, NOT slot0_res!)
+  // model_inst + ((state * 5 + lod + 3) * 4 + 0) * 4 = per-instance drawable wrapper (slot=0).
   const uint32_t model_res = rex::memory::load_and_swap<uint32_t>(base + model_inst + 44u);
-  if (!IsValidGuestHeapPtr32(model_res)) {
-    return false;
-  }
-  const uint32_t state = rex::memory::load_and_swap<uint32_t>(base + model_inst + 288u);
-  // Verified from sub_8254E1E0 / sub_8254EF80: valid drawable states are 0..2 (intact/damaged/broken);
-  // state >= 3 means hidden/destroyed (no mesh), and an empty state_table[state] means the object
-  // completely vanished/sunk — NEVER fall back to intact state 0!
-  if (state >= 3u) {
+  if (!IsGuestHeapReadable(base, model_res, 48u, 4u)) {
     return false;
   }
 
   const uint32_t state_table =
       rex::memory::load_and_swap<uint32_t>(base + model_res + (state + 8u) * 4u);
-  if (!IsValidGuestHeapPtr32(state_table)) {
+  if (!IsGuestHeapReadable(base, state_table, 20u, 4u)) {
     return false;
   }
+  bool any_inst_drawable = false;
+  uint32_t fallback_slot0 = 0u;
   for (uint32_t lod = 0u; lod < 5u; ++lod) {
+    const uint32_t inst_off = (state * 5u + lod + 3u) * 16u;
+    const uint32_t inst_drawable =
+        rex::memory::load_and_swap<uint32_t>(base + model_inst + inst_off);
+    const bool has_inst_drawable = IsValidGuestHeapPtr32(inst_drawable);
+    if (has_inst_drawable) {
+      any_inst_drawable = true;
+    }
+
     const uint32_t lod_ptr =
         rex::memory::load_and_swap<uint32_t>(base + state_table + lod * 4u);
-    if (!IsValidGuestHeapPtr32(lod_ptr)) {
+    if (!IsGuestHeapReadable(base, lod_ptr, 4u, 4u)) {
       continue;
     }
     const uint32_t slot0_res = rex::memory::load_and_swap<uint32_t>(base + lod_ptr + 0u);
-    if (IsValidGuestHeapPtr32(slot0_res)) {
+    if (!IsValidGuestHeapPtr32(slot0_res)) {
+      continue;
+    }
+    if (has_inst_drawable) {
       out_slot0 = slot0_res;
       return true;
     }
+    if (fallback_slot0 == 0u) {
+      fallback_slot0 = slot0_res;
+    }
+  }
+  if (any_inst_drawable && fallback_slot0 != 0u) {
+    out_slot0 = fallback_slot0;
+    return true;
   }
   return false;
 }
 
 }  // namespace
+
+bool IsValidGuestHeapSpan32(uint32_t ptr, uint32_t size, uint32_t align) noexcept {
+  if (size == 0u) {
+    return false;
+  }
+  if (align > 1u && (ptr & (align - 1u)) != 0u) {
+    return false;
+  }
+  const uint64_t end = static_cast<uint64_t>(ptr) + static_cast<uint64_t>(size);
+  if (end > 0xFFFFFFFFull) {
+    return false;
+  }
+  // Allow full Xbox 360 user virtual (including stack 0x70xxxxxx & heap 0x6xxxxxxx) and
+  // physical/mapped (0x80000000..0xFFCFFF00, including 64KB-page physical 0xE0xxxxxx);
+  // IsGuestHeapReadable follows up with VirtualQuery-backed IsHostMemoryReadable so unmapped
+  // pages never fault.
+  return (ptr >= 0x10000u && end <= 0x7EFFFF00ull) ||
+         (ptr >= 0x80000000u && end <= 0xFFCFFF00ull);
+}
+
+bool IsHostMemoryReadable(const void* ptr, size_t size) noexcept {
+#ifdef _WIN32
+  return g_guest_range_cache.IsReadable(ptr, size);
+#else
+  return ptr != nullptr && size > 0u;
+#endif
+}
+
+bool IsGuestHeapReadable(const uint8_t* guest_base, uint32_t ptr, uint32_t size,
+                         uint32_t align) noexcept {
+  return guest_base != nullptr && IsValidGuestHeapSpan32(ptr, size, align) &&
+         IsHostMemoryReadable(guest_base + ptr, size);
+}
+
+bool IsGuestSpanReadable(const uint8_t* guest_base, uint32_t ptr, uint32_t size,
+                         uint32_t align) noexcept {
+  if (!guest_base || size == 0u) {
+    return false;
+  }
+  if (align > 1u && (ptr & (align - 1u)) != 0u) {
+    return false;
+  }
+  const uint64_t end = static_cast<uint64_t>(ptr) + static_cast<uint64_t>(size);
+  if (ptr < 0x10000u || end > 0xFFCFFF00ull) {
+    return false;
+  }
+  return IsHostMemoryReadable(guest_base + ptr, size);
+}
 
 bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExtractResult& out) {
   out = {};
@@ -993,11 +1172,32 @@ void UnregisterSceneObjectForShadows(uint32_t obj_addr) {
   uint32_t remaining = 0u;
   {
     std::unique_lock<std::shared_mutex> lk(g_scene_objs_mtx);
-    g_scene_objs.erase(obj_addr);
+    auto it = g_scene_objs.find(obj_addr);
+    if (it != g_scene_objs.end()) {
+      if (it->second.last_model_inst != 0u) {
+        g_live_model_insts.erase(it->second.last_model_inst);
+        g_mutated_model_insts.erase(it->second.last_model_inst);
+      }
+      g_scene_objs.erase(it);
+    }
     remaining = static_cast<uint32_t>(g_scene_objs.size());
+    if (remaining == 0u) {
+      g_live_model_insts.clear();
+      g_mutated_model_insts.clear();
+    }
   }
   if (remaining == 0u) {
     OnSceneObjectCountSampled(0u);
+  }
+}
+
+void NotifyModelInstSubmeshVisibilityChanged(uint32_t model_inst) {
+  if (!IsValidGuestHeapPtr32(model_inst)) {
+    return;
+  }
+  std::unique_lock<std::shared_mutex> lk(g_scene_objs_mtx);
+  if (g_live_model_insts.find(model_inst) != g_live_model_insts.end()) {
+    g_mutated_model_insts.insert(model_inst);
   }
 }
 
@@ -1008,7 +1208,7 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
   auto* bridge = GetBridge();
 
   // 1. Publish exact CPU sun direction from sub_82717A98 r5 (+0, +4, +8).
-  if (bridge && light_dir_addr >= 0x10000u && light_dir_addr <= 0xFFFFFE00u) {
+  if (bridge && IsGuestSpanReadable(guest_base, light_dir_addr, 12u, 4u)) {
     const float sx = rex::memory::load_and_swap<float>(guest_base + light_dir_addr + 0u);
     const float sy = rex::memory::load_and_swap<float>(guest_base + light_dir_addr + 4u);
     const float sz = rex::memory::load_and_swap<float>(guest_base + light_dir_addr + 8u);
@@ -1024,13 +1224,21 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
     }
   }
 
-  // Only walk the scene object table when DXR/VSM shadows OR DXR RTAO is selected.
+  static uint32_t s_last_sent_count = ~0u;
+  static uint32_t s_last_sent_evict = ~0u;
+  static uint64_t s_last_sent_sig_hash = 0ull;
+
+  // Only walk the scene object table when DXR/VSM shadows, DXR RTAO, OR DXR RTR is selected.
   const bool need_rt_scene =
       bridge &&
       (bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u ||
        (bridge->gtao_enabled.load(std::memory_order_relaxed) != 0u &&
-        bridge->ao_backend_mode.load(std::memory_order_relaxed) == 1u));
+        bridge->ao_backend_mode.load(std::memory_order_relaxed) == 1u) ||
+       bridge->refl_backend_mode.load(std::memory_order_relaxed) == 2u);
   if (!need_rt_scene) {
+    s_last_sent_count = ~0u;
+    s_last_sent_evict = ~0u;
+    s_last_sent_sig_hash = 0ull;
     uint32_t count = 0u;
     {
       std::shared_lock<std::shared_mutex> lk(g_scene_objs_mtx);
@@ -1049,23 +1257,37 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
   uint32_t diag_resolved = 0u;
   uint32_t diag_skip_sky = 0u;
   uint32_t diag_skip_other = 0u;
+  uint32_t diag_skip_broken2 = 0u;
+  uint32_t diag_skip_hide406 = 0u;
+  uint32_t diag_skip_partial = 0u;
+  uint32_t diag_rubble = 0u;
   uint8_t diag_skip_pt = 0u;
   uint16_t diag_skip_flags = 0u;
   bool diag_has_sample = false;
   float diag_tx = 0.0f, diag_ty = 0.0f, diag_tz = 0.0f;
   std::array<float, 16> diag_raw_m{};
   bool diag_was_row_vec = true;
+  bool any_changed = false;
+  uint64_t emit_sig_hash = 0ull;
 
   {
     std::unique_lock<std::shared_mutex> lk(g_scene_objs_mtx);
     diag_reg = static_cast<uint32_t>(g_scene_objs.size());
     s_uploads.reserve(g_scene_objs.size());
     for (auto& [obj_addr, rec] : g_scene_objs) {
-      // Verified in sub_8229CD10 (acfa_recomp.163.cpp:3055) + sub_822B0918 + sub_8229D760:
-      // obj+264 < 3 means alive/active; obj+276 != 0 is the live visibility/draw gate (cleared to 0
-      // when destructible ships sink or props despawn!); obj+260 is model_inst;
-      // obj+144 is live 4x4 world matrix (obj+80 is initial spawn matrix);
-      // obj+320 is draw_info (u8 part_type at +320, u16 flags at +326).
+      // Verified in sub_8229CD10 (acfa_recomp.163.cpp:3055) + sub_822B3830 + sub_822B37B0 +
+      // sub_8254F1F0 (acfa_recomp.29.cpp:13264) + sub_8254E328:
+      // - obj+264: 0=intact, 1=simple-destroyed, 2=breakable-destroyed (sub_822B37B0), 3=dead.
+      // - obj+276 != 0: live visibility/draw gate (cleared to 0 when simple objects/ships despawn).
+      // - obj+260: model_inst; model_inst+288 = cur_state (0..2);
+      //   model_inst+406+s != 0 -> state s is COMPLETELY HIDDEN (all meshes destroyed, sub_8254E328);
+      //   model_inst+403+s == 1 -> secondary broken/rubble state s (s > cur_state) is ACTIVE.
+      // - obj+144: live 4x4 world matrix (obj+80 is initial spawn matrix);
+      // - obj+320: draw_info (u8 part_type at +320, u16 flags at +326);
+      // - obj+456: breakable destruction controller (brk+12 = bone collapse animation controller).
+      if (!IsGuestHeapReadable(guest_base, obj_addr, 460u, 4u)) {
+        continue;
+      }
       const uint32_t alive_state = rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 264u);
       if (alive_state >= 3u) {
         continue;
@@ -1104,9 +1326,119 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
       ++diag_eligible;
 
       const uint32_t model_inst = rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 260u);
-      uint32_t slot0_res = 0u;
-      if (!ResolveLod0Slot0(guest_base, model_inst, slot0_res)) {
+      if (!IsGuestHeapReadable(guest_base, model_inst, 412u, 4u)) {
         continue;
+      }
+      if (rec.last_model_inst != model_inst) {
+        if (rec.last_model_inst != 0u) {
+          g_live_model_insts.erase(rec.last_model_inst);
+          g_mutated_model_insts.erase(rec.last_model_inst);
+        }
+        rec.last_model_inst = model_inst;
+        g_live_model_insts.insert(model_inst);
+      }
+
+      const uint32_t cur_state =
+          rex::memory::load_and_swap<uint32_t>(guest_base + model_inst + 288u);
+      if (cur_state >= 3u) {
+        continue;
+      }
+      const uint8_t hide_state[3] = {
+          guest_base[model_inst + 406u],
+          guest_base[model_inst + 407u],
+          guest_base[model_inst + 408u],
+      };
+      const uint8_t overlay_state[3] = {
+          guest_base[model_inst + 403u],
+          guest_base[model_inst + 404u],
+          guest_base[model_inst + 405u],
+      };
+
+      const bool is_object = (part_type == 1u);
+      const bool is_partial_mutated =
+          is_object && (g_mutated_model_insts.find(model_inst) != g_mutated_model_insts.end());
+
+      // Check whether a breakable Object (part_type == 1) owns a bone-collapse animation
+      // controller (obj+456 -> brk+12). Note: sub_825E9990 verifies state 1 is AC:FA's Havok
+      // shattering/falling debris mesh (brk+8), which tumbles away in world space for ~3-4s
+      // before despawning — NEVER freeze state 1 in Track A's static bind-pose BLAS (let Track B
+      // capture falling debris live!). Only state 2 (permanent static ruin/stump, if present and
+      // not bone-animated) belongs in Track A.
+      bool has_break_anim = false;
+      if (is_object && alive_state == 2u) {
+        const uint32_t brk_ctrl =
+            rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 456u);
+        if (IsGuestHeapReadable(guest_base, brk_ctrl, 16u, 4u)) {
+          const uint32_t anim_ctrl =
+              rex::memory::load_and_swap<uint32_t>(guest_base + brk_ctrl + 12u);
+          has_break_anim = IsValidGuestHeapPtr32(anim_ctrl);
+        }
+      }
+
+      // Build the exact list of active static states matching sub_8254F1F0 (loc_8254F340..F448).
+      uint32_t emit_states[3];
+      uint32_t emit_slot0[3];
+      uint32_t emit_count = 0u;
+
+      if (is_object && alive_state == 2u) {
+        if (hide_state[cur_state] == 0u) {
+          // Destroyed breakable Object whose primary state wasn't whole-hidden via +406:
+          // it broke via bone collapse animation or partial sub-mesh hiding. Evict from Track A
+          // so stale intact shadows/AO vanish and Track B captures any live collapsed/rubble draws.
+          ++diag_skip_broken2;
+          continue;
+        }
+        ++diag_skip_hide406;
+        // Primary intact state is hidden; skip state 1 (Havok falling debris — handled live by
+        // Track B) and only emit state 2 (permanent static ruined foundation) if active.
+        if (!has_break_anim && cur_state < 2u && overlay_state[2] == 1u && hide_state[2] == 0u) {
+          uint32_t s_slot0 = 0u;
+          if (ResolveStateSlot0(guest_base, model_inst, 2u, s_slot0)) {
+            emit_states[emit_count] = 2u;
+            emit_slot0[emit_count] = s_slot0;
+            ++emit_count;
+            ++diag_rubble;
+          }
+        }
+        if (emit_count == 0u) {
+          continue;
+        }
+      } else {
+        // Intact or partially damaged object (alive_state < 2):
+        if (hide_state[cur_state] != 0u) {
+          ++diag_skip_hide406;
+        } else if (is_partial_mutated) {
+          // Individual sub-meshes were hidden by sub_8254E9E0 while cur_state remains partially
+          // visible. Evict the full-mesh CPU BLAS from Track A so Track B captures ONLY the
+          // surviving visible sub-meshes live.
+          ++diag_skip_partial;
+          continue;
+        } else {
+          uint32_t s_slot0 = 0u;
+          if (ResolveStateSlot0(guest_base, model_inst, cur_state, s_slot0)) {
+            emit_states[emit_count] = cur_state;
+            emit_slot0[emit_count] = s_slot0;
+            ++emit_count;
+          }
+        }
+        // Skip state 1 (Havok falling debris) for destructible Objects (part_type == 1); only
+        // emit static permanent ruin state 2 (or non-object overlays) into Track A.
+        const uint32_t first_overlay = is_object ? std::max<uint32_t>(cur_state + 1u, 2u)
+                                                 : (cur_state + 1u);
+        for (uint32_t s = first_overlay; s < 3u; ++s) {
+          if (overlay_state[s] == 1u && hide_state[s] == 0u) {
+            uint32_t s_slot0 = 0u;
+            if (ResolveStateSlot0(guest_base, model_inst, s, s_slot0)) {
+              emit_states[emit_count] = s;
+              emit_slot0[emit_count] = s_slot0;
+              ++emit_count;
+              ++diag_rubble;
+            }
+          }
+        }
+        if (emit_count == 0u) {
+          continue;
+        }
       }
       ++diag_resolved;
 
@@ -1157,25 +1489,36 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
         diag_has_sample = true;
       }
 
-      bool dirty = !rec.has_last || rec.last_slot0_res != slot0_res;
-      if (!dirty) {
+      bool mat_dirty = !rec.has_last;
+      if (!mat_dirty) {
         for (int k = 0; k < 12; ++k) {
           if (std::fabs(w3x4[k] - rec.last_world_3x4[k]) > 1e-4f) {
-            dirty = true;
+            mat_dirty = true;
             break;
           }
         }
       }
-      rec.last_slot0_res = slot0_res;
       rec.last_world_3x4 = w3x4;
       rec.has_last = true;
 
-      rex::gpu::AcfaSceneInstanceUpload up{};
-      up.obj_key = obj_addr;
-      up.guest_slot0_res = slot0_res;
-      up.flags = (rec.part_type == 1u ? 1u : 0u) | (dirty ? 2u : 0u) | 4u;
-      std::memcpy(up.world_3x4, w3x4.data(), sizeof(up.world_3x4));
-      s_uploads.push_back(up);
+      for (uint32_t ei = 0u; ei < emit_count; ++ei) {
+        const uint32_t st = emit_states[ei];
+        const uint32_t slot0_res = emit_slot0[ei];
+        const bool dirty = mat_dirty || (rec.last_slot0_res[st] != slot0_res);
+        if (dirty) {
+          any_changed = true;
+        }
+        rec.last_slot0_res[st] = slot0_res;
+
+        rex::gpu::AcfaSceneInstanceUpload up{};
+        up.obj_key = static_cast<uint64_t>(obj_addr) | (static_cast<uint64_t>(st) << 32);
+        up.guest_slot0_res = slot0_res;
+        up.flags = (rec.part_type == 1u ? 1u : 0u) | (dirty ? 2u : 0u) | 4u;
+        std::memcpy(up.world_3x4, w3x4.data(), sizeof(up.world_3x4));
+        emit_sig_hash ^= (up.obj_key * 0x9E3779B97F4A7C15ull) ^
+                         (static_cast<uint64_t>(slot0_res) * 0xBF58476D1CE4E5B9ull);
+        s_uploads.push_back(up);
+      }
     }
   }
 
@@ -1183,22 +1526,32 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
 
   static uint32_t s_last_logged_up = ~0u;
   static uint32_t s_last_logged_reg = ~0u;
+  static uint32_t s_last_logged_evict = ~0u;
   const uint32_t cur_up = static_cast<uint32_t>(s_uploads.size());
-  if (cur_up != s_last_logged_up || diag_reg != s_last_logged_reg) {
+  const uint32_t cur_evict =
+      diag_skip_broken2 + diag_skip_hide406 + diag_skip_partial + diag_rubble;
+  if (cur_up != s_last_logged_up || diag_reg != s_last_logged_reg ||
+      cur_evict != s_last_logged_evict) {
     s_last_logged_up = cur_up;
     s_last_logged_reg = diag_reg;
+    s_last_logged_evict = cur_evict;
     REXSYS_INFO(
-        "AcfaMeshCache: Sync reg={} alive={} elig={} skip_sky={} skip_other={}(pt={},fl=0x{:04X}) resolved_slot0={} uploads={} sample_pos=({:.1f},{:.1f},{:.1f}) row_vec={} "
-        "m=[{:.2f},{:.2f},{:.2f},{:.1f} | {:.2f},{:.2f},{:.2f},{:.1f} | {:.2f},{:.2f},{:.2f},{:.1f} | {:.1f},{:.1f},{:.1f},{:.1f}]",
+        "AcfaMeshCache: Sync reg={} alive={} elig={} skip_sky={} skip_other={}(pt={},fl=0x{:04X}) "
+        "evict(brk2={},hide406={},partial={},rubble={}) resolved={} uploads={} sample_pos=({:.1f},{:.1f},{:.1f}) row_vec={}",
         diag_reg, diag_alive, diag_eligible, diag_skip_sky, diag_skip_other,
-        static_cast<uint32_t>(diag_skip_pt), static_cast<uint32_t>(diag_skip_flags), diag_resolved,
-        cur_up, diag_tx, diag_ty, diag_tz, diag_was_row_vec ? 1 : 0, diag_raw_m[0], diag_raw_m[1],
-        diag_raw_m[2], diag_raw_m[3], diag_raw_m[4], diag_raw_m[5], diag_raw_m[6], diag_raw_m[7],
-        diag_raw_m[8], diag_raw_m[9], diag_raw_m[10], diag_raw_m[11], diag_raw_m[12],
-        diag_raw_m[13], diag_raw_m[14], diag_raw_m[15]);
+        static_cast<uint32_t>(diag_skip_pt), static_cast<uint32_t>(diag_skip_flags),
+        diag_skip_broken2, diag_skip_hide406, diag_skip_partial, diag_rubble, diag_resolved,
+        cur_up, diag_tx, diag_ty, diag_tz, diag_was_row_vec ? 1 : 0);
   }
 
-  InvokeUpdateSceneInstances(s_uploads.data(), cur_up);
+  // Wave 1.8: Skip IPC/mutex push into AcfaRtScene when no instance changed or was added/evicted.
+  if (any_changed || cur_up != s_last_sent_count || cur_evict != s_last_sent_evict ||
+      emit_sig_hash != s_last_sent_sig_hash) {
+    s_last_sent_count = cur_up;
+    s_last_sent_evict = cur_evict;
+    s_last_sent_sig_hash = emit_sig_hash;
+    InvokeUpdateSceneInstances(s_uploads.data(), cur_up);
+  }
 }
 
 }  // namespace acfa

@@ -1,5 +1,6 @@
 #include "acfa_debug_ui.h"
 #include "acfa_lod_state.h"
+#include "acfa_material_studio.h"
 #include "acfa_mission_presets.h"
 #include "acfa_point_lights.h"
 #include "acfa_workbench_ipc.h"
@@ -78,6 +79,9 @@ constexpr std::array<const char*, AcfaFoundationBridge::kDebugViewCount> kDebugV
     "34: Neural Spec: Tier (Amber=V1, Cyan=V2, Mag=Ovr)",
     "35: VSM Clipmap Levels & Page Grid",
     "36: Terrain Tessellation Mask & Heatmap",
+    "37: Material G-Buffer (R=Rough, G=SpecF0, B=Glass)",
+    "38: Reflections Isolated (SSR / DXR RTR)",
+    "39: Reflections Split Wipe (L=Refl, R=Off)",
 };
 
 constexpr std::array<const char*, 4> kSmaaPresetNames = {
@@ -251,6 +255,38 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   out << "rtao_temporal_alpha=" << bridge.rtao_temporal_alpha.load(std::memory_order_relaxed)
       << '\n';
   out << "rtao_half_res=" << bridge.rtao_half_res.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[reflections]\n";
+  out << "refl_backend_mode=" << bridge.refl_backend_mode.load(std::memory_order_relaxed) << '\n';
+  out << "refl_strength=" << bridge.refl_strength.load(std::memory_order_relaxed) << '\n';
+  out << "refl_max_roughness=" << bridge.refl_max_roughness.load(std::memory_order_relaxed) << '\n';
+  out << "refl_fresnel_boost=" << bridge.refl_fresnel_boost.load(std::memory_order_relaxed) << '\n';
+  out << "refl_max_brightness=" << bridge.refl_max_brightness.load(std::memory_order_relaxed)
+      << '\n';
+  out << "refl_max_dist=" << bridge.refl_max_dist.load(std::memory_order_relaxed) << '\n';
+  out << "refl_thickness=" << bridge.refl_thickness.load(std::memory_order_relaxed) << '\n';
+  out << "refl_steps=" << bridge.refl_steps.load(std::memory_order_relaxed) << '\n';
+  out << "refl_rays=" << bridge.refl_rays.load(std::memory_order_relaxed) << '\n';
+  out << "refl_half_res=" << bridge.refl_half_res.load(std::memory_order_relaxed) << '\n';
+  out << "refl_temporal_alpha=" << bridge.refl_temporal_alpha.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_tess_enabled=" << bridge.water_tess_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "water_wave_height=" << bridge.water_wave_height.load(std::memory_order_relaxed) << '\n';
+  out << "water_aniso_mode=" << bridge.water_aniso_mode.load(std::memory_order_relaxed) << '\n';
+  out << "water_normal_strength=" << bridge.water_normal_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_normal_mip_bias=" << bridge.water_normal_mip_bias.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_res_mip_comp=" << bridge.water_res_mip_comp.load(std::memory_order_relaxed) << '\n';
+  out << "water_planar_refl_strength="
+      << bridge.water_planar_refl_strength.load(std::memory_order_relaxed) << '\n';
+  out << "water_fresnel_power=" << bridge.water_fresnel_power.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_fresnel_scale=" << bridge.water_fresnel_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_refract_strength=" << bridge.water_refract_strength.load(std::memory_order_relaxed)
+      << '\n';
+  out << "water_spec_scale=" << bridge.water_spec_scale.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[contact_shadows]\n";
   out << "contact_shadow_enabled=" << bridge.contact_shadow_enabled.load(std::memory_order_relaxed)
@@ -646,6 +682,8 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   }
   out << "planar_reflection_half_res="
       << bridge.planar_reflection_half_res.load(std::memory_order_relaxed) << '\n';
+  out << "planar_reflect_all_mappieces="
+      << bridge.planar_reflect_all_mappieces.load(std::memory_order_relaxed) << '\n';
 
   {
     const auto& lod_state = GetMeshLodState();
@@ -757,7 +795,8 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       if (IsGlobalNonVisualSection(cur_section)) {
         continue;
       }
-      if (cur_section == "debug" && key != "planar_reflection_half_res") {
+      if (cur_section == "debug" && key != "planar_reflection_half_res" &&
+          key != "planar_reflect_all_mappieces") {
         continue;
       }
       // Also guard global keys even if a legacy file lacks section headers.
@@ -823,6 +862,52 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.04f, 0.50f, bridge.rtao_temporal_alpha);
     } else if (key == "rtao_half_res") {
       ParseAndStoreUint(val, 0u, 1u, bridge.rtao_half_res);
+    }
+    // [reflections]
+    else if (key == "refl_backend_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.refl_backend_mode);
+    } else if (key == "refl_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.refl_strength);
+    } else if (key == "refl_max_roughness") {
+      ParseAndStoreFloat(val, 0.10f, 0.90f, bridge.refl_max_roughness);
+    } else if (key == "refl_fresnel_boost") {
+      ParseAndStoreFloat(val, 0.10f, 3.0f, bridge.refl_fresnel_boost);
+    } else if (key == "refl_max_brightness") {
+      ParseAndStoreFloat(val, 0.25f, 12.0f, bridge.refl_max_brightness);
+    } else if (key == "refl_max_dist") {
+      ParseAndStoreFloat(val, 50.0f, 5000.0f, bridge.refl_max_dist);
+    } else if (key == "refl_thickness") {
+      ParseAndStoreFloat(val, 0.10f, 3.0f, bridge.refl_thickness);
+    } else if (key == "refl_steps") {
+      ParseAndStoreUint(val, 16u, 96u, bridge.refl_steps);
+    } else if (key == "refl_rays") {
+      ParseAndStoreUint(val, 1u, 2u, bridge.refl_rays);
+    } else if (key == "refl_half_res") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.refl_half_res);
+    } else if (key == "refl_temporal_alpha") {
+      ParseAndStoreFloat(val, 0.04f, 0.40f, bridge.refl_temporal_alpha);
+    } else if (key == "water_tess_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.water_tess_enabled);
+    } else if (key == "water_wave_height") {
+      ParseAndStoreFloat(val, 0.0f, 1.5f, bridge.water_wave_height);
+    } else if (key == "water_aniso_mode") {
+      ParseAndStoreUint(val, 0u, 4u, bridge.water_aniso_mode);
+    } else if (key == "water_normal_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.water_normal_strength);
+    } else if (key == "water_normal_mip_bias") {
+      ParseAndStoreFloat(val, -1.5f, 2.5f, bridge.water_normal_mip_bias);
+    } else if (key == "water_res_mip_comp") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.water_res_mip_comp);
+    } else if (key == "water_planar_refl_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.water_planar_refl_strength);
+    } else if (key == "water_fresnel_power") {
+      ParseAndStoreFloat(val, 0.25f, 3.0f, bridge.water_fresnel_power);
+    } else if (key == "water_fresnel_scale") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.water_fresnel_scale);
+    } else if (key == "water_refract_strength") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.water_refract_strength);
+    } else if (key == "water_spec_scale") {
+      ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.water_spec_scale);
     }
     // [contact_shadows]
     else if (key == "contact_shadow_enabled") {
@@ -1325,6 +1410,8 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.split_pos);
     } else if (key == "planar_reflection_half_res") {
       ParseAndStoreUint(val, 0u, 1u, bridge.planar_reflection_half_res);
+    } else if (key == "planar_reflect_all_mappieces") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.planar_reflect_all_mappieces);
     } else if (key == "disable_mesh_lod") {
       ParseAndStoreUint(val, 0u, 1u, GetMeshLodState().disable_mesh_lod);
     } else if (key == "disable_shadow_lod") {
@@ -1440,6 +1527,52 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                    std::memory_order_relaxed);
   bridge.rtao_half_res.store(defaults.rtao_half_res.load(std::memory_order_relaxed),
                              std::memory_order_relaxed);
+  // [reflections]
+  bridge.refl_backend_mode.store(defaults.refl_backend_mode.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.refl_strength.store(defaults.refl_strength.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.refl_max_roughness.store(defaults.refl_max_roughness.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.refl_fresnel_boost.store(defaults.refl_fresnel_boost.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.refl_max_brightness.store(defaults.refl_max_brightness.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.refl_max_dist.store(defaults.refl_max_dist.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.refl_thickness.store(defaults.refl_thickness.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.refl_steps.store(defaults.refl_steps.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+  bridge.refl_rays.store(defaults.refl_rays.load(std::memory_order_relaxed),
+                         std::memory_order_relaxed);
+  bridge.refl_half_res.store(defaults.refl_half_res.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.refl_temporal_alpha.store(defaults.refl_temporal_alpha.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.water_tess_enabled.store(defaults.water_tess_enabled.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.water_wave_height.store(defaults.water_wave_height.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.water_aniso_mode.store(defaults.water_aniso_mode.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.water_normal_strength.store(defaults.water_normal_strength.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.water_normal_mip_bias.store(defaults.water_normal_mip_bias.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.water_res_mip_comp.store(defaults.water_res_mip_comp.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.water_planar_refl_strength.store(
+      defaults.water_planar_refl_strength.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.water_fresnel_power.store(defaults.water_fresnel_power.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.water_fresnel_scale.store(defaults.water_fresnel_scale.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.water_refract_strength.store(
+      defaults.water_refract_strength.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.water_spec_scale.store(defaults.water_spec_scale.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
   // [contact_shadows]
   bridge.contact_shadow_enabled.store(
       defaults.contact_shadow_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -1895,6 +2028,9 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.planar_reflection_half_res.store(
       defaults.planar_reflection_half_res.load(std::memory_order_relaxed),
       std::memory_order_relaxed);
+  bridge.planar_reflect_all_mappieces.store(
+      defaults.planar_reflect_all_mappieces.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
   {
     const MeshLodState lod_defaults{};
     auto& lod_state = GetMeshLodState();
@@ -1970,6 +2106,7 @@ void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
     AcfaPointLightManager::Get().OnActiveMapChanged(
         snap.in_mission ? snap.map_id : "garage",
         snap.in_mission ? snap.map_name : "Garage / Menu", bridge);
+    AcfaMaterialStudioManager::Get().EnsureLoaded(bridge);
   }
 }
 
@@ -2279,6 +2416,15 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     ImGui::SetItemTooltip(
         "Click in the 3D scene to place a dynamic Forward+ pointlight, move it in Z space, "
         "tune intensity/falloff/color/volfog, and save it permanently for this map.");
+    ImGui::SameLine();
+    if (ImGui::Button("Material Studio")) {
+      ui_.ShowOverlay("acfa_debug", false);
+      ui_.ShowOverlay("acfa_material_studio", true);
+    }
+    ImGui::SetItemTooltip(
+        "Click any singular 3D surface (glass panel, armor, wall) to inspect its albedo/normal/"
+        "specular texture, tune roughness/metallic/glass reflections and normal intensity live, "
+        "and regenerate its Neural Normal / Neural Specular maps per-texture.");
     ImGui::SameLine();
     if (ImGui::Button("Pin Artifact (F10)")) {
       ui_.ShowOverlay("acfa_debug", false);
@@ -3730,6 +3876,75 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::PopID();
         }
 
+        if (ImGui::CollapsingHeader("Reflections (Solid Surfaces: SSR & DXR RTR)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("reflections_section");
+          ImGui::TextDisabled(
+              "Ocean water planar reflections, wave distortion & Fresnel moved to the Water tab.");
+          int refl_mode = static_cast<int>(
+              std::min(bridge->refl_backend_mode.load(std::memory_order_relaxed), 2u));
+          const char* refl_mode_items[] = {
+              "Off",
+              "Stochastic Hi-Z SSR (Raster)",
+              "DXR 1.1 Inline RT Reflections (360 EnvOct + GI)",
+          };
+          if (ImGui::Combo("Reflection Backend", &refl_mode, refl_mode_items, 3)) {
+            bridge->refl_backend_mode.store(static_cast<uint32_t>(refl_mode),
+                                            std::memory_order_relaxed);
+          }
+          if (refl_mode == 2 && bridge->dxr_supported.load(std::memory_order_relaxed) == 0u) {
+            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f),
+                               "DXR 1.1 unsupported on this GPU — falling back to Stochastic SSR.");
+          }
+          if (refl_mode > 0) {
+            SliderFloatWithRevert("Strength", bridge->refl_strength,
+                                  defs.refl_strength.load(std::memory_order_relaxed), 0.0f, 2.5f);
+            SliderFloatWithRevert("Max Roughness", bridge->refl_max_roughness,
+                                  defs.refl_max_roughness.load(std::memory_order_relaxed), 0.10f,
+                                  0.90f);
+            SliderFloatWithRevert("Fresnel Boost", bridge->refl_fresnel_boost,
+                                  defs.refl_fresnel_boost.load(std::memory_order_relaxed), 0.10f,
+                                  3.0f);
+            SliderFloatWithRevert("HDR Firefly Cap", bridge->refl_max_brightness,
+                                  defs.refl_max_brightness.load(std::memory_order_relaxed), 0.25f,
+                                  12.0f, "%.2f");
+            SliderFloatWithRevert("Max Distance (m)", bridge->refl_max_dist,
+                                  defs.refl_max_dist.load(std::memory_order_relaxed), 50.0f,
+                                  5000.0f, "%.0f m");
+            SliderFloatWithRevert("SSR Thickness (m)", bridge->refl_thickness,
+                                  defs.refl_thickness.load(std::memory_order_relaxed), 0.10f,
+                                  3.0f, "%.2f m");
+            SliderIntWithRevert("Hi-Z Steps", bridge->refl_steps,
+                                defs.refl_steps.load(std::memory_order_relaxed), 16, 96);
+            int rays_val = static_cast<int>(
+                std::clamp(bridge->refl_rays.load(std::memory_order_relaxed), 1u, 2u));
+            int rays_idx = (rays_val <= 1) ? 0 : 1;
+            const char* rays_items[] = {"1 Ray/px (Fast)", "2 Rays/px (Smooth Rough)"};
+            if (ImGui::Combo("GGX VNDF Rays", &rays_idx, rays_items, 2)) {
+              bridge->refl_rays.store(rays_idx == 0 ? 1u : 2u, std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Temporal Alpha", bridge->refl_temporal_alpha,
+                                  defs.refl_temporal_alpha.load(std::memory_order_relaxed), 0.04f,
+                                  0.40f);
+            bool refl_half = bridge->refl_half_res.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Half-Res Reflections (Bilateral Upsample)", &refl_half)) {
+              bridge->refl_half_res.store(refl_half ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+          const bool refl_active =
+              bridge->refl_active_this_frame.load(std::memory_order_relaxed) != 0u;
+          const uint32_t rw = bridge->refl_width.load(std::memory_order_relaxed);
+          const uint32_t rh = bridge->refl_height.load(std::memory_order_relaxed);
+          if (refl_active) {
+            ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, 1.0f),
+                               "Reflections: Active (%ux%u, %s)", rw, rh,
+                               refl_mode == 2 ? "DXR RTR" : "Stochastic Hi-Z SSR");
+          } else {
+            ImGui::TextDisabled("Reflections: Idle");
+          }
+          ImGui::PopID();
+        }
+
         if (ImGui::CollapsingHeader("GGX BRDF (Direct + Env + Diffuse)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("ggx_section");
@@ -4760,6 +4975,199 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         ImGui::EndTabItem();
       }
 
+      // ==================== WATER ====================
+      if (ImGui::BeginTabItem("Water")) {
+        ImGui::PushID("water_tab");
+        if (ImGui::CollapsingHeader("Surface Waves, Normals & Distortion",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          SliderFloatWithRevert("Surface Distortion / Wave Strength",
+                                bridge->water_normal_strength,
+                                defs.water_normal_strength.load(std::memory_order_relaxed), 0.0f,
+                                2.50f, "%.2fx");
+          ImGui::SetItemTooltip(
+              "Scales AC:FA's 3-octave scrolling ocean normal map (tf2). Controls both scrolling "
+              "wave relief and how strongly waves distort planar reflections & refraction.");
+
+          int water_aniso = static_cast<int>(
+              std::min(bridge->water_aniso_mode.load(std::memory_order_relaxed), 4u));
+          const char* water_aniso_items[] = {
+              "Off (1x Trilinear — Smoothest)",
+              "2x Anisotropic (Balanced Default)",
+              "4x Anisotropic (Crisper Waves)",
+              "8x Anisotropic (Sharp / More Shimmer)",
+              "16x Anisotropic (Raw PC Override)",
+          };
+          if (ImGui::Combo("Wave Normal Filtering", &water_aniso, water_aniso_items, 5)) {
+            bridge->water_aniso_mode.store(static_cast<uint32_t>(water_aniso),
+                                           std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Controls anisotropic filtering exclusively on the scrolling ocean normal map (tf2). "
+              "2x-4x preserves authentic scrolling ripples at grazing angles without 16x AF "
+              "salt-and-pepper aliasing.");
+
+          SliderFloatWithRevert("Wave Normal Mip Bias", bridge->water_normal_mip_bias,
+                                defs.water_normal_mip_bias.load(std::memory_order_relaxed), -1.50f,
+                                2.50f, "%+.2f");
+          ImGui::SetItemTooltip(
+              "Shifts water normal map mip selection. Negative = sharper fine scrolling ripples; "
+              "positive = calmer, smoother distant swells.");
+
+          SliderFloatWithRevert("Resolution Mip Compensation", bridge->water_res_mip_comp,
+                                defs.water_res_mip_comp.load(std::memory_order_relaxed), 0.0f,
+                                1.0f, "%.2f");
+          ImGui::SetItemTooltip(
+              "Compensates wave normal mip gradients for PC render resolution vs Xbox 360 720p "
+              "(0.0 = raw PC resolution detail, 1.0 = exact 720p wave mip filtering).");
+
+          SliderFloatWithRevert("Sun Specular Glint Scale", bridge->water_spec_scale,
+                                defs.water_spec_scale.load(std::memory_order_relaxed), 0.0f, 3.0f,
+                                "%.2fx");
+          ImGui::SetItemTooltip("Scales direct sunlight specular highlights on ocean waves.");
+
+          bool ggx_water = bridge->ggx_water_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("GGX Water Sun Specular", &ggx_water)) {
+            bridge->ggx_water_enabled.store(ggx_water ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Replaces vanilla Blinn-Phong sun glint on water with physical GGX specular.");
+        }
+
+        if (ImGui::CollapsingHeader("Planar Reflections & Fresnel Balance",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          SliderFloatWithRevert("Planar Reflection Blend (Fresnel Scale)",
+                                bridge->water_fresnel_scale,
+                                defs.water_fresnel_scale.load(std::memory_order_relaxed), 0.0f,
+                                2.0f, "%.2fx");
+          ImGui::SetItemTooltip(
+              "Scales the Fresnel blend factor between AC:FA's scrolling water surface and the "
+              "planar reflection. Lowering this stops planar reflections from overriding the "
+              "water's scrolling surface without darkening the ocean.");
+
+          SliderFloatWithRevert("Fresnel Angle Falloff (Power)", bridge->water_fresnel_power,
+                                defs.water_fresnel_power.load(std::memory_order_relaxed), 0.25f,
+                                3.0f, "%.2fx");
+          ImGui::SetItemTooltip(
+              "Multiplies AC:FA's water Fresnel exponent (c185). Higher values reduce planar "
+              "reflections when looking straight down while keeping strong reflections toward the "
+              "horizon.");
+
+          SliderFloatWithRevert("Planar Reflection Brightness", bridge->water_planar_refl_strength,
+                                defs.water_planar_refl_strength.load(std::memory_order_relaxed),
+                                0.0f, 2.0f, "%.2fx");
+          ImGui::SetItemTooltip("Directly scales the brightness of the planar reflection (tf5).");
+
+          SliderFloatWithRevert("Underwater / Refraction Brightness", bridge->water_refract_strength,
+                                defs.water_refract_strength.load(std::memory_order_relaxed), 0.0f,
+                                2.0f, "%.2fx");
+          ImGui::SetItemTooltip(
+              "Scales AC:FA's underwater/refraction color pass (tf6) blended beneath the waves.");
+
+          ImGui::Separator();
+          bool pr_half =
+              bridge->planar_reflection_half_res.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Half-Res Planar Reflections (640x360, restart)", &pr_half)) {
+            bridge->planar_reflection_half_res.store(pr_half ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Upgrades AC:FA's native planar water reflection targets from 512x288 to 640x360 "
+              "(exact half internal resolution: 960x540 @ 1080p, 1280x720 @ 1440p, 1920x1080 @ "
+              "4K).");
+
+          bool pr_all_mp =
+              bridge->planar_reflect_all_mappieces.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Reflect All MapPieces & Objects in Planar Pass (live A/B)",
+                              &pr_all_mp)) {
+            bridge->planar_reflect_all_mappieces.store(pr_all_mp ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Promotes all visible non-water MapPieces, Buildings/Objects, and Enemies into "
+              "AC:FA's planar water reflection pass.");
+
+          const uint32_t pr_w =
+              bridge->planar_reflection_active_w.load(std::memory_order_relaxed);
+          const uint32_t pr_h =
+              bridge->planar_reflection_active_h.load(std::memory_order_relaxed);
+          const uint32_t pr_mp =
+              bridge->planar_promoted_map_parts.load(std::memory_order_relaxed);
+          const uint32_t iw = bridge->perf_internal_w.load(std::memory_order_relaxed);
+          const uint32_t ih = bridge->perf_internal_h.load(std::memory_order_relaxed);
+          if (pr_w > 0u && pr_h > 0u) {
+            const uint32_t host_pr_w = (iw > 0u) ? ((pr_w * iw) / 1280u) : pr_w;
+            const uint32_t host_pr_h = (ih > 0u) ? ((pr_h * ih) / 720u) : pr_h;
+            ImGui::TextColored(
+                ImVec4(0.35f, 0.92f, 1.0f, 1.0f),
+                "Planar RT: %ux%u guest (%ux%u host) | +%u parts promoted", pr_w, pr_h, host_pr_w,
+                host_pr_h, pr_mp);
+          }
+
+          const bool viewing_planar = (debug_view == 25);
+          if (ImGui::Button(viewing_planar ? "Exit Planar Reflection Debug View"
+                                           : "Preview Planar Reflection Buffer (View 25)")) {
+            debug_view = viewing_planar ? 0 : 25;
+            bridge->debug_view.store(static_cast<uint32_t>(debug_view),
+                                     std::memory_order_relaxed);
+          }
+        }
+
+        if (ImGui::CollapsingHeader("3D Water Tessellation (Experimental)")) {
+          bool water_tess = bridge->water_tess_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Dynamic 3D Water Tessellation (Gerstner Waves)", &water_tess)) {
+            bridge->water_tess_enabled.store(water_tess ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Hardware-tessellates AC:FA's flat ocean plane into 4-octave 3D trochoidal "
+              "Gerstner swells with physical wave height.");
+          if (water_tess) {
+            SliderFloatWithRevert("Ocean Wave Height (m)", bridge->water_wave_height,
+                                  defs.water_wave_height.load(std::memory_order_relaxed), 0.0f,
+                                  1.5f, "%.2f m");
+          }
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button("Reset Water Settings to Defaults")) {
+          bridge->water_aniso_mode.store(defs.water_aniso_mode.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+          bridge->water_normal_strength.store(
+              defs.water_normal_strength.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->water_normal_mip_bias.store(
+              defs.water_normal_mip_bias.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->water_res_mip_comp.store(
+              defs.water_res_mip_comp.load(std::memory_order_relaxed), std::memory_order_relaxed);
+          bridge->water_planar_refl_strength.store(
+              defs.water_planar_refl_strength.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->water_fresnel_power.store(
+              defs.water_fresnel_power.load(std::memory_order_relaxed), std::memory_order_relaxed);
+          bridge->water_fresnel_scale.store(
+              defs.water_fresnel_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+          bridge->water_refract_strength.store(
+              defs.water_refract_strength.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->water_spec_scale.store(defs.water_spec_scale.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+          bridge->ggx_water_enabled.store(defs.ggx_water_enabled.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+          bridge->planar_reflection_half_res.store(
+              defs.planar_reflection_half_res.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->planar_reflect_all_mappieces.store(
+              defs.planar_reflect_all_mappieces.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          bridge->water_tess_enabled.store(
+              defs.water_tess_enabled.load(std::memory_order_relaxed), std::memory_order_relaxed);
+          bridge->water_wave_height.store(defs.water_wave_height.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+        }
+        ImGui::PopID();
+        ImGui::EndTabItem();
+      }
+
       // ==================== MISC EFFECTS ====================
       if (ImGui::BeginTabItem("Misc Effects")) {
         ImGui::PushID("motion_blur");
@@ -5159,6 +5567,8 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         const float wall_ms = bridge->perf_cpu_frame_ms.load(std::memory_order_relaxed);
         const float cmd_ms = bridge->perf_cpu_cmd_proc_ms.load(std::memory_order_relaxed);
         const float wait_ms = bridge->perf_cpu_fence_wait_ms.load(std::memory_order_relaxed);
+        const float sleep_ms = bridge->cpu_reflex_sleep_ms.load(std::memory_order_relaxed);
+        const float replay_wait_ms = bridge->cpu_replay_wait_ms.load(std::memory_order_relaxed);
         const uint32_t draws = bridge->draws_this_frame.load(std::memory_order_relaxed);
         const uint32_t resolves = bridge->resolves_this_frame.load(std::memory_order_relaxed);
         const uint32_t subs = bridge->perf_submissions_per_frame.load(std::memory_order_relaxed);
@@ -5187,6 +5597,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                       wall_ms > 0.01f ? 1000.0f / wall_ms : 0.0f, iw, ih, msaa);
           ImGui::Text("Engine GPU: %.2f ms | Visual FX GPU: %.2f ms", eng_tot, fx_tot);
           ImGui::Text("CPU CmdProc: %.2f ms | Fence Wait: %.2f ms", cmd_ms, wait_ms);
+          ImGui::Text("ReflexSleep: %.2f ms | ReplayWait: %.2f ms", sleep_ms, replay_wait_ms);
           ImGui::Text(
               "Draws: %u | Resolves: %u | Sub: %u | Stalls: %u | RB: %u | OccQ: %u | Bar: %u",
               draws, resolves, subs, stalls, rbs, oqs, barriers);
@@ -6161,12 +6572,636 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
   std::string status_msg_;
 };
 
+class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
+ public:
+  explicit AcfaMaterialStudioOverlay(rex::ui::IUISystem& ui) : ui_(ui) {}
+
+  bool WantsExclusiveInput() const override { return true; }
+
+  void OnShow() override {
+    pending_pick_seq_ = 0;
+    highlight_enabled_ = true;
+    status_msg_.clear();
+    if (auto* bridge = GetBridge()) {
+      AcfaMaterialStudioManager::Get().EnsureLoaded(bridge);
+      SyncHighlightToBridge(bridge);
+    }
+  }
+
+  void OnClose() override {
+    if (auto* bridge = GetBridge()) {
+      bridge->mat_studio_highlight_enabled.store(0u, std::memory_order_relaxed);
+    }
+  }
+
+  bool Draw(ImGuiIO& io) override {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+      OnClose();
+      ui_.ShowOverlay("acfa_debug", true);
+      return false;
+    }
+
+    AcfaFoundationBridge* bridge = GetBridge();
+    if (!bridge) {
+      return false;
+    }
+
+    auto& mgr = AcfaMaterialStudioManager::Get();
+    const ImVec2 disp = io.DisplaySize;
+
+    auto tier_name = [](uint8_t t) -> const char* {
+      switch (t) {
+        case 1:
+          return "Heuristic V1 (GPU)";
+        case 2:
+          return "Neural ONNX V2 (DirectML)";
+        case 3:
+          return "DDS Override";
+        default:
+          return "Off / Vanilla";
+      }
+    };
+
+    // Poll pending 1-frame singular-surface GPU pixel history pick.
+    if (pending_pick_seq_ != 0u) {
+      rex::gpu::AcfaPixelHistoryResult hist{};
+      bool got_hist = false;
+      for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t s1 = bridge->pixel_history_seqlock.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u) continue;
+        const auto tmp = bridge->pixel_history_data;
+        const uint64_t s2 = bridge->pixel_history_seqlock.load(std::memory_order_acquire);
+        if (s1 == s2) {
+          hist = tmp;
+          got_hist = true;
+          break;
+        }
+      }
+      if (got_hist && hist.seq >= pending_pick_seq_) {
+        pending_pick_seq_ = 0u;
+        last_had_msaa_ = hist.had_msaa_rt0;
+        picked_layers_.clear();
+        // Walk hits in reverse order (frontmost winning 3D surface first) and filter out
+        // fullscreen post-FX / HUD / sky draws that have no 3D albedo tf0 texture.
+        for (int i = static_cast<int>(hist.hit_count) - 1; i >= 0; --i) {
+          const auto& h = hist.hits[i];
+          if (h.is_3d_scene && h.tf0_base_hash != 0u) {
+            bool dup = false;
+            for (const auto& ex : picked_layers_) {
+              if (ex.tf0_base_hash == h.tf0_base_hash && ex.ps_hash == h.ps_hash) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              picked_layers_.push_back(h);
+            }
+          }
+        }
+        if (!picked_layers_.empty()) {
+          picked_layer_idx_ = 0u;
+          SelectPickedLayer(picked_layers_[0], bridge);
+          status_ok_ = true;
+          char msg[160];
+          std::snprintf(msg, sizeof(msg),
+                        "Picked singular surface tf0=0x%016llX (%ux%u, %zu 3D layer%s at cursor)",
+                        static_cast<unsigned long long>(picked_layers_[0].tf0_base_hash),
+                        picked_layers_[0].tf0_w, picked_layers_[0].tf0_h, picked_layers_.size(),
+                        picked_layers_.size() == 1 ? "" : "s");
+          status_msg_ = msg;
+        } else {
+          status_ok_ = false;
+          if (hist.had_msaa_rt0) {
+            status_msg_ =
+                "2x MSAA is active on RT0 — click 'Switch to 1x for Picking' below to pick surfaces";
+          } else {
+            status_msg_ =
+                "No textured 3D surface at cursor (clicked sky/HUD?) — click a wall, glass panel, or NEXT";
+          }
+        }
+      }
+    }
+
+    // Track per-texture neural regen completion notices.
+    if (pending_regen_norm_seq_ != 0u &&
+        bridge->mat_regen_normal_done_seq.load(std::memory_order_acquire) >=
+            pending_regen_norm_seq_) {
+      pending_regen_norm_seq_ = 0u;
+      status_ok_ = true;
+      status_msg_ = "Regenerated Neural Normal Map for selected texture (V1 -> ONNX V2 queued)";
+    }
+    if (pending_regen_spec_seq_ != 0u &&
+        bridge->mat_regen_spec_done_seq.load(std::memory_order_acquire) >=
+            pending_regen_spec_seq_) {
+      pending_regen_spec_seq_ = 0u;
+      status_ok_ = true;
+      status_msg_ = "Regenerated Neural Specular Map for selected texture (V1 -> ONNX V2 queued)";
+    }
+
+    // Foreground viewport outline, top instruction banner & crosshair at last pick point.
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    fg->AddRect(ImVec2(2.0f, 2.0f), ImVec2(disp.x - 2.0f, disp.y - 2.0f),
+                IM_COL32(55, 228, 255, 190), 0.0f, 0, 2.0f);
+    const char* banner =
+        pending_pick_seq_ != 0u
+            ? "MATERIAL STUDIO  |  Sampling GPU surface at cursor..."
+            : "MATERIAL STUDIO  |  Left-Click any 3D surface (glass, armor, wall) to select it  |  "
+              "ESC to return to F6";
+    const ImVec2 txt_sz = ImGui::CalcTextSize(banner);
+    const float bx0 = (disp.x - txt_sz.x) * 0.5f - 16.0f;
+    const float bx1 = (disp.x + txt_sz.x) * 0.5f + 16.0f;
+    fg->AddRectFilled(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f), IM_COL32(10, 18, 24, 232), 5.0f);
+    fg->AddRect(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f), IM_COL32(55, 228, 255, 225), 5.0f, 0, 1.5f);
+    fg->AddText(ImVec2(bx0 + 16.0f, 17.0f), IM_COL32(225, 250, 255, 255), banner);
+
+    if (has_pick_cursor_) {
+      const ImVec2 pt(last_pick_u_ * disp.x, last_pick_v_ * disp.y);
+      fg->AddCircle(pt, 9.0f, IM_COL32(55, 235, 255, 235), 24, 2.0f);
+      fg->AddLine(ImVec2(pt.x - 14.0f, pt.y), ImVec2(pt.x + 14.0f, pt.y),
+                  IM_COL32(55, 235, 255, 200), 1.3f);
+      fg->AddLine(ImVec2(pt.x, pt.y - 14.0f), ImVec2(pt.x, pt.y + 14.0f),
+                  IM_COL32(55, 235, 255, 200), 1.3f);
+    }
+
+    // Full-screen interactive viewport pick canvas behind the Material Studio window.
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(disp);
+    constexpr ImGuiWindowFlags kCanvasFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (ImGui::Begin("##acfa_mat_canvas", nullptr, kCanvasFlags)) {
+      ImGui::InvisibleButton("##acfa_mat_hit", disp, ImGuiButtonFlags_MouseButtonLeft);
+      if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+          pending_pick_seq_ == 0u) {
+        last_pick_u_ = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+        last_pick_v_ = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+        has_pick_cursor_ = true;
+        bridge->pixel_history_req_u.store(last_pick_u_, std::memory_order_relaxed);
+        bridge->pixel_history_req_v.store(last_pick_v_, std::memory_order_relaxed);
+        pending_pick_seq_ =
+            bridge->pixel_history_req_seq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+      }
+    }
+    ImGui::End();
+
+    // Floating Material Studio Inspector Window.
+    ImGui::SetNextWindowPos(ImVec2(18.0f, 52.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(430.0f, std::min(760.0f, disp.y - 72.0f)),
+                             ImGuiCond_FirstUseEver);
+    bool open = true;
+    if (ImGui::Begin("Material Studio (Per-Texture PBR & Neural Editor)", &open)) {
+      if (ImGui::Button("Back to F6")) {
+        open = false;
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Save Materials")) {
+        std::filesystem::path saved_path;
+        if (mgr.SaveToDisk(&saved_path)) {
+          status_ok_ = true;
+          status_msg_ = "Saved " + std::to_string(mgr.GetCount()) + " material(s) to " +
+                        saved_path.filename().generic_string();
+        } else {
+          status_ok_ = false;
+          status_msg_ = "Failed to save acfa_materials.ini";
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Reload")) {
+        mgr.ReloadFromDisk(bridge);
+        if (has_selection_) {
+          SavedMaterialEntry reloaded{};
+          if (mgr.FindEntry(active_.entry.tf0_base_hash, active_.last_ps_hash, reloaded)) {
+            active_ = reloaded;
+          }
+        }
+        status_ok_ = true;
+        status_msg_ = "Reloaded saved materials from config/acfa_materials.ini";
+      }
+      ImGui::SameLine();
+      if (ImGui::Checkbox("Highlight", &highlight_enabled_)) {
+        SyncHighlightToBridge(bridge);
+      }
+      if (mgr.IsDirty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.25f, 1.0f), "*Unsaved");
+      }
+
+      if (!status_msg_.empty()) {
+        ImGui::TextColored(
+            status_ok_ ? ImVec4(0.35f, 0.95f, 0.55f, 1.0f) : ImVec4(1.0f, 0.55f, 0.30f, 1.0f),
+            "%s", status_msg_.c_str());
+      }
+      if (last_had_msaa_) {
+        if (ImGui::Button("Switch RT0 to 1x (Disable 2x MSAA for Picking)")) {
+          bridge->xenos_disable_2x_msaa.store(1u, std::memory_order_relaxed);
+          last_had_msaa_ = false;
+          status_ok_ = true;
+          status_msg_ = "Switched to 1x RT0 — click any 3D surface now!";
+        }
+      }
+
+      ImGui::Separator();
+
+      if (!has_selection_) {
+        ImGui::TextWrapped(
+            "Left-click any singular surface in the 3D scene (e.g., a glass window panel, "
+            "NEXT armor plate, or concrete wall) to identify its exact albedo texture hash and "
+            "configure its specular/reflection/glass properties and neural normal/specular maps.");
+      } else {
+        auto& e = active_.entry;
+        bool changed = false;
+
+        // Layer switcher when cursor hit multiple overlapping 3D surfaces (e.g. glass over wall).
+        if (picked_layers_.size() > 1u) {
+          ImGui::Text("3D Layers at Cursor (%zu/%zu):", picked_layer_idx_ + 1u,
+                      picked_layers_.size());
+          ImGui::SameLine();
+          if (ImGui::SmallButton("< Front") && picked_layer_idx_ > 0u) {
+            --picked_layer_idx_;
+            SelectPickedLayer(picked_layers_[picked_layer_idx_], bridge);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Back >") && picked_layer_idx_ + 1u < picked_layers_.size()) {
+            ++picked_layer_idx_;
+            SelectPickedLayer(picked_layers_[picked_layer_idx_], bridge);
+          }
+        }
+
+        // Singular Surface Identity Header
+        ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f),
+                           "Singular Texture tf0: 0x%016llX (%ux%u)",
+                           static_cast<unsigned long long>(e.tf0_base_hash), active_.tf0_w,
+                           active_.tf0_h);
+        if (picked_layer_idx_ < picked_layers_.size() &&
+            picked_layers_[picked_layer_idx_].tf0_base_hash == e.tf0_base_hash) {
+          const auto& pl = picked_layers_[picked_layer_idx_];
+          ImGui::TextDisabled("PS: 0x%016llX | %s | G-Buf: %s | Normal: %s | Spec: %s",
+                              static_cast<unsigned long long>(pl.ps_hash),
+                              pl.is_alpha_blend ? "Alpha/Glass" : "Opaque",
+                              pl.has_gbuf_mrt ? "YES" : "NO", tier_name(pl.synth_normal_tier),
+                              tier_name(pl.synth_spec_tier));
+        } else if (active_.last_ps_hash != 0u) {
+          ImGui::TextDisabled("PS: 0x%016llX | Map: %s",
+                              static_cast<unsigned long long>(active_.last_ps_hash),
+                              active_.map_hint.empty() ? "Global" : active_.map_hint.c_str());
+        }
+
+        // Editable label
+        char lbl_buf[96]{};
+        std::snprintf(lbl_buf, sizeof(lbl_buf), "%s", active_.label.c_str());
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::InputText("Surface Name", lbl_buf, sizeof(lbl_buf))) {
+          active_.label = lbl_buf;
+          changed = true;
+        }
+        ImGui::SameLine();
+        bool en_b = (e.enabled != 0u);
+        if (ImGui::Checkbox("Active", &en_b)) {
+          e.enabled = en_b ? 1u : 0u;
+          changed = true;
+        }
+
+        // Scope toggle: singular texture vs exact (texture + pixel shader)
+        if (active_.last_ps_hash != 0u) {
+          bool exact_ps = (e.ps_hash_filter != 0u);
+          if (ImGui::Checkbox("Restrict to exact shader (tf0 + PS) only", &exact_ps)) {
+            const uint64_t old_filter = e.ps_hash_filter;
+            e.ps_hash_filter = exact_ps ? active_.last_ps_hash : 0u;
+            mgr.RemoveEntry(e.tf0_base_hash, old_filter, bridge);
+            SyncHighlightToBridge(bridge);
+            changed = true;
+          }
+          ImGui::SetItemTooltip(
+              "Default matches every draw using this singular albedo texture. "
+              "Enable to narrow to ONLY this specific shader + texture combination.");
+        }
+
+        // One-Click Surface Material Presets
+        ImGui::SeparatorText("Quick Material Presets");
+        if (ImGui::SmallButton("Reflective Glass")) {
+          e.enabled = 1u;
+          e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+          e.rough_scale = 0.08f;
+          e.rough_bias = -0.55f;
+          e.spec_f0_gain = 1.35f;
+          e.glass_refl_boost = 0.88f;
+          e.normal_intensity = 0.15f;
+          changed = true;
+        }
+        ImGui::SetItemTooltip(
+            "Turns matte/non-glass panels (like B7 glass windows) into crisp SSR/RT reflective glass.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Chrome / Mirror")) {
+          e.enabled = 1u;
+          e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+          e.rough_scale = 0.06f;
+          e.rough_bias = -0.60f;
+          e.metallic = 0.96f;
+          e.spec_f0_gain = 1.40f;
+          e.glass_refl_boost = 0.65f;
+          changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Brushed Metal")) {
+          e.enabled = 1u;
+          e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+          e.rough_scale = 0.42f;
+          e.rough_bias = -0.10f;
+          e.metallic = 0.78f;
+          e.spec_f0_gain = 1.15f;
+          e.glass_refl_boost = 0.15f;
+          changed = true;
+        }
+        if (ImGui::SmallButton("Glossy Armor")) {
+          e.enabled = 1u;
+          e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+          e.rough_scale = 0.35f;
+          e.rough_bias = -0.12f;
+          e.metallic = 0.55f;
+          e.spec_f0_gain = 1.10f;
+          e.glass_refl_boost = 0.12f;
+          changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Matte Concrete")) {
+          e.enabled = 1u;
+          e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+          e.rough_scale = 1.35f;
+          e.rough_bias = 0.20f;
+          e.spec_f0_gain = 0.65f;
+          e.glass_refl_boost = 0.0f;
+          changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reset Vanilla")) {
+          const uint64_t keep_h = e.tf0_base_hash;
+          const uint64_t keep_ps = e.ps_hash_filter;
+          e = rex::gpu::AcfaMaterialOverrideEntry{};
+          e.tf0_base_hash = keep_h;
+          e.ps_hash_filter = keep_ps;
+          changed = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Delete")) {
+          mgr.RemoveEntry(e.tf0_base_hash, e.ps_hash_filter, bridge);
+          status_ok_ = true;
+          status_msg_ = "Removed override for selected surface";
+          const uint64_t keep_h = e.tf0_base_hash;
+          e = rex::gpu::AcfaMaterialOverrideEntry{};
+          e.tf0_base_hash = keep_h;
+        }
+
+        // ==================== SPECULAR / GLOSS / METALLIC / GLASS ====================
+        if (ImGui::CollapsingHeader("Specular, Metallic & Glass Reflections (Live)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          changed |= ImGui::SliderFloat("Roughness Scale", &e.rough_scale, 0.05f, 2.50f, "%.2f");
+          ImGui::SetItemTooltip("Lower = glossier / sharper reflections; Higher = rougher / matte.");
+          changed |= ImGui::SliderFloat("Roughness Bias", &e.rough_bias, -0.95f, 0.95f, "%+.2f");
+
+          bool use_metal =
+              (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride) != 0u;
+          if (ImGui::Checkbox("Override Metallic F0", &use_metal)) {
+            if (use_metal) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagUseMetallicOverride;
+            }
+            changed = true;
+          }
+          if (use_metal) {
+            changed |= ImGui::SliderFloat("Metallic", &e.metallic, 0.00f, 1.00f, "%.2f");
+          }
+
+          changed |= ImGui::SliderFloat("Specular F0 Gain", &e.spec_f0_gain, 0.05f, 3.00f, "%.2f");
+          changed |= ImGui::SliderFloat("Glass / Mirror Reflection Boost", &e.glass_refl_boost,
+                                        0.00f, 1.00f, "%.2f");
+          ImGui::SetItemTooltip(
+              "Writes directly to Material G-Buffer o3.b to give non-glass surfaces strong Fresnel "
+              "RT/SSR reflections.");
+
+          bool bypass_spec =
+              (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthSpec) != 0u;
+          if (ImGui::Checkbox("Bypass Neural Specular Map (Use Vanilla)", &bypass_spec)) {
+            if (bypass_spec) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthSpec;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthSpec;
+            }
+            changed = true;
+          }
+
+          if (ImGui::TreeNode("Neural Specular Map Configurators (Per-Texture)")) {
+            if (bridge->synth_spec_mode.load(std::memory_order_relaxed) == 0u) {
+              ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+                                 "Note: Global Neural Specular Mode is currently Off (F6 -> Lighting).");
+            }
+            changed |= ImGui::SliderFloat("Metallic Classifier Sens", &e.gen_spec_metallic_sens,
+                                          0.00f, 1.50f, "%.2f");
+            changed |= ImGui::SliderFloat("Micro-Cavity Strength", &e.gen_spec_cavity_strength,
+                                          0.00f, 2.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Vanilla tf1 Fusion", &e.gen_spec_tf1_fusion, 0.00f,
+                                          1.00f, "%.2f");
+            if (ImGui::Button("Regenerate Neural Specular Map (This Texture)")) {
+              mgr.UpsertEntry(active_, bridge);
+              pending_regen_spec_seq_ = mgr.RequestRegenerateNeuralSpec(e.tf0_base_hash, bridge);
+              status_ok_ = true;
+              status_msg_ = "Queued per-texture Neural Specular regeneration...";
+            }
+            ImGui::TreePop();
+          }
+        }
+
+        // ==================== NORMAL MAP & NEURAL NORMAL EDITOR ====================
+        if (ImGui::CollapsingHeader("Normal Map & Neural Normal Config (Live)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          changed |=
+              ImGui::SliderFloat("Normal Map Intensity", &e.normal_intensity, 0.00f, 3.00f, "%.2f");
+          ImGui::SetItemTooltip("0.00 = completely flat; 1.00 = default; up to 3.00 = deep relief.");
+          changed |= ImGui::SliderFloat("Toksvig Roughness Scale", &e.normal_toksvig_scale, 0.00f,
+                                        3.00f, "%.2f");
+          changed |= ImGui::SliderFloat("Grazing Angle Fade", &e.normal_grazing_fade, 0.00f, 2.00f,
+                                        "%.2f");
+
+          bool flip_y = (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagNormalFlipY) != 0u;
+          if (ImGui::Checkbox("Invert Normal Y", &flip_y)) {
+            if (flip_y) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagNormalFlipY;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagNormalFlipY;
+            }
+            changed = true;
+          }
+          ImGui::SameLine();
+          bool bypass_norm =
+              (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthNormal) != 0u;
+          if (ImGui::Checkbox("Bypass Synth Normal", &bypass_norm)) {
+            if (bypass_norm) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthNormal;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthNormal;
+            }
+            changed = true;
+          }
+
+          if (ImGui::TreeNode("Neural Normal Map Configurators (Per-Texture)")) {
+            if (bridge->synth_normal_enabled.load(std::memory_order_relaxed) == 0u) {
+              ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+                                 "Note: Global Synthetic Normals are currently Off (F6 -> Lighting).");
+            }
+            changed |= ImGui::SliderFloat("Macro / Fine Balance", &e.gen_norm_macro_balance, 0.00f,
+                                          1.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Chroma Guard", &e.gen_norm_chroma_guard, 0.00f, 1.00f,
+                                          "%.2f");
+            changed |= ImGui::SliderFloat("Specular Fusion", &e.gen_norm_spec_fusion, 0.00f, 1.00f,
+                                          "%.2f");
+            changed |=
+                ImGui::SliderFloat("DXT Deblock", &e.gen_norm_deblock, 0.00f, 1.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Neural Detail Blend", &e.gen_norm_neural_detail_blend,
+                                          0.00f, 1.00f, "%.2f");
+            changed |= ImGui::SliderFloat("Neural Strength Scale",
+                                          &e.gen_norm_neural_strength_scale, 0.25f, 3.00f, "%.2f");
+            if (ImGui::Button("Regenerate Neural Normal Map (This Texture)")) {
+              mgr.UpsertEntry(active_, bridge);
+              pending_regen_norm_seq_ = mgr.RequestRegenerateNeuralNormal(e.tf0_base_hash, bridge);
+              status_ok_ = true;
+              status_msg_ = "Queued per-texture Neural Normal regeneration...";
+            }
+            ImGui::TreePop();
+          }
+        }
+
+        if (changed) {
+          mgr.UpsertEntry(active_, bridge);
+        }
+      }
+
+      // ==================== SAVED MATERIALS LIBRARY ====================
+      const auto all_saved = mgr.GetEntriesCopy();
+      char hdr[64];
+      std::snprintf(hdr, sizeof(hdr), "Saved Material Overrides (%zu)###SavedMatsHdr",
+                    all_saved.size());
+      if (ImGui::CollapsingHeader(hdr)) {
+        if (all_saved.empty()) {
+          ImGui::TextDisabled("No saved materials yet. Click any surface in-game to start.");
+        } else {
+          for (size_t i = 0; i < all_saved.size(); ++i) {
+            const auto& m = all_saved[i];
+            const bool is_sel =
+                has_selection_ && active_.entry.tf0_base_hash == m.entry.tf0_base_hash &&
+                active_.entry.ps_hash_filter == m.entry.ps_hash_filter;
+            char row_lbl[160];
+            std::snprintf(row_lbl, sizeof(row_lbl), "%s [0x%08llX] (r=%.2f g=%.2f n=%.2f)##mat%zu",
+                          m.label.c_str(),
+                          static_cast<unsigned long long>(m.entry.tf0_base_hash & 0xFFFFFFFFull),
+                          m.entry.rough_scale, m.entry.glass_refl_boost, m.entry.normal_intensity,
+                          i);
+            if (ImGui::Selectable(row_lbl, is_sel)) {
+              active_ = m;
+              has_selection_ = true;
+              picked_layers_.clear();
+              SyncHighlightToBridge(bridge);
+            }
+          }
+        }
+      }
+    }
+    ImGui::End();
+
+    if (!open) {
+      OnClose();
+      ui_.ShowOverlay("acfa_debug", true);
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  void SelectPickedLayer(const rex::gpu::AcfaPixelHistoryDraw& h, AcfaFoundationBridge* bridge) {
+    SavedMaterialEntry existing{};
+    if (AcfaMaterialStudioManager::Get().FindEntry(h.tf0_base_hash, h.ps_hash, existing)) {
+      active_ = existing;
+      active_.tf0_w = h.tf0_w;
+      active_.tf0_h = h.tf0_h;
+      active_.last_ps_hash = h.ps_hash;
+    } else {
+      active_ = SavedMaterialEntry{};
+      char def_lbl[64];
+      std::snprintf(def_lbl, sizeof(def_lbl), "%s %08llX",
+                    h.is_alpha_blend ? "Glass/Alpha" : "Surface",
+                    static_cast<unsigned long long>(h.tf0_base_hash & 0xFFFFFFFFull));
+      active_.label = def_lbl;
+      const auto snap = GetLiveMissionSnapshot();
+      active_.map_hint = snap.in_mission ? snap.map_id : "garage";
+      active_.tf0_w = h.tf0_w;
+      active_.tf0_h = h.tf0_h;
+      active_.last_ps_hash = h.ps_hash;
+      active_.entry.tf0_base_hash = h.tf0_base_hash;
+      active_.entry.ps_hash_filter = 0u;
+      if (bridge) {
+        active_.entry.gen_norm_macro_balance =
+            bridge->synth_normal_macro_balance.load(std::memory_order_relaxed);
+        active_.entry.gen_norm_chroma_guard =
+            bridge->synth_normal_chroma_guard.load(std::memory_order_relaxed);
+        active_.entry.gen_norm_spec_fusion =
+            bridge->synth_normal_spec_fusion.load(std::memory_order_relaxed);
+        active_.entry.gen_norm_deblock =
+            bridge->synth_normal_deblock.load(std::memory_order_relaxed);
+        active_.entry.gen_norm_neural_detail_blend =
+            bridge->synth_normal_neural_detail_blend.load(std::memory_order_relaxed);
+        active_.entry.gen_norm_neural_strength_scale =
+            bridge->synth_normal_neural_strength_scale.load(std::memory_order_relaxed);
+        active_.entry.gen_spec_metallic_sens =
+            bridge->synth_spec_metallic_sens.load(std::memory_order_relaxed);
+        active_.entry.gen_spec_cavity_strength =
+            bridge->synth_spec_cavity_strength.load(std::memory_order_relaxed);
+        active_.entry.gen_spec_tf1_fusion =
+            bridge->synth_spec_tf1_fusion.load(std::memory_order_relaxed);
+      }
+    }
+    has_selection_ = true;
+    SyncHighlightToBridge(bridge);
+  }
+
+  void SyncHighlightToBridge(AcfaFoundationBridge* bridge) {
+    if (!bridge) return;
+    if (has_selection_ && highlight_enabled_ && active_.entry.tf0_base_hash != 0u) {
+      bridge->mat_studio_selected_tf0_hash.store(active_.entry.tf0_base_hash,
+                                                 std::memory_order_relaxed);
+      bridge->mat_studio_selected_ps_hash.store(active_.entry.ps_hash_filter,
+                                                std::memory_order_relaxed);
+      bridge->mat_studio_highlight_enabled.store(1u, std::memory_order_relaxed);
+    } else {
+      bridge->mat_studio_highlight_enabled.store(0u, std::memory_order_relaxed);
+    }
+  }
+
+  rex::ui::IUISystem& ui_;
+  bool has_selection_ = false;
+  bool highlight_enabled_ = true;
+  bool last_had_msaa_ = false;
+  bool has_pick_cursor_ = false;
+  float last_pick_u_ = 0.5f;
+  float last_pick_v_ = 0.5f;
+  uint64_t pending_pick_seq_ = 0u;
+  uint64_t pending_regen_norm_seq_ = 0u;
+  uint64_t pending_regen_spec_seq_ = 0u;
+  std::vector<rex::gpu::AcfaPixelHistoryDraw> picked_layers_;
+  size_t picked_layer_idx_ = 0u;
+  SavedMaterialEntry active_{};
+  bool status_ok_ = true;
+  std::string status_msg_;
+};
+
 std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugPanelOverlay(rex::ui::IUISystem& ui) {
   return std::make_unique<AcfaDebugPanelOverlay>(ui);
 }
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaPointLightEditorOverlay(rex::ui::IUISystem& ui) {
   return std::make_unique<AcfaPointLightEditorOverlay>(ui);
+}
+
+std::unique_ptr<rex::ui::IDialog> CreateAcfaMaterialStudioOverlay(rex::ui::IUISystem& ui) {
+  return std::make_unique<AcfaMaterialStudioOverlay>(ui);
 }
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugViewCyclerOverlay(rex::ui::IUISystem& /*ui*/) {
@@ -6195,12 +7230,13 @@ void InitializeVisualSettingsAndPresets() {
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
   EnsureF6SettingsLoaded(GetBridge());
-  static constexpr std::array<rex::ui::OverlayConfig, 6> kOverlays = {{
+  static constexpr std::array<rex::ui::OverlayConfig, 7> kOverlays = {{
       {"acfa_debug", {rex::VirtualKey::kF6}, &CreateAcfaDebugPanelOverlay},
       {"acfa_debug_view_cycle", {rex::VirtualKey::kF8}, &CreateAcfaDebugViewCyclerOverlay},
       {"acfa_frame_dump", {rex::VirtualKey::kF9}, &CreateAcfaFrameDumperOverlay},
       {"acfa_pin_artifact", {rex::VirtualKey::kF10}, &CreateAcfaPinArtifactOverlay},
       {"acfa_pointlight_editor", {}, &CreateAcfaPointLightEditorOverlay},
+      {"acfa_material_studio", {}, &CreateAcfaMaterialStudioOverlay},
       {"acfa_mini_perf_hud", {}, &CreateAcfaMiniPerfHudOverlay},
   }};
   return ui.AddOverlays(kOverlays);

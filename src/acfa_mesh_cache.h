@@ -27,6 +27,27 @@ void RegisterSceneObjectByPtr(uint32_t obj_addr);
 void RegisterSceneObjectForShadows(uint32_t obj_addr, uint8_t part_type, uint16_t flags);
 void UnregisterSceneObjectForShadows(uint32_t obj_addr);
 
+// Notifies the scene cache that sub_8254E9E0 mutated per-submesh visibility on a live model_inst
+// during gameplay (partial/breakable destruction).
+void NotifyModelInstSubmeshVisibilityChanged(uint32_t model_inst);
+
+// Xbox 360 VA bounds check (user virtual [0x10000..0x7EFFFF00] or physical/mapped
+// [0x80000000..0xFFCFFF00]) with full read-span verification and uint32 wrap guard.
+bool IsValidGuestHeapSpan32(uint32_t ptr, uint32_t size, uint32_t align = 4u) noexcept;
+
+// Thread-local VirtualQuery page-region cache: verifies every page of [ptr, ptr + size)
+// is MEM_COMMIT and readable without triggering ReXGlue's VEH 0xC0000005.
+bool IsHostMemoryReadable(const void* ptr, size_t size) noexcept;
+
+// Combines strict Xbox 360 heap VA bounds + full-span wrap guard + IsHostMemoryReadable.
+bool IsGuestHeapReadable(const uint8_t* guest_base, uint32_t ptr, uint32_t size,
+                         uint32_t align = 4u) noexcept;
+
+// Broader readable check for guest pointers that may live on stack (0x70xxxxxx) or physical
+// memory (up to 0xFFCFFF00), still verifying full span, no wrap, and committed host pages.
+bool IsGuestSpanReadable(const uint8_t* guest_base, uint32_t ptr, uint32_t size,
+                         uint32_t align = 1u) noexcept;
+
 // Syncs all alive registered MapPiece/Object world matrices (obj+144) & LOD0 slot0_res (obj+260)
 // plus the exact CPU sun direction (light_dir+0..8) once per frame from sub_82717A98.
 void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr);

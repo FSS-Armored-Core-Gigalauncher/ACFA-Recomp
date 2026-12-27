@@ -15,14 +15,44 @@ effect AcfaFroxel
     profile("acfa")
 
 import_cnd("acfa_common.cnd");
+include_hlsl("acfa_gi_common.hlsli");
 
 shared_hlsl {
 static const uint kFlagIsReversedZ = (1u << 0);
 static const uint kFlagHasShadowAtlas = (1u << 1);
 static const uint kFlagHasHistory = (1u << 2);
 static const uint kFlagCheckerboard = (1u << 3);
+static const uint kFlagHasSunSweep = (1u << 4);
+static const uint kFlagHasHashOcc = (1u << 5);
 static const float kLog2E = 1.44269504;
 static const float kUncoveredSunVis = 0.0;
+
+// Steal #3: Light-sheared narrow-band SDF sun sweep constants (adapted from
+// "3D radiance sweeping", SPDX-License-Identifier: MIT, Copyright (c) 2026 @abyssmadeuspart).
+// 64x64 sun-sheared columns x 8 RGBA8 slabs (32 slices) = 512x64 (128 KB).
+static const uint kSunSweepEdge = 64u;
+static const uint kSunSweepSlabs = 8u;
+static const uint kSunSweepSlices = 32u;
+static const float kSunSweepSpan = 320.0;
+static const float kSunSweepCell = 320.0 / 64.0;
+static const float kSunSweepBand = 4.0 * (320.0 / 64.0);
+static const float kSunSweepTopOff = 220.0;
+static const float kSunSweepDepthSpan = 320.0;
+static const float kSunSweepSliceStep = 320.0 / 32.0;
+
+void FroxelSunSweepBasis(float3 sunDirW, out float3 sunDir, out float3 sunRight, out float3 sunUp) {
+  sunDir = sunDirW * rsqrt(max(dot(sunDirW, sunDirW), 1e-8));
+  float3 refUp = (abs(sunDir.y) < 0.92) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  sunRight = normalize(cross(refUp, sunDir));
+  sunUp = cross(sunDir, sunRight);
+}
+
+float3 FroxelSunSweepAnchor(float3 camPos, float3 sunRight, float3 sunUp, float3 sunDir) {
+  float uSnap = floor(dot(camPos, sunRight) / kSunSweepCell) * kSunSweepCell;
+  float vSnap = floor(dot(camPos, sunUp) / kSunSweepCell) * kSunSweepCell;
+  float wSnap = floor(dot(camPos, sunDir) / kSunSweepSliceStep) * kSunSweepSliceStep;
+  return sunRight * uSnap + sunUp * vSnap + sunDir * wSnap;
+}
 
 float Ign(float2 px, uint frameIdx) {
   float f = float(frameIdx & 15u);
@@ -67,12 +97,17 @@ resources {
     import g_ShadowAtlas : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
     import g_LinearZ     : Tex2D<R32F, Depth<LinearZ>>   state(SRV, restore: SRV);
     import g_FplusLights : Tex2D<RGBA32F>                state(SRV, restore: SRV);
+    import g_HashBuf     : RawBuffer<R32_TYPELESS>       state(SRV, restore: SRV);
 
     // Fixed 160x90x64 3D froxel volumes (ping-pong temporal inject + analytical integrated)
     persistent(key: Fixed)
         g_Inject[2]  : Tex3D<RGBA16F, Color<LinearHDR>>;
     persistent(key: Fixed)
         g_Integrated : Tex3D<RGBA16F, Color<LinearHDR>>;
+
+    // Fixed 512x64 (8 slabs x 64x64 x 4 slices) light-sheared narrow-band SDF sun sweep atlas
+    persistent(key: Fixed)
+        g_SunSweepTex : Tex2D<R8G8B8A8_UNORM>;
 
     // Half-res viewport-keyed fog output + half-res depth (auto-banked, 3-frame retire)
     persistent(key: Viewport, retire: 3, banks: 8)
@@ -82,11 +117,11 @@ resources {
 }
 
 // ============================================================================
-// Pass 1: 160x90x64 Froxel Inject (Temporal Reproj + 4-Cascade CSM + Mie + 3D Noise)
+// Pass 1: 160x90x64 Froxel Inject (Temporal Reproj + 4-Cascade CSM + SunSweep + Mie + 3D Noise)
 // ============================================================================
 pass FroxelInject : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
-    reads(g_Inject[prev], g_ShadowAtlas, g_FplusLights);
+    reads(g_Inject[prev], g_ShadowAtlas, g_FplusLights, g_SunSweepTex);
     writes(g_Inject[curr]);
     samplers(sLinearClamp);
     cmp_samplers(sShadowCmp);
@@ -145,6 +180,54 @@ float ValueNoise3D(float3 p) {
   float nxy1 = lerp(nx01, nx11, u.y);
 
   return lerp(nxy0, nxy1, u.z);
+}
+
+float ReadSunSweepSlice(float2 colCoord, uint sliceIdx) {
+  uint slab = sliceIdx >> 2u;
+  uint ch = sliceIdx & 3u;
+  float2 texUv = (colCoord + float2(float(slab * kSunSweepEdge), 0.0)) *
+                 float2(1.0 / float(kSunSweepSlabs * kSunSweepEdge), 1.0 / float(kSunSweepEdge));
+  float4 v = g_SunSweepTex.SampleLevel(sLinearClamp, texUv, 0.0);
+  float res = v.x;
+  if (ch == 1u) {
+    res = v.y;
+  } else if (ch == 2u) {
+    res = v.z;
+  } else if (ch == 3u) {
+    res = v.w;
+  }
+  return res;
+}
+
+float SampleSunSweepVis(float3 worldPos, float3 camPos, float3 sunDirW, out float coverageW) {
+  float3 sunDir, sunRight, sunUp;
+  FroxelSunSweepBasis(sunDirW, sunDir, sunRight, sunUp);
+  float3 anchor = FroxelSunSweepAnchor(camPos, sunRight, sunUp, sunDir);
+  float3 rel = worldPos - anchor;
+  float2 lat = float2(dot(rel, sunRight), dot(rel, sunUp));
+  float depthAlongSun = kSunSweepTopOff - dot(rel, sunDir);
+
+  float2 colCoord = (lat + 0.5 * kSunSweepSpan) / kSunSweepCell;
+  float layerF = depthAlongSun / kSunSweepSliceStep - 0.5;
+
+  float edgeU = min(colCoord.x, float(kSunSweepEdge) - colCoord.x) * (1.0 / 6.0);
+  float edgeV = min(colCoord.y, float(kSunSweepEdge) - colCoord.y) * (1.0 / 6.0);
+  float edgeW = min(layerF + 0.5, float(kSunSweepSlices) - 0.5 - layerF) * (1.0 / 3.0);
+  coverageW = saturate(min(min(edgeU, edgeV), edgeW));
+
+  float outVis = 1.0;
+  if (coverageW > 1e-4) {
+    float2 clampedCol = clamp(colCoord, float2(0.5, 0.5),
+                              float2(float(kSunSweepEdge) - 0.5, float(kSunSweepEdge) - 0.5));
+    float clampedLayer = clamp(layerF, 0.0, float(kSunSweepSlices - 1u));
+    uint s0 = (uint)floor(clampedLayer);
+    uint s1 = min(s0 + 1u, kSunSweepSlices - 1u);
+    float a = ReadSunSweepSlice(clampedCol, s0);
+    float b = ReadSunSweepSlice(clampedCol, s1);
+    float margin = (lerp(a, b, frac(clampedLayer)) - 0.5) * kSunSweepBand;
+    outVis = smoothstep(-0.45 * kSunSweepCell, 0.45 * kSunSweepCell, margin);
+  }
+  return outVis;
 }
     }
 
@@ -252,6 +335,18 @@ float ValueNoise3D(float3 p) {
           }
         }
       }
+    }
+  }
+
+  // Steal #3: Blend leak-free light-sheared narrow-band SDF sun sweep visibility
+  if ((flags & kFlagHasSunSweep) != 0u) {
+    float sweepCov = 0.0;
+    float sweepVis = SampleSunSweepVis(worldPos, cam_pos_world.xyz, sun_dir_world.xyz, sweepCov);
+    if (sweepCov > 1e-4) {
+      float distBlend = smoothstep(14.0, 48.0, linZ) * sweepCov;
+      // Monotonic sweep clips CSM Cascade 2/3 leaks; blends smooth anti-aliased shafts at mid/far range.
+      float leakClip = min(vis, lerp(1.0, sweepVis, distBlend * 0.85));
+      vis = lerp(leakClip, sweepVis, distBlend * 0.55);
     }
   }
 
@@ -425,7 +520,150 @@ pass FroxelSample : compute(8, 8, 1) {
     }
 }
 
+// ============================================================================
+// Pass 4 (index 3): Light-Sheared Narrow-Band SDF Sun Sweep (64x64 x 32 slices)
+//   Zero lateral resampling blur; monotonic front=min(front, clearance) prevents leaks.
+// ============================================================================
+pass FroxelSunSweep : compute(8, 8, 1) {
+    cbuf(AcfaFroxelInjectConstants);
+    reads(g_ShadowAtlas, g_HashBuf);
+    writes(g_SunSweepTex);
+    cmp_samplers(sShadowCmp);
+    dispatch(8, 8, 1);
+    ipc_slot("acfa_froxel_sun_sweep_cs");
+    bytecode_sym("kAcfaFroxelSunSweepCS");
+    bytecode_file("acfa_froxel_sun_sweep_cs.h");
+
+    preamble_hlsl {
+float EvalCsmSunVis(float3 p, float2 inset, float bias, out bool covered) {
+  float4 wp = float4(p, 1.0);
+  float vis = 1.0;
+  covered = false;
+  [unroll]
+  for (uint ci = 0u; ci < 4u; ++ci) {
+    if (!covered) {
+      float sw = dot(csm_rows[4u * ci + 3u], wp);
+      if (abs(sw) > 1e-6) {
+        float invW = 1.0 / sw;
+        float su = dot(csm_rows[4u * ci + 0u], wp) * invW;
+        float sv = dot(csm_rows[4u * ci + 1u], wp) * invW;
+        float sz = max(dot(csm_rows[4u * ci + 2u], wp) * invW, 0.0);
+        float4 rect = csm_rects[ci];
+        if (su >= rect.x + inset.x && su <= rect.z - inset.x &&
+            sv >= rect.y + inset.y && sv <= rect.w - inset.y) {
+          vis = g_ShadowAtlas.SampleCmpLevelZero(sShadowCmp, float2(su, sv), saturate(sz + bias));
+          covered = true;
+        }
+      }
+    }
+  }
+  return vis;
+}
+
+bool HasHashOccluder(float3 p) {
+  bool occ = false;
+  [unroll]
+  for (uint l = 1u; l <= 2u; ++l) {
+    if (!occ) {
+      float cs = GiCellSize(l);
+      int3 cell = int3(floor(p / cs));
+      uint primary = 0u;
+      uint checksum = 0u;
+      GiHashKey(cell, l, primary, checksum);
+      uint baseOff = primary * kGiHashStrideBytes;
+      if (g_HashBuf.Load(baseOff + 0u) == checksum) {
+        uint confOcc = g_HashBuf.Load(baseOff + 24u);
+        float conf = saturate(f16tof32(confOcc & 0xFFFFu));
+        if (conf > 0.55) {
+          occ = true;
+        }
+      }
+    }
+  }
+  return occ;
+}
+
+float EvalSignedClearance(float3 p, float3 sunRight, float3 sunUp, float2 inset, float bias,
+                          bool hasShadow, bool hasHash) {
+  float clr = 0.5 * kSunSweepBand;
+  if (hasShadow) {
+    bool covC = false;
+    float vC = EvalCsmSunVis(p, inset, bias, covC);
+    if (covC) {
+      bool cov0 = false, cov1 = false, cov2 = false, cov3 = false;
+      float v0 = EvalCsmSunVis(p + sunRight * kSunSweepCell, inset, bias, cov0);
+      float v1 = EvalCsmSunVis(p - sunRight * kSunSweepCell, inset, bias, cov1);
+      float v2 = EvalCsmSunVis(p + sunUp * kSunSweepCell, inset, bias, cov2);
+      float v3 = EvalCsmSunVis(p - sunUp * kSunSweepCell, inset, bias, cov3);
+      float litFrac = (vC + (cov0 ? v0 : vC) + (cov1 ? v1 : vC) +
+                       (cov2 ? v2 : vC) + (cov3 ? v3 : vC)) * 0.2;
+      if (vC < 0.5) {
+        // Shadowed center: near boundary if any neighbor is lit, deep negative if surrounded.
+        clr = (litFrac > 0.05) ? (-0.35 * kSunSweepCell) : (-0.5 * kSunSweepBand);
+      } else {
+        // Lit center: tight positive margin near shadow edge, wide positive in open beam.
+        clr = (litFrac < 0.95) ? (0.45 * kSunSweepCell) : (0.5 * kSunSweepBand);
+      }
+    }
+  }
+  if (hasHash && HasHashOccluder(p)) {
+    clr = min(clr, -0.40 * kSunSweepCell);
+  }
+  return clr;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= kSunSweepEdge || dispatch_id.y >= kSunSweepEdge) {
+    return;
+  }
+
+  const bool hasShadow = (flags & kFlagHasShadowAtlas) != 0u && shadow_size.x > 0u && shadow_size.y > 0u;
+  const bool hasHash = (flags & kFlagHasHashOcc) != 0u;
+  const float2 inset = 1.5 / max(float2(1.0, 1.0), float2(shadow_size));
+  const float bias = max(shadow_bias, 0.0);
+
+  float3 sunDir, sunRight, sunUp;
+  FroxelSunSweepBasis(sun_dir_world.xyz, sunDir, sunRight, sunUp);
+  float3 anchor = FroxelSunSweepAnchor(cam_pos_world.xyz, sunRight, sunUp, sunDir);
+
+  float2 offset = (float2(dispatch_id.xy) + 0.5) * kSunSweepCell - 0.5 * kSunSweepSpan;
+  float3 stepVec = sunDir * (0.5 * kSunSweepSliceStep);
+  float3 position = anchor + sunRight * offset.x + sunUp * offset.y +
+                    sunDir * kSunSweepTopOff - 0.5 * stepVec;
+  float front = 0.5 * kSunSweepBand;
+
+  [loop]
+  for (uint slab = 0u; slab < kSunSweepSlabs; ++slab) {
+    float4 slices = float4(0.0, 0.0, 0.0, 0.0);
+    if (front > -0.5 * kSunSweepBand) {
+      [unroll]
+      for (uint sub = 0u; sub < 4u; ++sub) {
+        [unroll]
+        for (uint st = 0u; st < 2u; ++st) {
+          float localClr = EvalSignedClearance(position, sunRight, sunUp, inset, bias, hasShadow, hasHash);
+          front = min(front, localClr);
+          position -= stepVec;
+        }
+        float val = saturate(0.5 + front / kSunSweepBand);
+        if (sub == 0u) {
+          slices.x = val;
+        } else if (sub == 1u) {
+          slices.y = val;
+        } else if (sub == 2u) {
+          slices.z = val;
+        } else {
+          slices.w = val;
+        }
+      }
+    }
+    g_SunSweepTex[uint2(slab * kSunSweepEdge + dispatch_id.x, dispatch_id.y)] = slices;
+  }
+    }
+}
+
 schedule Main {
+    run FroxelSunSweep;
     run FroxelInject;
     run FroxelIntegrate;
     run FroxelSample;
