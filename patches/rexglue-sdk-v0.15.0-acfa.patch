@@ -42,7 +42,7 @@ index a132e1d..c3b07ac 100644
  }  // namespace rex::filesystem
 diff --git a/include/rex/gpu/acfa_foundation_bridge.h b/include/rex/gpu/acfa_foundation_bridge.h
 new file mode 100644
-index 0000000..77e0735
+index 0000000..2629e86
 --- /dev/null
 +++ b/include/rex/gpu/acfa_foundation_bridge.h
 @@ -0,0 +1,1435 @@
@@ -683,7 +683,7 @@ index 0000000..77e0735
 +  std::atomic<uint32_t> upscaler_base_res{4};      // Launcher round-trip: ResolutionScale enum int (default 4 = 1440p)
 +  std::atomic<uint32_t> upscaler_target_w{0};      // Explicit target width from launcher (0 = Auto presenter display width)
 +  std::atomic<uint32_t> upscaler_target_h{0};      // Explicit target height from launcher (0 = Auto presenter display height)
-+  std::atomic<uint32_t> dlss_preset{0};            // 0=Recommended (K/M/L), 1=Default, 5=E (CNN Fast), 10=J, 11=K, 12=L, 13=M (DLSS 4.5)
++  std::atomic<uint32_t> dlss_preset{0};            // 0=Recommended (E DLAA, K Qual/Bal, M Perf, L UltraPerf), 1=Default, 5=E (CNN Fast), 10=J, 11=K, 12=L, 13=M (DLSS 4.5)
 +  std::atomic<uint32_t> dlss_auto_exposure{1};     // 1=Enable DLSS internal auto-exposure
 +  std::atomic<float> dlss_mip_bias_extra{0.0f};    // Extra offset added to automatic DLSS mip bias
 +  std::atomic<uint32_t> dlss_jitter_sign_flip{0};  // Diagnostic: flip jitter sign passed to DLSS / FSR / XeSS
@@ -8469,10 +8469,10 @@ index 0000000..9fdeb7a
 +extern "C" __declspec(dllexport) rex::gpu::AcfaFoundationBridge* AcfaGetFoundationBridge();
 diff --git a/src/gpu/xenos/d3d12/acfa_rf_camera_motion.cpp b/src/gpu/xenos/d3d12/acfa_rf_camera_motion.cpp
 new file mode 100644
-index 0000000..f505ba7
+index 0000000..e77ba08
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_rf_camera_motion.cpp
-@@ -0,0 +1,2487 @@
+@@ -0,0 +1,2493 @@
 +#include "gpu/xenos/d3d12/acfa_rf_internal.h"
 +
 +namespace rex::gpu::d3d12 {
@@ -8840,15 +8840,15 @@ index 0000000..f505ba7
 +      // When Guest CSM bypass is active, VS c8..c11 can retain Frame N-1's STALE camera VP
 +      // during Resolve #2 even on shaders whose static float_bitmap references c8..c11!
 +      // If we already locked live Frame N VP from c60, NEVER allow a disagreeing c8 to overwrite it.
-+      // Use a tight 1e-5f tolerance (1e-3f is ~2.5 px at 1440p, which lets slow-motion stale c8
-+      // overwrite exact same-frame c60!).
++      // Use a tight 1e-4f tolerance (1e-3f is ~2.5 px at 1440p, which lets slow-motion stale c8
++      // overwrite exact same-frame c60; 1e-5f falsely rejects Path 2 float32 rounding at 4km).
 +      if (r == 8u && camera_locked_from_c60_) {
 +        float max_rel = 0.0f;
 +        for (int i = 0; i < 16; ++i) {
 +          const float scale = std::max(1.0f, std::abs(locked_vp_raw_[i]));
 +          max_rel = std::max(max_rel, std::abs(vp[i] - locked_vp_raw_[i]) / scale);
 +        }
-+        if (max_rel > 1e-5f) {
++        if (max_rel > 1e-4f) {
 +          static u64 s_last_stale_c8_log = 0;
 +          if (frame_index_ >= s_last_stale_c8_log + 60u) {
 +            s_last_stale_c8_log = frame_index_;
@@ -9095,11 +9095,17 @@ index 0000000..f505ba7
 +                                    0.0f,     0.0f,     0.0f,      1.0f};
 +        std::array<double, 16> inv_wm_d{};
 +        if (Invert4x4Double(wm, inv_wm_d)) {
-+          std::array<float, 16> inv_wm{};
-+          for (int i = 0; i < 16; ++i) {
-+            inv_wm[i] = static_cast<float>(inv_wm_d[i]);
++          std::array<float, 16> vp_from_c60{};
++          for (int r = 0; r < 4; ++r) {
++            for (int c = 0; c < 4; ++c) {
++              double sum = 0.0;
++              for (int k = 0; k < 4; ++k) {
++                sum += static_cast<double>(mvp[r * 4 + k]) * inv_wm_d[k * 4 + c];
++              }
++              vp_from_c60[r * 4 + c] = static_cast<float>(sum);
++            }
 +          }
-+          if (try_validate_and_lock_vp(Mul4x4(mvp, inv_wm), 2)) {
++          if (try_validate_and_lock_vp(vp_from_c60, 2)) {
 +            return true;
 +          }
 +        }
@@ -45691,10 +45697,10 @@ index 0000000..20b96e6
 +#endif
 diff --git a/src/gpu/xenos/d3d12/acfa_streamline.cpp b/src/gpu/xenos/d3d12/acfa_streamline.cpp
 new file mode 100644
-index 0000000..a80926f
+index 0000000..434f579
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_streamline.cpp
-@@ -0,0 +1,1524 @@
+@@ -0,0 +1,1525 @@
 +#include "gpu/xenos/d3d12/acfa_streamline.h"
 +
 +#include <algorithm>
@@ -46021,8 +46027,9 @@ index 0000000..a80926f
 +      opts.ultraQualityPreset = sl::DLSSPreset::ePresetM;
 +      break;
 +    case 0:
-+    default:  // NVIDIA Recommended per-mode mapping (K for DLAA/Qual/Bal, M for Perf, L for UltraPerf)
-+      opts.dlaaPreset = sl::DLSSPreset::ePresetK;
++    default:  // Recommended per-mode mapping (E for pre-tonemap HDR DLAA to avoid Preset K
++              // dark-HDR ghosting, K for post-tonemap LDR Qual/Bal, M for Perf, L for UltraPerf)
++      opts.dlaaPreset = sl::DLSSPreset::ePresetE;
 +      opts.qualityPreset = sl::DLSSPreset::ePresetK;
 +      opts.balancedPreset = sl::DLSSPreset::ePresetK;
 +      opts.performancePreset = sl::DLSSPreset::ePresetM;

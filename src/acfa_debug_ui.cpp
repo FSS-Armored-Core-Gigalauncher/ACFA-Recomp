@@ -4244,7 +4244,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           // DLSS Preset selector (maps discrete sl::DLSSPreset values)
           static constexpr uint32_t kDlssPresetValues[] = {0u, 5u, 11u, 13u, 12u, 10u, 1u};
           static constexpr const char* kDlssPresetNames[] = {
-              "Recommended (Auto: K DLAA/Qual, M Perf)",
+              "Recommended (Auto: E DLAA, K Qual/Bal, M Perf)",
               "Preset E (CNN Fast — Lowest GPU Cost)",
               "Preset K (Transformer — Sharp & Fast)",
               "Preset M (DLSS 4.5 Transformer — Heavy)",
