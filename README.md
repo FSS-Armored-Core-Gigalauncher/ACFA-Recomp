@@ -1,6 +1,6 @@
 # Armored Core: For Answer — Native PC Port (ReXGlue)
 
-An unofficial native Windows x64 static recompilation port of **Armored Core: For Answer** (Xbox 360), built on [ReXGlue SDK v0.15.0](https://github.com/rexglue/rexglue-sdk) with a standalone Windows launcher, Direct ISO Mounting, optional ISO extraction, and optional DirectX 12 rendering enhancements.
+An unofficial native Windows x64 static recompilation port of **Armored Core: For Answer** (Xbox 360), built on [ReXGlue SDK v0.15.0](https://github.com/rexglue/rexglue-sdk) with a standalone Windows launcher, Direct ISO Mounting, optional ISO extraction, and optional DirectX 12 raster & DXR 1.1 ray-traced rendering enhancements.
 
 > **Legal Notice — No Game Files Included:**  
 > This repository and its releases contain **zero** copyrighted *Armored Core: For Answer* assets, disc images, executables (`default.xex`), audio, movies, textures, models, or official promotional artwork. You must supply your own legally obtained Xbox 360 `.iso` / `.xiso` disc image or extracted game folder containing `default.xex`.
@@ -14,20 +14,21 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
 ### Core Port, Engine & Performance
 - **Native 60 FPS x64 Executable** — Statically recompiled from PowerPC using ReXGlue SDK v0.15.0 with zero gameplay changes (DirectX 12 default backend; Vulkan 1.2+ backend included).
 - **Modernized D3D12 Rendering Pipeline** — Single-tile rendering (collapses Xbox 360 2-tile predication into a single pass), host-to-host resolve bypass, asynchronous `D3D12 Replay` thread, smart resolve readback, host Z-prepass, and a decoupled 8x8 compute screen-space shadow mask.
-- **Persistent Shader & Pipeline Cache** — D3D12 `ID3D12PipelineLibrary` disk cache eliminates repeat shader-compilation stutter across sessions.
-- **Low-Core-Count CPU Optimizations & Diagnostics** — Automatic background PSO compilation throttling and thread scheduling hints for CPUs with fewer than 6 logical cores, plus lightweight DRED GPU crash diagnostics.
+- **Persistent & Offline Shader Precompilation (`acfa_shader_compiler.exe`)** — D3D12 `ID3D12PipelineLibrary` disk cache plus an offline DX12 PSO precompiler (launched from the launcher's **Precompile Shaders** button using `acfa_pso_catalog.xpso`) eliminates shader-compilation stutter across sessions.
+- **Cross-Vendor GPU Hardening & Automated Crash Autopsy** — Consistent high-performance dGPU selection across NVIDIA, AMD, and Intel GPUs, low-core-count CPU PSO throttling, and automated SEH + D3D12 DRED forensic crash bundles saved to `config/crashes/` to speed up bug reports.
 - **Full Controller Support** — Native gamepad support via SDL3 and `gamecontrollerdb.txt` (plus XInput).
 
 ### Standalone Windows Launcher (`acfa_launcher.exe`)
 - **Direct ISO Mounting & Optional Extraction** — Launch directly from Redump XGD2/XGD3 `.iso` or trimmed `.xiso` disc images, or an extracted folder containing `default.xex`. Includes optional one-click ISO extraction powered by bundled `rexglue.exe` (`rexglue vfs dump`).
-- **Built-in Auto-Updater & Bug Reporting** — Checks GitHub Releases on startup with an in-app download/self-updater and a **Report a Bug** shortcut.
+- **Auto-Updater, Revert Build Picker & Bug Reporting** — Checks GitHub Releases on startup with an in-app updater, a **Revert Build** button to browse and roll back to any prior GitHub release (download, install, and relaunch) if you ever encounter an issue, and a **Report a Bug** shortcut.
+- **One-Click Precompile & Neural PBR Pre-Baker** — Run **Precompile Shaders** or **Bake PBR** (offline DirectML pre-baking of neural normal/specular maps) directly from the launcher, plus an opt-in **Neural Normal & Spec Maps** checkbox (off by default).
 - **Centralized Save Management** — Saves are stored in `%APPDATA%\ACFA-Recomp\user` so updates never overwrite progress, with automatic migration from older builds and a manual **Import Save** tool.
-- **Hardware-Aware Configuration** — Automatic GPU vendor & VRAM probe (for smart SSAA Auto sizing and per-vendor Low Latency gating), persistent `acfa.toml` and `acfa_f6_settings.ini` config, and a procedural tactical HUD backdrop (supports optional custom `launcher_bg.jpg` next to `acfa_launcher.exe`).
+- **Hardware-Aware Configuration** — Automatic GPU vendor, DXR 1.1 capability & VRAM probe (for smart SSAA Auto sizing, ray tracing gating, and per-vendor Low Latency gating), persistent `acfa.toml` and `acfa_f6_settings.ini` config, and a procedural tactical HUD backdrop (supports optional custom `launcher_bg.jpg` next to `acfa_launcher.exe`).
 
 ### Resolution Scaling, Temporal Upscaling & Anti-Aliasing *(Optional — Live-Switchable via `F6`)*
 - **Rational Internal Resolution Scaling** — `720p` (1x Native), `1280x800` (Steam Deck 16:10), `900p` (1.25x), `1080p` (1.5x), `1440p` (2x), and `2160p / 4K` (3x).
 - **Multi-Vendor Temporal Upscaling & Native AA** — Zero-recompile live switching in-game across **Performance**, **Balanced**, **Quality**, and **Native Res** modes (automatically disables standard AA while active and restores it when turned off):
-  - **NVIDIA DLSS Super Resolution & DLAA** (Streamline SDK `v2.14.16` + NGX) — Selectable presets (`Recommended` auto K/M/L, `E` CNN Fast, `J`/`K`/`L`/`M`), with automatic fallback to RUBICON-SR on non-RTX GPUs.
+  - **NVIDIA DLSS Super Resolution & DLAA** (Streamline SDK `v2.14.16` + NGX) — Selectable presets (`Recommended` auto: `E` DLAA / `K` Qual & Bal / `M` Perf / `L` UltraPerf, plus manual `E` CNN Fast, `J`/`K`/`L`/`M`), with automatic fallback to RUBICON-SR on non-RTX GPUs.
   - **AMD FidelityFX Super Resolution — FSR 4 + Automatic FSR 3.1 Fallback** (FidelityFX SDK `v2.4.0`) — Hardware ML **FSR 4** on RDNA 4 GPUs, automatic **FSR 3.1** fallback on all other DX12 GPUs (including non-AMD cards), **FSR Native AA**, and optional built-in RCAS sharpening.
   - **Intel XeSS Super Resolution & Native AA** (XeSS SDK `v3.0.2`) — Native **XMX** acceleration on Intel Arc GPUs plus cross-vendor **DP4a (SM 6.4)** support on NVIDIA and AMD GPUs.
   - **RUBICON-SR / RUBICON-AA** — Hardware-agnostic D3D12 temporal upscaler and native AA with per-pixel dynamic object motion vectors and Pre-HUD separation.
@@ -42,21 +43,28 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
 - **Intel XeLL** — Low-latency pacing and frame-stage telemetry for Intel Arc / compatible Xe GPUs.
 - **Per-Vendor Gating & Frame Limiter** — Unsupported low-latency options are automatically grayed out in both the launcher and `F6` overlay based on your GPU vendor, paired with a shared low-latency frame-rate limiter (`30–240 FPS` or Unlimited).
 
-### Lighting, Shadows, Reflections & Detail Enhancements *(Optional — Live-Toggleable & Tunable via `F6`)*
-- **Visibility-Bitmask GTAO** — Half-res or full-res Ground-Truth Ambient Occlusion with bilateral blur, multi-bounce composite, emissive protection, and water masking.
-- **Global Illumination (`RUBICON-GI`)** — World-space hash-grid indirect diffuse GI with 360° CSM sun seeding, true albedo/bumped-normal G-buffer capture, and checkerboard mode.
+### Hardware Ray Tracing Suite *(Optional — DXR 1.1 Inline, Live-Toggleable via `F6`)*
+- **DXR 1.1 RT Shadows** — Hardware ray-traced sun shadows across static world geometry and dynamic actors (NEXTs, MTs, turrets) with spatiotemporal denoising, sun-disk soft penumbras, and optional Guest CSM bypass for major GPU savings.
+- **DXR 1.1 RTAO** — Dual-band (near mech + macro architectural) ray-traced ambient occlusion with temporal denoising, 2/4/8 sample modes, and full/half-res options.
+- **DXR 1.1 RT Reflections (RTR)** — Hardware ray-traced GGX specular reflections with octahedral environment fallback and spatiotemporal denoising.
+- **DXR 1.1 RTGI** — Screen-probe L1-SH hardware ray-traced global illumination (replace native ambient or additive bounce) with multi-tier sky/albedo evaluation.
+
+### Upgraded Raster Lighting, Shadows, Reflections & Detail *(Optional — Live-Toggleable via `F6`)*
+- **Upgraded Shadows (CSM & VSM Clipmaps)** — Choose between **Virtual Shadow Maps (VSM)** (raster shadow clipmaps with static page caching and Vogel disk PCF) or upgraded **CSM** (2x `3840x3840` cascade resolution, full 4-cascade receiver forcing, **All-FLVER Map & Object Shadow Synthesis** for single-sided `SMD4` shadow casting, 5x5 Tent PCF, opt-in **NVIDIA PCSS**, and screen-space **Contact Shadows**).
+- **Visibility-Bitmask GTAO & Raster Global Illumination (`RUBICON-GI`)** — Half-res or full-res Bitmask GTAO and world-space hash-grid + sweep `RUBICON-GI` for non-RT setups.
+- **Stochastic Hi-Z SSR & Upgraded Planar Water Reflections** — Raster stochastic GGX screen-space reflections plus half-render-resolution planar water reflections (reflecting all MapPieces, buildings, objects, and enemies).
+- **Forward+ 96-Light Tiled Lighting & In-Game Pointlight Editor** — Tiled dynamic point lights with per-map persistence (`config/pointlights/`), live editor, and launcher toggle.
 - **Physically-Based GGX BRDF** — Direct GGX specular, Lagarde Fresnel, Karis EnvBRDF cubemap reflections, and Hammon rough diffuse (live-toggleable back to the original Xbox 360 Phong shading).
-- **Upgraded Shadows** — 2x Shadow Cascade Resolution (`3840x3840`), full 4-cascade receiver forcing, shadow pancaking, **All-FLVER Map & Object Shadow Casting** (runtime single-sided SMD4 shadow synthesis for map pieces & objects lacking retail shadow meshes, with live A/B toggle), 3x3 / 5x5 Tent PCF filtering (with sawtooth-fix grid sync), opt-in **NVIDIA PCSS** soft shadows, and experimental screen-space **Contact Shadows**.
-- **Upgraded Planar Water Reflections** — Half internal render resolution (upgraded from the original `512x288`, e.g., `1280x720` at 1440p and `1920x1080` at 4K).
-- **Volumetric Light Shafts & Fog (Experimental)** — Fast `160x90x64` 3D froxel volumetric atmosphere with real-time sun shafts.
-- **Mesh, Texture & Shadow LOD Pop-In Disable** — Live toggles under `F6 -> Misc Effects` to force highest-detail LOD 0 geometry and shadow casters, eliminating aggressive Xbox 360 distance pop-in, low-res `_l` texture swaps, and bumpmap shader downgrades.
-- **Synthetic Normal Maps (Opt-in, Off by Default)** — Auto-BC5 disk-cached heuristic normal map generation with Toksvig specular anti-aliasing and optional async neural refinement.
-- **Texture Filtering** — Up to **16x Anisotropic Filtering**.
+- **Hardware Landscape Tessellation** — Outward-only Phong curvature smoothing and world/texture micro-relief displacement for terrain with shadow-caster alignment.
+- **Neural Normal & Specular Maps (Optional, Off by Default)** — Fills in surfaces that originally lacked normal or specular maps using bundled ONNX Runtime + DirectML models (`DeepBump` + `1x-PBRify`) with BC5/BC3 disk caching and offline launcher pre-baking (**Bake PBR**).
+- **Material Studio & Per-Mission Visual Presets** — Live per-texture roughness, metallic, normal, and reflection overrides (`config/acfa_materials.ini`) and per-map/mission presets (`config/presets/`).
+- **Smooth SFX Bicubic Upsampling, Volumetric Fog (Optional) & LOD Pop-In Disable** — High-res bicubic SFX upsampling, optional `160x90x64` 3D froxel volumetric shafts, live toggles to disable Xbox 360 mesh/texture/shadow LOD pop-in, and up to **16x Anisotropic Filtering**.
 
 ### Post-Processing, Image Controls & In-Game `F6` Overlay
+- **Upgraded Bloom, Depth of Field & Auto Exposure** — Choose between Vanilla, **OG+ Bloom** (high-res faithful multi-octave) / Upgraded HDR Bloom, **OG+ DoF** (2-pass depth-aware bilateral Gaussian) / Upgraded Bokeh DoF, and **GGX Histogram Auto Exposure**.
 - **Post-Processing Toggles** — Independently disable **Motion Blur** (`CameraBlur`, boost `ZoomBlur`, `Sfx_Blur`), **Depth of Field** (and mirage), and **Film Grain** (with automatic exposure compensation so image brightness stays faithful).
-- **Image Grading & Sharpening** — Live exposure, gamma, contrast, saturation, lift/gain controls, and **Detail-Adaptive Sharpening** (with live A/B split-screen comparison).
-- **Built-in GPU Profiler & Debug Suite** — Live per-pass D3D12 GPU timestamp profiler (breaking down Game Engine vs. Visual Effects cost), toggleable mini performance HUD, and 29 diagnostic debug views (depth, normals, GTAO, GI, shadow maps, SMAA, motion vectors, and temporal upscaler split-wipe/audit views).
+- **Image Grading & Sharpening** — Live exposure, gamma, contrast, saturation, lift/gain controls, and **Detail-Adaptive / AMD CAS Sharpening** (with live A/B split-screen comparison).
+- **Simple / Dev `F6` Modes, GPU Profiler & Debug Suite** — Clean **Simple Mode** for everyday tweaking or **Dev Mode** with a live per-pass D3D12 GPU timestamp profiler (Game Engine vs. Visual Effects breakdown), toggleable mini performance HUD, and 35+ diagnostic debug views.
 
 ---
 
