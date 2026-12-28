@@ -203,6 +203,7 @@ bool ParseAndStoreUint(const std::string& val_str, uint32_t min_val, uint32_t ma
 
 std::atomic<int> g_preserved_launcher_aa_mode{-1};
 std::atomic<int> g_preserved_shadow_resolution_scale{-1};
+std::atomic<uint32_t> g_ui_dev_mode{0u};  // 0 = Simple Mode (default), 1 = Dev Mode
 
 bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesystem::path& path,
                           bool visual_only = false) {
@@ -821,6 +822,11 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << '\n';
   out << "fplus_volfog_gain=" << bridge.fplus_volfog_gain.load(std::memory_order_relaxed) << '\n';
 
+  if (!visual_only) {
+    out << "\n[ui]\n";
+    out << "ui_dev_mode=" << g_ui_dev_mode.load(std::memory_order_relaxed) << '\n';
+  }
+
   out.flush();
   return out.good();
 }
@@ -836,7 +842,7 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
 bool IsGlobalNonVisualSection(std::string_view sec) {
   return sec == "ssaa" || sec == "rubicon_sr" || sec == "upscaling" || sec == "dlss" ||
          sec == "fsr" || sec == "xess" || sec == "low_latency" || sec == "reflex" ||
-         sec == "performance";
+         sec == "performance" || sec == "ui";
 }
 
 bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem::path& path,
@@ -896,7 +902,7 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
           key == "depth_reversed_mode" || key == "auto_camera_planes" || key == "depth_near" ||
           key == "depth_far" || key == "depth_vis_scale" || key == "decode_scene_7e3" ||
           key == "shadow_contrast" || key == "grid_scale" || key == "matrix_transpose" ||
-          key == "split_pos") {
+          key == "split_pos" || key == "ui_dev_mode") {
         continue;
       }
     }
@@ -1658,6 +1664,10 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.fplus_falloff_smooth);
     } else if (key == "fplus_volfog_gain") {
       ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.fplus_volfog_gain);
+    } else if (key == "ui_dev_mode") {
+      if (!visual_only) {
+        ParseAndStoreUint(val, 0u, 1u, g_ui_dev_mode);
+      }
     }
   }
   if (!saw_shadow_filter_mode && saw_shadow_pcss_enabled) {
@@ -2684,6 +2694,54 @@ bool DragFloatWithRevert(const char* label, std::atomic<float>& field, float def
   return changed;
 }
 
+int DrawThreeTierSelector(const char* id, int current_tier, const char* sub0, const char* sub1,
+                          const char* sub2, bool dxr_ok) {
+  ImGui::PushID(id);
+  int clicked = -1;
+  const float spacing = ImGui::GetStyle().ItemSpacing.x;
+  const float avail = ImGui::GetContentRegionAvail().x;
+  const float btn_w = std::max(90.0f, (avail - spacing * 2.0f) / 3.0f);
+  const float btn_h = 44.0f;
+
+  struct TierSpec {
+    const char* title;
+    const char* sub;
+    bool enabled;
+  };
+  const TierSpec tiers[3] = {
+      {"Original", sub0, true},
+      {"Enhanced Rasterization", sub1, true},
+      {"Raytracing", sub2, dxr_ok},
+  };
+
+  for (int i = 0; i < 3; ++i) {
+    if (i > 0) ImGui::SameLine();
+    const bool selected = (current_tier == i);
+    ImGui::BeginDisabled(!tiers[i].enabled);
+    if (selected) {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.48f, 0.78f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.56f, 0.88f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.40f, 0.68f, 1.0f));
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.20f, 0.24f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.29f, 0.35f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.21f, 0.24f, 0.30f, 1.0f));
+    }
+    char label[128];
+    std::snprintf(label, sizeof(label), "%s\n(%s)##tier_%d", tiers[i].title, tiers[i].sub, i);
+    if (ImGui::Button(label, ImVec2(btn_w, btn_h))) {
+      clicked = i;
+    }
+    ImGui::PopStyleColor(3);
+    if (i == 2 && !dxr_ok && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("Requires a DXR 1.1 capable GPU and driver.");
+    }
+    ImGui::EndDisabled();
+  }
+  ImGui::PopID();
+  return clicked;
+}
+
 class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
  public:
   explicit AcfaDebugPanelOverlay(rex::ui::IUISystem& ui) : ui_(ui) {}
@@ -2692,7 +2750,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
   bool Draw(ImGuiIO& /*io*/) override {
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(520.0f, 580.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(540.0f, 600.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("AC:FA Graphics Settings (F6)", &open)) {
       ImGui::End();
       return open;
@@ -2709,11 +2767,599 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
     const AcfaFoundationBridge& defs = GetDefaults();
 
+    // Row 1: Identical position in both Simple Mode and Dev Mode so toggling stays under the cursor.
+    bool dev_mode = g_ui_dev_mode.load(std::memory_order_relaxed) != 0u;
+    if (ImGui::Checkbox("Dev Mode", &dev_mode)) {
+      g_ui_dev_mode.store(dev_mode ? 1u : 0u, std::memory_order_relaxed);
+    }
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip(
+          dev_mode ? "Switch back to Simple Mode"
+                   : "Switch to full Developer Mode with all advanced settings & diagnostics");
+    }
+    ImGui::SameLine();
     const bool active = bridge->foundation_active.load(std::memory_order_relaxed) != 0;
     if (active) {
       ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.4f, 1.0f), "D3D12 Foundation: Active");
     } else {
       ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Waiting for first frame...");
+    }
+    if (dev_mode && IsWorkbenchIpcRunning()) {
+      ImGui::SameLine();
+      ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "[IPC: acfa]");
+    }
+
+    if (!dev_mode) {
+      if (ImGui::Button("Save Settings")) {
+        std::filesystem::path saved_path;
+        if (SaveF6Settings(*bridge, &saved_path)) {
+          status_ok_ = true;
+          status_msg_ = "Saved settings to " + saved_path.filename().generic_string();
+          NotifyPresetFilesChanged("", "", PresetLoadTier::kGlobalDefault,
+                                   "Global Default (" + saved_path.filename().generic_string() + ")");
+        } else {
+          status_ok_ = false;
+          status_msg_ = "Failed to save settings";
+        }
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Reload")) {
+        const auto snap = ReapplyLiveMissionPreset();
+        status_ok_ = true;
+        status_msg_ = "Reloaded " + snap.loaded_file_label;
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Reset Defaults")) {
+        ResetF6SettingsToDefaults(*bridge);
+        g_preserved_shadow_resolution_scale.store(2, std::memory_order_relaxed);
+        status_ok_ = true;
+        status_msg_ = "Reset to defaults (unsaved)";
+      }
+
+      if (!status_msg_.empty()) {
+        const ImVec4 color =
+            status_ok_ ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.55f, 0.3f, 1.0f);
+        ImGui::TextColored(color, "%s", status_msg_.c_str());
+      }
+
+      const bool dxr_ok = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+      ImGui::Separator();
+
+      if (ImGui::BeginTabBar("##AcfaSimpleTabs")) {
+        // ==================== SIMPLE: REFLECTIONS ====================
+        if (ImGui::BeginTabItem("Reflections")) {
+          ImGui::PushID("simple_refl");
+          const uint32_t raw_mode =
+              std::min(bridge->refl_backend_mode.load(std::memory_order_relaxed), 2u);
+          int cur_tier = 0;
+          if (raw_mode == 2u && dxr_ok) {
+            cur_tier = 2;
+          } else if (raw_mode >= 1u) {
+            cur_tier = 1;
+          }
+
+          const int picked = DrawThreeTierSelector("refl_tier", cur_tier, "Planar Only", "SSR",
+                                                   "RT Reflections", dxr_ok);
+          if (picked == 0) {
+            bridge->refl_backend_mode.store(0u, std::memory_order_relaxed);
+            bridge->planar_reflect_all_mappieces.store(0u, std::memory_order_relaxed);
+            bridge->planar_reflection_half_res.store(0u, std::memory_order_relaxed);
+            cur_tier = 0;
+          } else if (picked == 1) {
+            bridge->refl_backend_mode.store(1u, std::memory_order_relaxed);
+            bridge->planar_reflect_all_mappieces.store(1u, std::memory_order_relaxed);
+            bridge->planar_reflection_half_res.store(1u, std::memory_order_relaxed);
+            cur_tier = 1;
+          } else if (picked == 2 && dxr_ok) {
+            bridge->refl_backend_mode.store(2u, std::memory_order_relaxed);
+            bridge->planar_reflect_all_mappieces.store(1u, std::memory_order_relaxed);
+            bridge->planar_reflection_half_res.store(1u, std::memory_order_relaxed);
+            cur_tier = 2;
+          }
+
+          ImGui::Separator();
+          if (cur_tier == 0) {
+            ImGui::TextWrapped(
+                "Original mode: solid-surface SSR/RT reflections are off and planar reflections "
+                "are used only where the original game placed them.");
+          } else {
+            SliderFloatWithRevert("Reflection Strength", bridge->refl_strength,
+                                  defs.refl_strength.load(std::memory_order_relaxed), 0.0f, 2.5f);
+            SliderFloatWithRevert("Max Roughness", bridge->refl_max_roughness,
+                                  defs.refl_max_roughness.load(std::memory_order_relaxed), 0.10f,
+                                  0.90f);
+            int rays_val = static_cast<int>(
+                std::clamp(bridge->refl_rays.load(std::memory_order_relaxed), 1u, 2u));
+            int rays_idx = (rays_val <= 1) ? 0 : 1;
+            const char* rays_items[] = {"1 Ray/px (Fast)", "2 Rays/px (Smooth)"};
+            if (ImGui::Combo("Quality (Rays)", &rays_idx, rays_items, 2)) {
+              bridge->refl_rays.store(rays_idx == 0 ? 1u : 2u, std::memory_order_relaxed);
+            }
+            bool refl_half = bridge->refl_half_res.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Half-Res Reflections (Performance)", &refl_half)) {
+              bridge->refl_half_res.store(refl_half ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+          ImGui::Separator();
+          SliderFloatWithRevert("Water Planar Reflection Strength",
+                                bridge->water_planar_refl_strength,
+                                defs.water_planar_refl_strength.load(std::memory_order_relaxed),
+                                0.0f, 2.0f);
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+
+        // ==================== SIMPLE: SHADOWS ====================
+        if (ImGui::BeginTabItem("Shadows")) {
+          ImGui::PushID("simple_shadows");
+          const uint32_t sh_backend =
+              std::min(bridge->shadow_backend_mode.load(std::memory_order_relaxed), 2u);
+          const bool sh_override =
+              bridge->shadow_override_enabled.load(std::memory_order_relaxed) != 0u;
+          const uint32_t sh_filter =
+              std::min(bridge->shadow_filter_mode.load(std::memory_order_relaxed), 2u);
+          int cur_tier = 1;
+          if (sh_backend == 2u && dxr_ok) {
+            cur_tier = 2;
+          } else if (sh_backend == 0u && !sh_override && sh_filter == 0u) {
+            cur_tier = 0;
+          } else {
+            cur_tier = 1;
+          }
+
+          const int picked = DrawThreeTierSelector("shadow_tier", cur_tier, "Original",
+                                                   "2x Res + Better Filter", "RT Shadows", dxr_ok);
+          if (picked == 0) {
+            bridge->shadow_backend_mode.store(0u, std::memory_order_relaxed);
+            bridge->shadow_override_enabled.store(0u, std::memory_order_relaxed);
+            bridge->shadow_filter_mode.store(0u, std::memory_order_relaxed);
+            bridge->shadow_pcss_enabled.store(0u, std::memory_order_relaxed);
+            bridge->shadow_pcf_sync_grid.store(0u, std::memory_order_relaxed);
+            bridge->contact_shadow_enabled.store(0u, std::memory_order_relaxed);
+            g_preserved_shadow_resolution_scale.store(1, std::memory_order_relaxed);
+            cur_tier = 0;
+          } else if (picked == 1) {
+            bridge->shadow_backend_mode.store(0u, std::memory_order_relaxed);
+            bridge->shadow_override_enabled.store(1u, std::memory_order_relaxed);
+            bridge->shadow_pcf_sync_grid.store(1u, std::memory_order_relaxed);
+            if (bridge->shadow_filter_mode.load(std::memory_order_relaxed) == 0u) {
+              bridge->shadow_filter_mode.store(1u, std::memory_order_relaxed);
+              bridge->shadow_pcss_enabled.store(0u, std::memory_order_relaxed);
+            }
+            g_preserved_shadow_resolution_scale.store(2, std::memory_order_relaxed);
+            cur_tier = 1;
+          } else if (picked == 2 && dxr_ok) {
+            bridge->shadow_backend_mode.store(2u, std::memory_order_relaxed);
+            bridge->shadow_override_enabled.store(1u, std::memory_order_relaxed);
+            g_preserved_shadow_resolution_scale.store(2, std::memory_order_relaxed);
+            cur_tier = 2;
+          }
+
+          ImGui::Separator();
+          if (cur_tier == 0) {
+            ImGui::TextWrapped(
+                "Original mode: vanilla cascade ranges and native 3x3 shadow filtering are active "
+                "immediately. Save Settings and relaunch to restore the original 1920x1920 shadow "
+                "atlas resolution.");
+          } else if (cur_tier == 1) {
+            int filter_idx =
+                (bridge->shadow_filter_mode.load(std::memory_order_relaxed) == 2u) ? 1 : 0;
+            const char* filter_items[] = {
+                "HW 5x5 Tent PCF (Crisp, Zero-Noise)",
+                "NVIDIA PCSS (Contact-Hardening Soft)",
+            };
+            if (ImGui::Combo("Shadow Filtering", &filter_idx, filter_items, 2)) {
+              const uint32_t fm = (filter_idx == 1) ? 2u : 1u;
+              bridge->shadow_filter_mode.store(fm, std::memory_order_relaxed);
+              bridge->shadow_pcss_enabled.store(fm == 2u ? 1u : 0u, std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Shadow Darkness", bridge->shadow_darkness_scale,
+                                  defs.shadow_darkness_scale.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2fx");
+            bool cs_en = bridge->contact_shadow_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Screen-Space Contact Shadows", &cs_en)) {
+              bridge->contact_shadow_enabled.store(cs_en ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::TextDisabled(
+                "2x shadow atlas resolution (3840x3840) is saved for startup if not already active.");
+          } else {
+            int spp = static_cast<int>(
+                std::clamp(bridge->rt_shadow_samples.load(std::memory_order_relaxed), 1u, 2u));
+            int spp_idx = spp - 1;
+            const char* spp_items[] = {"1 Ray/px (Fast)", "2 Rays/px (Ultra)"};
+            if (ImGui::Combo("RT Shadow Quality", &spp_idx, spp_items, 2)) {
+              bridge->rt_shadow_samples.store(static_cast<uint32_t>(spp_idx + 1),
+                                              std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Sun Softness (rad)", bridge->rt_shadow_sun_radius,
+                                  defs.rt_shadow_sun_radius.load(std::memory_order_relaxed), 0.0f,
+                                  0.05f, "%.4f");
+            SliderFloatWithRevert("Shadow Darkness", bridge->shadow_darkness_scale,
+                                  defs.shadow_darkness_scale.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2fx");
+            bool dyn_actors =
+                bridge->rt_shadow_dynamic_actors.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Dynamic Actor RT Shadows (NEXTs / MTs)", &dyn_actors)) {
+              bridge->rt_shadow_dynamic_actors.store(dyn_actors ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            }
+          }
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+
+        // ==================== SIMPLE: AO ====================
+        if (ImGui::BeginTabItem("AO")) {
+          ImGui::PushID("simple_ao");
+          const bool ao_on = bridge->gtao_enabled.load(std::memory_order_relaxed) != 0u;
+          const uint32_t ao_mode =
+              std::min(bridge->ao_backend_mode.load(std::memory_order_relaxed), 1u);
+          int cur_tier = 0;
+          if (ao_on) {
+            cur_tier = (ao_mode == 1u && dxr_ok) ? 2 : 1;
+          }
+
+          const int picked =
+              DrawThreeTierSelector("ao_tier", cur_tier, "No AO", "GTAO", "RTAO", dxr_ok);
+          if (picked == 0) {
+            bridge->gtao_enabled.store(0u, std::memory_order_relaxed);
+            if (bridge->gi_backend_mode.load(std::memory_order_relaxed) == 0u) {
+              bridge->gi_enabled.store(0u, std::memory_order_relaxed);
+            }
+            cur_tier = 0;
+          } else if (picked == 1) {
+            bridge->gtao_enabled.store(1u, std::memory_order_relaxed);
+            bridge->ao_backend_mode.store(0u, std::memory_order_relaxed);
+            cur_tier = 1;
+          } else if (picked == 2 && dxr_ok) {
+            bridge->gtao_enabled.store(1u, std::memory_order_relaxed);
+            bridge->ao_backend_mode.store(1u, std::memory_order_relaxed);
+            cur_tier = 2;
+          }
+
+          ImGui::Separator();
+          if (cur_tier == 0) {
+            ImGui::TextWrapped(
+                "Original mode: ambient occlusion is disabled. (Note: RUBICON-GI shares GTAO's "
+                "pass; RTGI can still run independently.)");
+          } else {
+            SliderFloatWithRevert("AO Strength", bridge->gtao_strength,
+                                  defs.gtao_strength.load(std::memory_order_relaxed), 0.0f, 2.0f);
+            SliderFloatWithRevert("Multi-Bounce", bridge->gtao_multi_bounce,
+                                  defs.gtao_multi_bounce.load(std::memory_order_relaxed), 0.0f,
+                                  1.0f);
+            if (cur_tier == 2) {
+              int spp_val = static_cast<int>(bridge->rtao_samples.load(std::memory_order_relaxed));
+              int spp_idx = (spp_val <= 2) ? 0 : ((spp_val <= 4) ? 1 : 2);
+              const char* spp_items[] = {"2 Rays/px (Fast)", "4 Rays/px (Balanced)",
+                                         "8 Rays/px (Ultra)"};
+              if (ImGui::Combo("RTAO Quality", &spp_idx, spp_items, 3)) {
+                const uint32_t mapped[3] = {2u, 4u, 8u};
+                bridge->rtao_samples.store(mapped[spp_idx], std::memory_order_relaxed);
+              }
+              bool rtao_half = bridge->rtao_half_res.load(std::memory_order_relaxed) != 0u;
+              if (ImGui::Checkbox("Half-Res RTAO (Performance)", &rtao_half)) {
+                bridge->rtao_half_res.store(rtao_half ? 1u : 0u, std::memory_order_relaxed);
+              }
+            } else {
+              bool gtao_half = bridge->gtao_half_res.load(std::memory_order_relaxed) != 0u;
+              if (ImGui::Checkbox("Half-Res GTAO (Performance)", &gtao_half)) {
+                bridge->gtao_half_res.store(gtao_half ? 1u : 0u, std::memory_order_relaxed);
+              }
+            }
+          }
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+
+        // ==================== SIMPLE: GI ====================
+        if (ImGui::BeginTabItem("GI")) {
+          ImGui::PushID("simple_gi");
+          const bool gi_on = bridge->gi_enabled.load(std::memory_order_relaxed) != 0u;
+          const uint32_t gi_mode =
+              std::min(bridge->gi_backend_mode.load(std::memory_order_relaxed), 1u);
+          int cur_tier = 0;
+          if (gi_on) {
+            cur_tier = (gi_mode == 1u && dxr_ok) ? 2 : 1;
+          }
+
+          const int picked =
+              DrawThreeTierSelector("gi_tier", cur_tier, "No GI", "RUBICON-GI", "RTGI", dxr_ok);
+          if (picked == 0) {
+            bridge->gi_enabled.store(0u, std::memory_order_relaxed);
+            cur_tier = 0;
+          } else if (picked == 1) {
+            bridge->gi_enabled.store(1u, std::memory_order_relaxed);
+            bridge->gi_backend_mode.store(0u, std::memory_order_relaxed);
+            bridge->gtao_enabled.store(1u, std::memory_order_relaxed);
+            cur_tier = 1;
+          } else if (picked == 2 && dxr_ok) {
+            bridge->gi_enabled.store(1u, std::memory_order_relaxed);
+            bridge->gi_backend_mode.store(1u, std::memory_order_relaxed);
+            cur_tier = 2;
+          }
+
+          ImGui::Separator();
+          if (cur_tier == 0) {
+            ImGui::TextWrapped("Original mode: global illumination is disabled.");
+          } else {
+            SliderFloatWithRevert("GI Intensity", bridge->gi_intensity,
+                                  defs.gi_intensity.load(std::memory_order_relaxed), 0.0f, 3.0f);
+            SliderFloatWithRevert("Color Saturation", bridge->gi_saturation,
+                                  defs.gi_saturation.load(std::memory_order_relaxed), 0.0f, 2.0f);
+            if (cur_tier == 1) {
+              SliderFloatWithRevert("Near Bounce", bridge->gi_near_bounce,
+                                    defs.gi_near_bounce.load(std::memory_order_relaxed), 0.0f,
+                                    3.0f);
+              SliderFloatWithRevert("World Bounce", bridge->gi_world_bounce,
+                                    defs.gi_world_bounce.load(std::memory_order_relaxed), 0.0f,
+                                    3.0f);
+            } else {
+              int rtgi_q = static_cast<int>(
+                  std::min(bridge->rtgi_quality.load(std::memory_order_relaxed), 2u));
+              const char* rtgi_q_items[] = {
+                  "Performance (Half-Res Gather)",
+                  "Balanced (Full-Res Gather)",
+                  "High (Full-Res, 32 Rays)",
+              };
+              if (ImGui::Combo("RTGI Quality", &rtgi_q, rtgi_q_items, 3)) {
+                bridge->rtgi_quality.store(static_cast<uint32_t>(rtgi_q),
+                                           std::memory_order_relaxed);
+              }
+              int rtgi_comp = static_cast<int>(
+                  std::min(bridge->rtgi_composite_mode.load(std::memory_order_relaxed), 1u));
+              const char* rtgi_comp_items[] = {
+                  "Replace Native Ambient (Recommended)",
+                  "Additive Bounce Only",
+              };
+              if (ImGui::Combo("Composite Mode", &rtgi_comp, rtgi_comp_items, 2)) {
+                bridge->rtgi_composite_mode.store(static_cast<uint32_t>(rtgi_comp),
+                                                  std::memory_order_relaxed);
+              }
+            }
+          }
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+
+        // ==================== SIMPLE: AA ====================
+        if (ImGui::BeginTabItem("AA")) {
+          ImGui::PushID("simple_aa");
+          uint32_t raw_backend = bridge->upscaler_backend.load(std::memory_order_relaxed);
+          if (raw_backend == 0u &&
+              bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
+            raw_backend = 1u;
+          }
+          int backend_idx = std::clamp(static_cast<int>(raw_backend), 0, 4);
+          static constexpr const char* kSimpleUpscalers[] = {
+              "Off (Use Standard AA)",
+              "RUBICON-SR (Temporal)",
+              "NVIDIA DLSS (SR / DLAA)",
+              "AMD FSR (4 / 3.1)",
+              "Intel XeSS (XMX / DP4a)",
+          };
+          if (ImGui::Combo("Upscaling", &backend_idx, kSimpleUpscalers, 5)) {
+            bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
+                                           std::memory_order_relaxed);
+            bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u, std::memory_order_relaxed);
+            if (backend_idx == 1) {
+              const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
+              bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (backend_idx != 0) {
+              bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
+            }
+          }
+
+          int up_mode = std::clamp(
+              static_cast<int>(bridge->upscaler_mode.load(std::memory_order_relaxed)), 0, 3);
+          const char* native_lbl = "Native Res (DLAA)";
+          if (backend_idx == 1) {
+            native_lbl = "Native Res (RUBICON-AA)";
+          } else if (backend_idx == 3) {
+            native_lbl = "Native Res (FSR Native AA)";
+          } else if (backend_idx == 4) {
+            native_lbl = "Native Res (XeSS Native AA)";
+          }
+          const char* up_modes[4] = {"Performance", "Balanced", "Quality", native_lbl};
+          ImGui::BeginDisabled(backend_idx == 0);
+          if (ImGui::Combo("Upscaling Mode", &up_mode, up_modes, 4)) {
+            bridge->upscaler_mode.store(static_cast<uint32_t>(up_mode), std::memory_order_relaxed);
+            if (backend_idx == 1) {
+              bridge->rubicon_sr_mode.store(up_mode == 3 ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+          ImGui::EndDisabled();
+
+          ImGui::Separator();
+          const bool external_upscaler_active = (backend_idx >= 2);
+          ImGui::BeginDisabled(external_upscaler_active);
+          ImGui::TextUnformatted("Standard Anti-Aliasing");
+          bool smaa_en = bridge->smaa_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("SMAA 1x (Post-Process Edge AA)", &smaa_en)) {
+            bridge->smaa_enabled.store(smaa_en ? 1u : 0u, std::memory_order_relaxed);
+            if (smaa_en) {
+              bridge->upscaler_backend.store(0u, std::memory_order_relaxed);
+              bridge->rubicon_aa_enabled.store(0u, std::memory_order_relaxed);
+            }
+          }
+          ImGui::TextDisabled(
+              "Original MSAA / FXAA / RUBICON-SR startup AA is configured in the Launcher.");
+          ImGui::EndDisabled();
+          if (external_upscaler_active) {
+            ImGui::TextDisabled("Disabled while DLSS / FSR / XeSS is active.");
+          }
+
+          ImGui::Separator();
+          const bool r_sup = bridge->reflex_supported.load(std::memory_order_relaxed) != 0;
+          const bool al_sup = bridge->antilag2_supported.load(std::memory_order_relaxed) != 0;
+          const bool xl_sup = bridge->xell_supported.load(std::memory_order_relaxed) != 0;
+          static constexpr const char* kSimpleLLModes[] = {
+              "Off", "NVIDIA Reflex", "NVIDIA Reflex + Boost", "AMD Anti-Lag 2", "Intel XeLL",
+          };
+          auto ll_ok = [&](int idx) -> bool {
+            if (idx == 0) return true;
+            if (idx == 1 || idx == 2) return r_sup;
+            if (idx == 3) return al_sup;
+            if (idx == 4) return xl_sup;
+            return false;
+          };
+          int ll_mode = std::clamp(
+              static_cast<int>(bridge->low_latency_mode.load(std::memory_order_relaxed)), 0, 4);
+          if (ImGui::BeginCombo("Low Latency", kSimpleLLModes[ll_mode])) {
+            for (int i = 0; i < 5; ++i) {
+              ImGui::BeginDisabled(!ll_ok(i));
+              if (ImGui::Selectable(kSimpleLLModes[i], ll_mode == i)) {
+                ll_mode = i;
+                bridge->low_latency_mode.store(static_cast<uint32_t>(i),
+                                               std::memory_order_relaxed);
+              }
+              ImGui::EndDisabled();
+            }
+            ImGui::EndCombo();
+          }
+          const bool fps_cap_ok =
+              (ll_mode == 0 && r_sup) || (ll_mode != 0 && ll_ok(ll_mode));
+          ImGui::BeginDisabled(!fps_cap_ok);
+          int ll_fps =
+              static_cast<int>(bridge->low_latency_fps_limit.load(std::memory_order_relaxed));
+          if (ImGui::SliderInt("FPS Limit (0=Unlimited)", &ll_fps, 0, 240)) {
+            if (ll_fps > 0 && ll_fps < 30) ll_fps = 30;
+            bridge->low_latency_fps_limit.store(static_cast<uint32_t>(ll_fps),
+                                                std::memory_order_relaxed);
+          }
+          ImGui::EndDisabled();
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+
+        // ==================== SIMPLE: IMAGE ====================
+        if (ImGui::BeginTabItem("Image")) {
+          ImGui::PushID("simple_image");
+          bool img_enabled = bridge->image_grade_enabled.load(std::memory_order_relaxed) != 0;
+          if (ImGui::Checkbox("Enable Image Adjustments", &img_enabled)) {
+            bridge->image_grade_enabled.store(img_enabled ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Reset Image")) {
+            bridge->image_exposure.store(defs.image_exposure.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+            bridge->image_brightness.store(defs.image_brightness.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+            bridge->image_gamma.store(defs.image_gamma.load(std::memory_order_relaxed),
+                                      std::memory_order_relaxed);
+            bridge->image_contrast.store(defs.image_contrast.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+            bridge->image_saturation.store(defs.image_saturation.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+            bridge->image_vibrance.store(defs.image_vibrance.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+            bridge->image_temperature.store(defs.image_temperature.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+          }
+          SliderFloatWithRevert("Exposure", bridge->image_exposure,
+                                defs.image_exposure.load(std::memory_order_relaxed), 0.25f, 3.00f);
+          SliderFloatWithRevert("Brightness", bridge->image_brightness,
+                                defs.image_brightness.load(std::memory_order_relaxed), 0.50f,
+                                1.50f);
+          SliderFloatWithRevert("Contrast", bridge->image_contrast,
+                                defs.image_contrast.load(std::memory_order_relaxed), 0.00f, 2.00f);
+          SliderFloatWithRevert("Gamma", bridge->image_gamma,
+                                defs.image_gamma.load(std::memory_order_relaxed), 0.50f, 2.00f);
+          SliderFloatWithRevert("Saturation", bridge->image_saturation,
+                                defs.image_saturation.load(std::memory_order_relaxed), 0.00f,
+                                2.00f);
+          SliderFloatWithRevert("Vibrance", bridge->image_vibrance,
+                                defs.image_vibrance.load(std::memory_order_relaxed), 0.00f, 2.00f);
+          SliderFloatWithRevert("Temperature", bridge->image_temperature,
+                                defs.image_temperature.load(std::memory_order_relaxed), 0.50f,
+                                1.50f);
+
+          ImGui::Separator();
+          static const char* const kSimpleSharpen[] = {"Off", "AMD FidelityFX CAS",
+                                                       "Detail-Adaptive"};
+          int sh_mode = std::clamp(
+              static_cast<int>(bridge->sharpen_mode.load(std::memory_order_relaxed)), 0, 2);
+          if (ImGui::Combo("Sharpening", &sh_mode, kSimpleSharpen, 3)) {
+            bridge->sharpen_mode.store(static_cast<uint32_t>(sh_mode), std::memory_order_relaxed);
+          }
+          if (sh_mode > 0) {
+            SliderFloatWithRevert("Sharpen Strength", bridge->sharpen_strength,
+                                  defs.sharpen_strength.load(std::memory_order_relaxed), 0.00f,
+                                  1.00f);
+          }
+
+          ImGui::Separator();
+          const uint32_t cur_bl_mode = bridge->bloom_mode.load(std::memory_order_relaxed);
+          int bl_idx = (cur_bl_mode == 2u) ? 1 : 0;
+          const char* bl_items[] = {"Original", "OG+ (High-Res Faithful)"};
+          if (ImGui::Combo("Bloom", &bl_idx, bl_items, 2)) {
+            bridge->bloom_mode.store(bl_idx == 1 ? 2u : 0u, std::memory_order_relaxed);
+          }
+          if (bl_idx == 1) {
+            const char* bl_q_items[] = {"High (Quarter-Res)", "Ultra (Half-Res)"};
+            int bl_q = std::clamp(
+                static_cast<int>(bridge->og_bloom_quality.load(std::memory_order_relaxed)), 0, 1);
+            if (ImGui::Combo("Bloom Quality", &bl_q, bl_q_items, 2)) {
+              bridge->og_bloom_quality.store(static_cast<uint32_t>(bl_q),
+                                             std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Bloom Intensity", bridge->og_bloom_intensity,
+                                  defs.og_bloom_intensity.load(std::memory_order_relaxed), 0.50f,
+                                  1.50f, "%.2fx");
+          }
+
+          const bool dof_off = bridge->disable_dof.load(std::memory_order_relaxed) != 0u;
+          const uint32_t cur_dof_mode = bridge->dof_mode.load(std::memory_order_relaxed);
+          int dof_idx = dof_off ? 2 : (cur_dof_mode == 2u ? 1 : 0);
+          const char* dof_items[] = {"Original", "OG+ (High-Res Filtered)", "Off"};
+          if (ImGui::Combo("Depth of Field", &dof_idx, dof_items, 3)) {
+            if (dof_idx == 2) {
+              bridge->disable_dof.store(1u, std::memory_order_relaxed);
+            } else {
+              bridge->disable_dof.store(0u, std::memory_order_relaxed);
+              bridge->dof_mode.store(dof_idx == 1 ? 2u : 0u, std::memory_order_relaxed);
+            }
+          }
+          if (dof_idx == 1) {
+            const char* dof_q_items[] = {"High (Half-Res)", "Ultra (Half-Res)", "Native Full-Res"};
+            int dof_q = std::clamp(
+                static_cast<int>(bridge->og_dof_quality.load(std::memory_order_relaxed)), 0, 2);
+            if (ImGui::Combo("DoF Quality", &dof_q, dof_q_items, 3)) {
+              bridge->og_dof_quality.store(static_cast<uint32_t>(dof_q), std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("DoF Blur Radius", bridge->og_dof_radius,
+                                  defs.og_dof_radius.load(std::memory_order_relaxed), 0.35f, 2.50f,
+                                  "%.2fx");
+          }
+
+          ImGui::Separator();
+          bool disable_mb = bridge->disable_motion_blur.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Motion Blur", &disable_mb)) {
+            bridge->disable_motion_blur.store(disable_mb ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          bool disable_zb = bridge->disable_zoom_blur.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Zoom Blur", &disable_zb)) {
+            bridge->disable_zoom_blur.store(disable_zb ? 1u : 0u, std::memory_order_relaxed);
+          }
+          bool disable_fg = bridge->disable_film_grain.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Film Grain", &disable_fg)) {
+            bridge->disable_film_grain.store(disable_fg ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          bool volfog_en = bridge->volfog_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Volumetric Fog (Experimental)", &volfog_en)) {
+            bridge->volfog_enabled.store(volfog_en ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::PopID();
+          ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+      }
+
+      ImGui::End();
+      return open;
     }
 
     if (ImGui::Button("Save Global")) {
@@ -2762,10 +3408,6 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
     if (ImGui::Button("Pin Artifact (F10)")) {
       ui_.ShowOverlay("acfa_debug", false);
       ui_.ShowOverlay("acfa_pin_artifact", true);
-    }
-    if (IsWorkbenchIpcRunning()) {
-      ImGui::SameLine();
-      ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "[IPC: acfa]");
     }
 
     // ==================== ALWAYS-VISIBLE MISSION (MAP) PRESET BAR ====================

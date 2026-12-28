@@ -157,16 +157,17 @@ class LauncherWindow {
   HWND combo_upscaling_mode_ = nullptr;
   HWND combo_aa_ = nullptr;
   HWND combo_ao_ = nullptr;
-  HWND combo_shading_ = nullptr;
-  HWND combo_shadow_res_ = nullptr;
+  HWND combo_gi_ = nullptr;
+  HWND combo_shadows_ = nullptr;
+  HWND combo_reflections_ = nullptr;
   HWND combo_dof_ = nullptr;
+  HWND combo_bloom_ = nullptr;
+  HWND combo_shading_ = nullptr;
   HWND combo_aniso_ = nullptr;
   HWND combo_low_latency_ = nullptr;
   HWND check_vsync_ = nullptr;
-  HWND check_pcss_ = nullptr;
   HWND check_volfog_ = nullptr;
   HWND check_added_pointlights_ = nullptr;
-  HWND check_improved_planar_refl_ = nullptr;
   HWND tooltip_hwnd_ = nullptr;
 
   HWND btn_compile_shaders_ = nullptr;
@@ -182,10 +183,8 @@ class LauncherWindow {
   HWND hovered_button_ = nullptr;
   int last_valid_low_latency_idx_ = 0;
   bool vsync_checked_ = true;
-  bool pcss_checked_ = false;
   bool volfog_checked_ = false;
   bool added_pointlights_checked_ = true;
-  bool improved_planar_refl_checked_ = true;
 
   // State
   ResolvedPaths paths_;

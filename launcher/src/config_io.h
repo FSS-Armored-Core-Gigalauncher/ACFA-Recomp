@@ -13,9 +13,40 @@ enum class ResolutionScale : int {
   k2160p_3x = 5,
 };
 
-enum class AoMode {
-  kOriginal,
-  kBitmaskGtao,
+enum class AoMode : int {
+  kOriginal = 0,
+  kBitmaskGtao = 1,
+  kRtao = 2,
+};
+
+enum class GiMode : int {
+  kOriginal = 0,
+  kRubiconGi = 1,
+  kRtgi = 2,
+};
+
+enum class ShadowMode : int {
+  kOriginal = 0,      // Original 1920x1920 + vanilla 3x3 filtering (shadow_override_enabled=0)
+  kEnhanced2x = 1,    // 2x (3840x3840) + HW 5x5 Tent PCF (shadow_override_enabled=1, filter=1)
+  kNvidiaPcss = 2,    // 2x (3840x3840) + NVIDIA PCSS soft shadows (filter=2, pcss=1)
+  kRtShadows = 3,     // DXR 1.1 Inline RT Shadows (shadow_backend_mode=2)
+};
+
+enum class ReflectionMode : int {
+  kOriginalPlanar = 0,  // Original planar reflections only (refl_backend_mode=0, planar_reflect_all_mappieces=0)
+  kSsr = 1,             // Enhanced Raster: Stochastic Hi-Z SSR + improved planar reflections
+  kRtReflections = 2,   // Raytracing: DXR 1.1 Inline RT Reflections + improved planar reflections
+};
+
+enum class DofMode : int {
+  kOriginal = 0,  // Original Xbox 360 DoF (disable_dof=0, dof_mode=0)
+  kOgPlus = 1,    // OG+ High-Res Filtered DoF (disable_dof=0, dof_mode=2)
+  kOff = 2,       // Disabled (disable_dof=1, dof_mode=0)
+};
+
+enum class BloomMode : int {
+  kOriginal = 0,  // Original vanilla bloom (bloom_mode=0)
+  kOgPlus = 1,    // OG+ High-Res Faithful Bloom (bloom_mode=2)
 };
 
 enum class AaMode {
@@ -26,6 +57,7 @@ enum class AaMode {
   kSsaa150x,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=2 (1.5x)
   kSsaa200x,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=3 (2.0x)
   kSsaaAuto,      // native_2x_msaa=true, disable_2x_msaa=true, swap_post_effect="none", smaa_enabled=0, ssaa_mode=4 (Auto)
+  kRubiconSr,     // Hardware-agnostic temporal AA/upscaler (mapped to upscaler_backend=1)
 };
 
 enum class UpscalerBackend : int {
@@ -91,13 +123,18 @@ struct LauncherSettings {
   LowLatencyMode low_latency_mode = LowLatencyMode::kOff;
   bool vsync = true;
   AoMode ao_mode = AoMode::kBitmaskGtao;
+  GiMode gi_mode = GiMode::kRubiconGi;
+  ShadowMode shadow_mode = ShadowMode::kEnhanced2x;
+  ReflectionMode reflection_mode = ReflectionMode::kSsr;
+  DofMode dof_mode = DofMode::kOriginal;
+  BloomMode bloom_mode = BloomMode::kOriginal;
   AaMode aa_mode = AaMode::kMsaaOriginal;
   AnisoMode aniso_mode = AnisoMode::k16x;
   ShadowResolution shadow_resolution = ShadowResolution::k2x3840;
   bool depth_of_field = true;
   ShadingModel shading_model = ShadingModel::kGgx;
   bool nvidia_pcss = false;     // [shadows] shadow_pcss_enabled=0|1
-  bool volumetric_fog = false;  // [volumetric_fog] volfog_enabled=0|1
+  bool volumetric_fog = false;  // [volumetric_fog] volfog_enabled=0|1 (OFF by default)
   bool added_dynamic_pointlights = true;  // [point_lights] added_dynamic_pointlights=0|1
   bool improved_planar_reflections = true;  // [debug] planar_reflection_half_res=0|1
   int ssaa_calibrated_step = 0;           // [ssaa] 0=none, 1=1.25x, 2=1.5x, 3=2.0x

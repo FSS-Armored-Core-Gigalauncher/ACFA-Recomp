@@ -185,7 +185,7 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
         << "smaa_enabled=0\n";
   }
 
-  // Verify defaults for new checkboxes.
+  // Verify defaults for all launcher dropdowns & checkboxes.
   {
     const auto defaults = acfa_launcher::LoadSettings(
         temp_dir / "nonexistent.toml", temp_dir / "nonexistent.ini");
@@ -194,14 +194,25 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
            "default volumetric_fog should be false");
     Expect(defaults.added_dynamic_pointlights == true,
            "default added_dynamic_pointlights should be true");
+    Expect(defaults.ao_mode == acfa_launcher::AoMode::kBitmaskGtao, "default ao_mode=GTAO");
+    Expect(defaults.gi_mode == acfa_launcher::GiMode::kRubiconGi, "default gi_mode=RUBICON-GI");
+    Expect(defaults.shadow_mode == acfa_launcher::ShadowMode::kEnhanced2x, "default shadow_mode=2x");
+    Expect(defaults.reflection_mode == acfa_launcher::ReflectionMode::kSsr, "default reflection_mode=SSR");
+    Expect(defaults.dof_mode == acfa_launcher::DofMode::kOriginal, "default dof_mode=Original");
+    Expect(defaults.bloom_mode == acfa_launcher::BloomMode::kOriginal, "default bloom_mode=Original");
   }
 
-  // Case 1: SMAA + 2x Shadows + DoF Off + Original Phong + GTAO + PCSS + Volumetric Fog
+  // Case 1: SMAA + NVIDIA PCSS + DoF Off + Original Phong + GTAO + RUBICON-GI + SSR + OG+ Bloom
   acfa_launcher::LauncherSettings s1;
   s1.game_root = "D:\\Games\\Armored Core For Answer\\ACFA.iso";
   s1.resolution_scale = acfa_launcher::ResolutionScale::k2160p_3x;
   s1.vsync = true;
   s1.ao_mode = acfa_launcher::AoMode::kBitmaskGtao;
+  s1.gi_mode = acfa_launcher::GiMode::kRubiconGi;
+  s1.shadow_mode = acfa_launcher::ShadowMode::kNvidiaPcss;
+  s1.reflection_mode = acfa_launcher::ReflectionMode::kSsr;
+  s1.dof_mode = acfa_launcher::DofMode::kOff;
+  s1.bloom_mode = acfa_launcher::BloomMode::kOgPlus;
   s1.aa_mode = acfa_launcher::AaMode::kSmaa;
   s1.aniso_mode = acfa_launcher::AnisoMode::k8x;
   s1.shadow_resolution = acfa_launcher::ShadowResolution::k2x3840;
@@ -220,6 +231,11 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(l1.resolution_scale == acfa_launcher::ResolutionScale::k2160p_3x, "s1 res");
   Expect(l1.vsync == true, "s1 vsync");
   Expect(l1.ao_mode == acfa_launcher::AoMode::kBitmaskGtao, "s1 ao");
+  Expect(l1.gi_mode == acfa_launcher::GiMode::kRubiconGi, "s1 gi");
+  Expect(l1.shadow_mode == acfa_launcher::ShadowMode::kNvidiaPcss, "s1 shadow_mode");
+  Expect(l1.reflection_mode == acfa_launcher::ReflectionMode::kSsr, "s1 reflection_mode");
+  Expect(l1.dof_mode == acfa_launcher::DofMode::kOff, "s1 dof_mode");
+  Expect(l1.bloom_mode == acfa_launcher::BloomMode::kOgPlus, "s1 bloom_mode");
   Expect(l1.aa_mode == acfa_launcher::AaMode::kSmaa, "s1 aa");
   Expect(l1.aniso_mode == acfa_launcher::AnisoMode::k8x, "s1 aniso");
   Expect(l1.shadow_resolution == acfa_launcher::ShadowResolution::k2x3840, "s1 shadow res");
@@ -312,17 +328,62 @@ void TestConfigRoundTripAndPreservation(const std::filesystem::path& temp_dir) {
   Expect(ini2.find("smaa_enabled=0") != std::string::npos, "s2 smaa_enabled=0");
   Expect(ini2.find("shadow_resolution_scale=1") != std::string::npos, "s2 shadow_resolution_scale=1");
   Expect(ini2.find("shadow_pcf_sync_grid=0") != std::string::npos, "s2 shadow_pcf_sync_grid=0");
-  Expect(ini2.find("shadow_override_enabled=1") != std::string::npos, "s2 shadow_override_enabled=1 preserved");
+  Expect(ini2.find("shadow_override_enabled=0") != std::string::npos, "s2 shadow_override_enabled=0 for Original");
   Expect(ini2.find("shadow_cascade_scale=1.750000") != std::string::npos, "s2 shadow_cascade_scale=1.750000 preserved");
-  Expect(ini2.find("shadow_filter_mode=1") != std::string::npos, "s2 shadow_filter_mode=1");
+  Expect(ini2.find("shadow_filter_mode=0") != std::string::npos, "s2 shadow_filter_mode=0 for Original");
   Expect(ini2.find("shadow_pcss_enabled=0") != std::string::npos, "s2 shadow_pcss_enabled=0");
   Expect(ini2.find("volfog_enabled=0") != std::string::npos, "s2 volfog_enabled=0");
   Expect(ini2.find("added_dynamic_pointlights=1") != std::string::npos, "s2 added_dynamic_pointlights=1");
   Expect(ini2.find("disable_dof=0") != std::string::npos, "s2 disable_dof=0");
   Expect(ini2.find("ggx_enabled=1") != std::string::npos, "s2 ggx_enabled=1");
 
+  // Case 2b: Full RT suite (RTAO + RTGI + RT Shadows + RT Reflections + OG+ DoF + RUBICON-SR AA)
+  {
+    acfa_launcher::LauncherSettings srt = s2;
+    srt.ao_mode = acfa_launcher::AoMode::kRtao;
+    srt.gi_mode = acfa_launcher::GiMode::kRtgi;
+    srt.shadow_mode = acfa_launcher::ShadowMode::kRtShadows;
+    srt.reflection_mode = acfa_launcher::ReflectionMode::kRtReflections;
+    srt.dof_mode = acfa_launcher::DofMode::kOgPlus;
+    srt.bloom_mode = acfa_launcher::BloomMode::kOgPlus;
+    srt.upscaler_backend = acfa_launcher::UpscalerBackend::kOff;
+    srt.aa_mode = acfa_launcher::AaMode::kRubiconSr;
+    srt.upscaler_mode = acfa_launcher::UpscalerMode::kNativeRes;
+    Expect(acfa_launcher::SaveSettings(srt, acfa_toml, f6_ini).ok, "SaveSettings RT suite ok");
+    const auto lrt = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(lrt.ao_mode == acfa_launcher::AoMode::kRtao, "RT suite RTAO round-trip");
+    Expect(lrt.gi_mode == acfa_launcher::GiMode::kRtgi, "RT suite RTGI round-trip");
+    Expect(lrt.shadow_mode == acfa_launcher::ShadowMode::kRtShadows, "RT suite RT Shadows round-trip");
+    Expect(lrt.reflection_mode == acfa_launcher::ReflectionMode::kRtReflections, "RT suite RTR round-trip");
+    Expect(lrt.dof_mode == acfa_launcher::DofMode::kOgPlus, "RT suite OG+ DoF round-trip");
+    Expect(lrt.bloom_mode == acfa_launcher::BloomMode::kOgPlus, "RT suite OG+ Bloom round-trip");
+    Expect(lrt.upscaler_backend == acfa_launcher::UpscalerBackend::kRubiconSr, "RUBICON-SR AA -> backend=1");
+    Expect(lrt.aa_mode == acfa_launcher::AaMode::kRubiconSr, "RUBICON-SR AA reload");
+    const std::string ini_rt = ReadAllText(f6_ini);
+    Expect(ini_rt.find("ao_backend_mode=1") != std::string::npos, "RTAO writes ao_backend_mode=1");
+    Expect(ini_rt.find("gi_backend_mode=1") != std::string::npos, "RTGI writes gi_backend_mode=1");
+    Expect(ini_rt.find("shadow_backend_mode=2") != std::string::npos, "RT Shadows writes shadow_backend_mode=2");
+    Expect(ini_rt.find("refl_backend_mode=2") != std::string::npos, "RTR writes refl_backend_mode=2");
+    Expect(ini_rt.find("dof_mode=2") != std::string::npos, "OG+ DoF writes dof_mode=2");
+    Expect(ini_rt.find("bloom_mode=2") != std::string::npos, "OG+ Bloom writes bloom_mode=2");
+    Expect(ini_rt.find("planar_reflect_all_mappieces=1") != std::string::npos, "RTR enables planar_reflect_all_mappieces");
+
+    // Original planar reflections disables planar_reflect_all_mappieces & half-res
+    srt.reflection_mode = acfa_launcher::ReflectionMode::kOriginalPlanar;
+    srt.gi_mode = acfa_launcher::GiMode::kOriginal;
+    Expect(acfa_launcher::SaveSettings(srt, acfa_toml, f6_ini).ok, "SaveSettings Original Refl+GI ok");
+    const auto lorig = acfa_launcher::LoadSettings(acfa_toml, f6_ini);
+    Expect(lorig.reflection_mode == acfa_launcher::ReflectionMode::kOriginalPlanar, "Original Planar Refl round-trip");
+    Expect(lorig.gi_mode == acfa_launcher::GiMode::kOriginal, "Original No GI round-trip");
+    const std::string ini_orig = ReadAllText(f6_ini);
+    Expect(ini_orig.find("planar_reflect_all_mappieces=0") != std::string::npos, "Original Refl disables planar_reflect_all_mappieces");
+    Expect(ini_orig.find("gi_enabled=0") != std::string::npos, "Original GI writes gi_enabled=0");
+  }
+
   // Case 3: MSAA Original + unrelated keys still preserved
   acfa_launcher::LauncherSettings s3 = s2;
+  s3.shadow_mode = acfa_launcher::ShadowMode::kEnhanced2x;
+  s3.shadow_resolution = acfa_launcher::ShadowResolution::k2x3840;
   s3.aa_mode = acfa_launcher::AaMode::kMsaaOriginal;
   Expect(acfa_launcher::SaveSettings(s3, acfa_toml, f6_ini).ok,
          "SaveSettings s3 failed");

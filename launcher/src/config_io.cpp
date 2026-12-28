@@ -908,22 +908,131 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
   // 2. Read acfa_f6_settings.ini (flat key=value across all sections).
   const IniMap ini = ParseIniFlat(f6_settings_ini_path);
 
-  if (const auto it = ini.find("gtao_enabled"); it != ini.end()) {
-    if (const auto b = ParseBool(it->second)) {
-      settings.ao_mode = *b ? AoMode::kBitmaskGtao : AoMode::kOriginal;
+  // AO: Original (No AO), GTAO, RTAO
+  {
+    bool gtao_en = true;
+    int ao_backend = 0;
+    if (const auto it = ini.find("gtao_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        gtao_en = *b;
+      }
+    }
+    if (const auto it = ini.find("ao_backend_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        ao_backend = std::clamp(*v, 0, 1);
+      }
+    }
+    if (!gtao_en) {
+      settings.ao_mode = AoMode::kOriginal;
+    } else if (ao_backend == 1) {
+      settings.ao_mode = AoMode::kRtao;
+    } else {
+      settings.ao_mode = AoMode::kBitmaskGtao;
     }
   }
 
-  if (const auto it = ini.find("shadow_filter_mode"); it != ini.end()) {
-    if (const auto v = ParseInt(it->second)) {
-      settings.nvidia_pcss = (*v == 2);
+  // GI: Original (No GI), RUBICON-GI, RTGI
+  {
+    bool gi_en = true;
+    int gi_backend = 0;
+    if (const auto it = ini.find("gi_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        gi_en = *b;
+      }
     }
-  } else if (const auto it = ini.find("shadow_pcss_enabled"); it != ini.end()) {
-    if (const auto b = ParseBool(it->second)) {
-      settings.nvidia_pcss = *b;
+    if (const auto it = ini.find("gi_backend_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        gi_backend = std::clamp(*v, 0, 1);
+      }
+    }
+    if (!gi_en) {
+      settings.gi_mode = GiMode::kOriginal;
+    } else if (gi_backend == 1) {
+      settings.gi_mode = GiMode::kRtgi;
+    } else {
+      settings.gi_mode = GiMode::kRubiconGi;
     }
   }
 
+  // Shadows: Original, 2x Res + Better Filtering, NVIDIA PCSS, RT Shadows
+  {
+    int shadow_backend = 0;
+    int shadow_res_scale = 2;
+    int shadow_filter = 1;
+    bool shadow_override = true;
+    bool has_filter = false;
+    bool pcss_legacy = false;
+    if (const auto it = ini.find("shadow_backend_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        shadow_backend = std::clamp(*v, 0, 2);
+      }
+    }
+    if (const auto it = ini.find("shadow_override_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        shadow_override = *b;
+      }
+    }
+    if (const auto it = ini.find("shadow_resolution_scale"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        shadow_res_scale = (*v >= 2) ? 2 : 1;
+      }
+    }
+    if (const auto it = ini.find("shadow_filter_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        shadow_filter = std::clamp(*v, 0, 2);
+        has_filter = true;
+      }
+    }
+    if (const auto it = ini.find("shadow_pcss_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        pcss_legacy = *b;
+      }
+    }
+    const bool is_pcss = has_filter ? (shadow_filter == 2) : pcss_legacy;
+    if (shadow_backend == 2) {
+      settings.shadow_mode = ShadowMode::kRtShadows;
+      settings.shadow_resolution = ShadowResolution::k2x3840;
+      settings.nvidia_pcss = false;
+    } else if (is_pcss) {
+      settings.shadow_mode = ShadowMode::kNvidiaPcss;
+      settings.shadow_resolution = ShadowResolution::k2x3840;
+      settings.nvidia_pcss = true;
+    } else if (!shadow_override || shadow_res_scale <= 1 || (has_filter && shadow_filter == 0)) {
+      settings.shadow_mode = ShadowMode::kOriginal;
+      settings.shadow_resolution = ShadowResolution::kOriginal1920;
+      settings.nvidia_pcss = false;
+    } else {
+      settings.shadow_mode = ShadowMode::kEnhanced2x;
+      settings.shadow_resolution = ShadowResolution::k2x3840;
+      settings.nvidia_pcss = false;
+    }
+  }
+
+  // Reflections: Original (Planar Only), SSR, RT Reflections
+  {
+    int refl_backend = 1;
+    if (const auto it = ini.find("refl_backend_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        refl_backend = std::clamp(*v, 0, 2);
+      }
+    }
+    if (refl_backend == 2) {
+      settings.reflection_mode = ReflectionMode::kRtReflections;
+    } else if (refl_backend == 0) {
+      settings.reflection_mode = ReflectionMode::kOriginalPlanar;
+    } else {
+      settings.reflection_mode = ReflectionMode::kSsr;
+    }
+    settings.improved_planar_reflections =
+        (settings.reflection_mode != ReflectionMode::kOriginalPlanar);
+    if (const auto it = ini.find("planar_reflection_half_res"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        settings.improved_planar_reflections = *b;
+      }
+    }
+  }
+
+  // Volumetric Fog (OFF by default)
   if (const auto it = ini.find("volfog_enabled"); it != ini.end()) {
     if (const auto b = ParseBool(it->second)) {
       settings.volumetric_fog = *b;
@@ -935,23 +1044,37 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
       settings.added_dynamic_pointlights = *b;
     }
   }
-  if (const auto it = ini.find("planar_reflection_half_res"); it != ini.end()) {
-    if (const auto b = ParseBool(it->second)) {
-      settings.improved_planar_reflections = *b;
+
+  // Depth of Field: Original, OG+, Off
+  {
+    bool disable_dof = false;
+    int dof_m = 0;
+    if (const auto it = ini.find("disable_dof"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        disable_dof = *b;
+      }
+    }
+    if (const auto it = ini.find("dof_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        dof_m = std::clamp(*v, 0, 2);
+      }
+    }
+    if (disable_dof) {
+      settings.dof_mode = DofMode::kOff;
+      settings.depth_of_field = false;
+    } else if (dof_m == 2) {
+      settings.dof_mode = DofMode::kOgPlus;
+      settings.depth_of_field = true;
+    } else {
+      settings.dof_mode = DofMode::kOriginal;
+      settings.depth_of_field = true;
     }
   }
 
-  if (const auto it = ini.find("shadow_resolution_scale"); it != ini.end()) {
+  // Bloom: Original, OG+
+  if (const auto it = ini.find("bloom_mode"); it != ini.end()) {
     if (const auto v = ParseInt(it->second)) {
-      settings.shadow_resolution =
-          (*v >= 2) ? ShadowResolution::k2x3840
-                    : ShadowResolution::kOriginal1920;
-    }
-  }
-
-  if (const auto it = ini.find("disable_dof"); it != ini.end()) {
-    if (const auto b = ParseBool(it->second)) {
-      settings.depth_of_field = !(*b);
+      settings.bloom_mode = (*v == 2) ? BloomMode::kOgPlus : BloomMode::kOriginal;
     }
   }
 
@@ -1042,7 +1165,7 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
   int saved_launcher_aa = -1;
   if (const auto it = ini.find("launcher_aa_mode"); it != ini.end()) {
     if (const auto v = ParseInt(it->second)) {
-      if (*v >= 0 && *v <= static_cast<int>(AaMode::kSsaaAuto)) {
+      if (*v >= 0 && *v <= static_cast<int>(AaMode::kRubiconSr)) {
         saved_launcher_aa = *v;
       }
     }
@@ -1060,7 +1183,9 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
       upscaler_base_res >= 0) {
     settings.resolution_scale = static_cast<ResolutionScale>(upscaler_base_res);
   }
-  if (ssaa_mode >= 1 && ssaa_mode <= 4) {
+  if (settings.upscaler_backend == UpscalerBackend::kRubiconSr) {
+    settings.aa_mode = AaMode::kRubiconSr;
+  } else if (ssaa_mode >= 1 && ssaa_mode <= 4) {
     settings.aa_mode = SsaaModeIntToAaMode(ssaa_mode);
     if (settings.upscaler_backend == UpscalerBackend::kOff && ssaa_base_res >= 0) {
       settings.resolution_scale = static_cast<ResolutionScale>(ssaa_base_res);
@@ -1087,10 +1212,15 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   bool toml_exists = false;
   auto toml_lines = ReadFileLines(acfa_toml_path, &toml_exists);
 
-  const bool upscaler_active = (settings.upscaler_backend != UpscalerBackend::kOff);
+  const UpscalerBackend eff_upscaler =
+      (settings.upscaler_backend == UpscalerBackend::kOff &&
+       settings.aa_mode == AaMode::kRubiconSr)
+          ? UpscalerBackend::kRubiconSr
+          : settings.upscaler_backend;
+  const bool upscaler_active = (eff_upscaler != UpscalerBackend::kOff);
   const EffectiveResolution eff = ComputeEffectiveResolution(
       settings.resolution_scale, settings.aa_mode, settings.ssaa_auto_resolved_step,
-      settings.upscaler_backend, settings.upscaler_mode);
+      eff_upscaler, settings.upscaler_mode);
   const int res_x_num = eff.x_num;
   const int res_x_denom = eff.x_denom;
   const int res_y_num = eff.y_num;
@@ -1120,7 +1250,7 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
           {"anisotropic_override", std::to_string(aniso_int)},
       },
   });
-  // Temporal upscalers (DLSS / RUBICON-SR) replace standard AA: disable MSAA & swap FXAA.
+  // Temporal upscalers (DLSS / FSR / XeSS / RUBICON-SR) replace standard AA: disable MSAA & swap FXAA.
   const bool disable_msaa = upscaler_active || (settings.aa_mode != AaMode::kMsaaOriginal);
   const std::string swap_post_effect_str =
       upscaler_active ? "none" : AaModeToSwapPostEffect(settings.aa_mode);
@@ -1158,10 +1288,46 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
     ini_lines.push_back("# Managed by acfa_launcher.exe and F6 overlay.");
   }
 
-  const bool is_2x_shadow =
-      settings.shadow_resolution == ShadowResolution::k2x3840;
-  const int shadow_res_scale = is_2x_shadow ? 2 : 1;
-  const int shadow_pcf_sync = is_2x_shadow ? 1 : 0;
+  // Resolve effective ShadowMode (preserving legacy nvidia_pcss / shadow_resolution callers).
+  ShadowMode eff_shadow = settings.shadow_mode;
+  if (eff_shadow == ShadowMode::kEnhanced2x) {
+    if (settings.nvidia_pcss) {
+      eff_shadow = ShadowMode::kNvidiaPcss;
+    } else if (settings.shadow_resolution == ShadowResolution::kOriginal1920) {
+      eff_shadow = ShadowMode::kOriginal;
+    }
+  }
+  const int shadow_backend = (eff_shadow == ShadowMode::kRtShadows) ? 2 : 0;
+  const int shadow_override = (eff_shadow == ShadowMode::kOriginal) ? 0 : 1;
+  const int shadow_res_scale = (eff_shadow == ShadowMode::kOriginal) ? 1 : 2;
+  const int shadow_pcf_sync = (eff_shadow == ShadowMode::kOriginal) ? 0 : 1;
+  const int shadow_filter_mode =
+      (eff_shadow == ShadowMode::kOriginal)
+          ? 0
+          : ((eff_shadow == ShadowMode::kNvidiaPcss) ? 2 : 1);
+  const int shadow_pcss = (eff_shadow == ShadowMode::kNvidiaPcss) ? 1 : 0;
+
+  // Resolve effective DofMode (preserving legacy depth_of_field callers).
+  DofMode eff_dof = settings.dof_mode;
+  if (eff_dof == DofMode::kOriginal && !settings.depth_of_field) {
+    eff_dof = DofMode::kOff;
+  }
+  const int disable_dof = (eff_dof == DofMode::kOff) ? 1 : 0;
+  const int dof_mode_int = (eff_dof == DofMode::kOgPlus) ? 2 : 0;
+  const int bloom_mode_int = (settings.bloom_mode == BloomMode::kOgPlus) ? 2 : 0;
+
+  const int gtao_enabled = (settings.ao_mode != AoMode::kOriginal) ? 1 : 0;
+  const int ao_backend_mode = (settings.ao_mode == AoMode::kRtao) ? 1 : 0;
+
+  const int gi_enabled = (settings.gi_mode != GiMode::kOriginal) ? 1 : 0;
+  const int gi_backend_mode = (settings.gi_mode == GiMode::kRtgi) ? 1 : 0;
+
+  const int refl_backend_mode =
+      (settings.reflection_mode == ReflectionMode::kRtReflections)
+          ? 2
+          : ((settings.reflection_mode == ReflectionMode::kSsr) ? 1 : 0);
+  const int planar_enhanced =
+      (settings.reflection_mode != ReflectionMode::kOriginalPlanar) ? 1 : 0;
 
   std::vector<std::pair<std::string, std::string>> ssaa_entries = {
       {"ssaa_mode", upscaler_active ? "0" : std::to_string(AaModeToSsaaModeInt(settings.aa_mode))},
@@ -1171,45 +1337,54 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
     ssaa_entries.emplace_back("ssaa_filter", "1");
   }
 
-  const IniMap existing_ini = ParseIniFlat(f6_settings_ini_path);
-  int existing_filter_mode = 1;
-  if (const auto it = existing_ini.find("shadow_filter_mode"); it != existing_ini.end()) {
-    if (const auto v = ParseInt(it->second)) {
-      existing_filter_mode = *v;
-    }
-  }
-  const int shadow_filter_mode =
-      settings.nvidia_pcss ? 2 : (existing_filter_mode == 0 ? 0 : 1);
-
   const int upscaler_target_w = upscaler_active ? eff.target_width : 0;
   const int upscaler_target_h = upscaler_active ? eff.target_height : 0;
-  const int rubicon_enabled =
-      (settings.upscaler_backend == UpscalerBackend::kRubiconSr) ? 1 : 0;
+  const int rubicon_enabled = (eff_upscaler == UpscalerBackend::kRubiconSr) ? 1 : 0;
   const int rubicon_sr_mode =
-      (settings.upscaler_backend == UpscalerBackend::kRubiconSr &&
+      (eff_upscaler == UpscalerBackend::kRubiconSr &&
        settings.upscaler_mode == UpscalerMode::kNativeRes)
           ? 1
           : 0;
 
   std::vector<SectionUpdate> ini_updates = {
       {"gtao",
-       {{"gtao_enabled",
-         settings.ao_mode == AoMode::kBitmaskGtao ? "1" : "0"}}},
+       {
+           {"gtao_enabled", std::to_string(gtao_enabled)},
+           {"ao_backend_mode", std::to_string(ao_backend_mode)},
+       }},
+      {"gi",
+       {
+           {"gi_enabled", std::to_string(gi_enabled)},
+           {"gi_backend_mode", std::to_string(gi_backend_mode)},
+       }},
+      {"reflections",
+       {
+           {"refl_backend_mode", std::to_string(refl_backend_mode)},
+       }},
       {"shadows",
        {
+           {"shadow_backend_mode", std::to_string(shadow_backend)},
+           {"shadow_override_enabled", std::to_string(shadow_override)},
            {"shadow_resolution_scale", std::to_string(shadow_res_scale)},
            {"shadow_pcf_sync_grid", std::to_string(shadow_pcf_sync)},
            {"shadow_filter_mode", std::to_string(shadow_filter_mode)},
-           {"shadow_pcss_enabled", settings.nvidia_pcss ? "1" : "0"},
+           {"shadow_pcss_enabled", std::to_string(shadow_pcss)},
        }},
       {"volumetric_fog",
        {{"volfog_enabled", settings.volumetric_fog ? "1" : "0"}}},
       {"point_lights",
        {{"added_dynamic_pointlights", settings.added_dynamic_pointlights ? "1" : "0"}}},
       {"debug",
-       {{"planar_reflection_half_res", settings.improved_planar_reflections ? "1" : "0"}}},
+       {
+           {"planar_reflection_half_res", std::to_string(planar_enhanced)},
+           {"planar_reflect_all_mappieces", std::to_string(planar_enhanced)},
+       }},
       {"motion_blur",
-       {{"disable_dof", settings.depth_of_field ? "0" : "1"}}},
+       {{"disable_dof", std::to_string(disable_dof)}}},
+      {"dof",
+       {{"dof_mode", std::to_string(dof_mode_int)}}},
+      {"bloom",
+       {{"bloom_mode", std::to_string(bloom_mode_int)}}},
       {"ssaa", std::move(ssaa_entries)},
       {"smaa",
        {{"smaa_enabled",
@@ -1220,7 +1395,7 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        {{"rubicon_sr_mode", std::to_string(rubicon_sr_mode)}}},
       {"upscaling",
        {
-           {"upscaler_backend", std::to_string(static_cast<int>(settings.upscaler_backend))},
+           {"upscaler_backend", std::to_string(static_cast<int>(eff_upscaler))},
            {"upscaler_mode", std::to_string(static_cast<int>(settings.upscaler_mode))},
            {"upscaler_base_res", std::to_string(static_cast<int>(settings.resolution_scale))},
            {"upscaler_target_w", std::to_string(upscaler_target_w)},

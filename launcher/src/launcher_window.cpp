@@ -29,9 +29,9 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"AcfaPcPortLauncherWindow";
 constexpr wchar_t kWindowTitle[] = L"AC: For Answer PC Remaster Launcher";
 
-// Taller than 16:10 to cleanly fit Upscaling, Mode, Low Latency, and Shader Cache rows.
+// Sized to cleanly fit all 13 Graphics & Display rows, checkboxes, and Shader Cache card.
 constexpr int kClientLogicalW = 920;
-constexpr int kClientLogicalH = 678;
+constexpr int kClientLogicalH = 726;
 
 constexpr UINT kMsgExtractProgress = WM_APP + 1;
 constexpr UINT kMsgExtractComplete = WM_APP + 2;
@@ -45,27 +45,28 @@ constexpr DWORD kDwmwaUseImmersiveDarkModeFallback = 19;
 constexpr UINT_PTR kButtonSubclassId = 1;
 constexpr UINT_PTR kLowLatencyListSubclassId = 2;
 
-// Control IDs
+// Control IDs (strictly unique across all controls)
 enum ControlId : WORD {
   kIdEditGamePath = 1001,
   kIdBtnBrowseIso = 1002,
   kIdBtnBrowseFolder = 1003,
   kIdBtnExtract = 1004,
   kIdComboResolution = 1101,
-  kIdComboUpscaling = 1111,
-  kIdComboUpscalingMode = 1112,
-  kIdComboAa = 1102,
-  kIdComboAo = 1103,
-  kIdComboShading = 1104,
-  kIdComboShadowRes = 1105,
-  kIdComboDof = 1106,
-  kIdComboAniso = 1107,
+  kIdComboUpscaling = 1102,
+  kIdComboUpscalingMode = 1103,
+  kIdComboAa = 1104,
+  kIdComboAo = 1105,
+  kIdComboGi = 1106,
+  kIdComboShadows = 1107,
+  kIdComboReflections = 1108,
+  kIdComboDof = 1109,
+  kIdComboBloom = 1110,
+  kIdComboShading = 1111,
+  kIdComboAniso = 1112,
   kIdComboLowLatency = 1113,
-  kIdCheckVsync = 1108,
-  kIdCheckPcss = 1109,
-  kIdCheckVolfog = 1110,
-  kIdCheckAddedPointlights = 1111,
-  kIdCheckImprovedPlanarRefl = 1112,
+  kIdCheckVsync = 1120,
+  kIdCheckVolfog = 1121,
+  kIdCheckAddedPointlights = 1122,
   kIdBtnSave = 1201,
   kIdBtnPlay = 1202,
   kIdBtnUpdate = 1203,
@@ -120,7 +121,7 @@ constexpr int kCreditsW = 398;
 constexpr int kCreditsH = 135;
 
 constexpr int kFooterPillX = 16;
-constexpr int kFooterPillY = 622;
+constexpr int kFooterPillY = 670;
 constexpr int kFooterPillW = 398;
 constexpr int kFooterPillH = 44;
 
@@ -136,21 +137,21 @@ constexpr int kCard1Y = 12;
 constexpr int kCard1H = 136;
 
 constexpr int kCard2Y = 156;
-constexpr int kCard2H = 344;
+constexpr int kCard2H = 392;
 
-constexpr int kShaderCardY = 508;
+constexpr int kShaderCardY = 556;
 constexpr int kShaderCardH = 46;
 
-constexpr int kActionRowY = 576;
+constexpr int kActionRowY = 624;
 constexpr int kActionRowH = 38;
 
 constexpr int kUpdateBannerX = 420;
-constexpr int kUpdateBannerY = 558;
+constexpr int kUpdateBannerY = 606;
 constexpr int kUpdateBannerW = 154;
 constexpr int kUpdateBannerH = 16;
 
-constexpr int kGraphicsRowY0 = 186;
-constexpr int kGraphicsRowStep = 27;
+constexpr int kGraphicsRowY0 = 184;
+constexpr int kGraphicsRowStep = 25;
 
 std::wstring Utf8ToWide(const std::string& utf8) {
   if (utf8.empty()) {
@@ -710,11 +711,11 @@ void LauncherWindow::CreateCompositedBackground() {
     }
   }
 
-  // Soft subtle scrim ONLY behind the right control area (y <= 498),
+  // Soft subtle scrim ONLY behind the right control area (y <= 548),
   // keeping the left visual area and bottom-right corner clean and balanced.
   const Gdiplus::REAL scrim_x = static_cast<Gdiplus::REAL>(Scale(390));
   const Gdiplus::REAL scrim_w = static_cast<Gdiplus::REAL>(w) - scrim_x;
-  const Gdiplus::REAL scrim_h = static_cast<Gdiplus::REAL>(Scale(498));
+  const Gdiplus::REAL scrim_h = static_cast<Gdiplus::REAL>(Scale(548));
   Gdiplus::LinearGradientBrush right_scrim(
       Gdiplus::PointF(scrim_x, 0.0f), Gdiplus::PointF(static_cast<Gdiplus::REAL>(w), 0.0f),
       Gdiplus::Color(0, 8, 11, 16), Gdiplus::Color(92, 8, 11, 16));
@@ -815,9 +816,9 @@ void LauncherWindow::CreateCompositedBackground() {
   {
     Gdiplus::Pen div_pen(Gdiplus::Color(135, 62, 74, 92), 1.0f);
     g.DrawLine(&div_pen, static_cast<Gdiplus::REAL>(Scale(442)),
-               static_cast<Gdiplus::REAL>(Scale(454)),
+               static_cast<Gdiplus::REAL>(Scale(514)),
                static_cast<Gdiplus::REAL>(Scale(888)),
-               static_cast<Gdiplus::REAL>(Scale(454)));
+               static_cast<Gdiplus::REAL>(Scale(514)));
   }
 
   // Static crisp GDI text painted onto the cached background.
@@ -896,15 +897,18 @@ void LauncherWindow::CreateCompositedBackground() {
       L"Upscaling Mode",
       L"Anti-Aliasing",
       L"Ambient Occlusion",
-      L"Shading Model",
-      L"Shadow Resolution",
+      L"Global Illumination",
+      L"Shadows",
+      L"Reflections",
       L"Depth of Field",
+      L"Bloom",
+      L"Shading Model",
       L"Anisotropic Filtering",
       L"Low Latency (Reflex/Anti-Lag/XeLL)",
   };
   SelectObject(composited_bg_dc_, font_body_);
   SetTextColor(composited_bg_dc_, kColorText);
-  for (int i = 0; i < 10; ++i) {
+  for (int i = 0; i < 13; ++i) {
     RECT lbl_rc = ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 188, 22);
     DrawTextW(composited_bg_dc_, row_labels[i], -1, &lbl_rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -1327,7 +1331,6 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_upscaling_, L"NVIDIA DLSS");
   AddComboItem(combo_upscaling_, L"AMD FSR (4 / 3.1)");
   AddComboItem(combo_upscaling_, L"Intel XeSS");
-  AddComboItem(combo_upscaling_, L"RUBICON-SR");
 
   combo_upscaling_mode_ = make_combo(kIdComboUpscalingMode, 632, kGraphicsRowY0 + (kGraphicsRowStep * 2), 256, 180);
   AddComboItem(combo_upscaling_mode_, L"Performance");
@@ -1335,32 +1338,46 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_upscaling_mode_, L"Quality");
   AddComboItem(combo_upscaling_mode_, L"Native Res (DLAA)");
 
-  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 3), 256, 220);
-  AddComboItem(combo_aa_, L"Original (2x MSAA)");
+  combo_aa_ = make_combo(kIdComboAa, 632, kGraphicsRowY0 + (kGraphicsRowStep * 3), 256, 180);
+  AddComboItem(combo_aa_, L"Original MSAA");
   AddComboItem(combo_aa_, L"FXAA");
-  AddComboItem(combo_aa_, L"SMAA");
-  AddComboItem(combo_aa_, L"SSAA (1.25x)");
-  AddComboItem(combo_aa_, L"SSAA (1.5x)");
-  AddComboItem(combo_aa_, L"SSAA (2x)");
-  AddComboItem(combo_aa_, L"SSAA (Auto)");
+  AddComboItem(combo_aa_, L"RUBICON-SR");
 
   combo_ao_ = make_combo(kIdComboAo, 632, kGraphicsRowY0 + (kGraphicsRowStep * 4), 256, 160);
-  AddComboItem(combo_ao_, L"Original");
-  AddComboItem(combo_ao_, L"Bitmask GTAO");
+  AddComboItem(combo_ao_, L"Original (No AO)");
+  AddComboItem(combo_ao_, L"GTAO");
+  AddComboItem(combo_ao_, L"RTAO");
 
-  combo_shading_ = make_combo(kIdComboShading, 632, kGraphicsRowY0 + (kGraphicsRowStep * 5), 256, 160);
+  combo_gi_ = make_combo(kIdComboGi, 632, kGraphicsRowY0 + (kGraphicsRowStep * 5), 256, 160);
+  AddComboItem(combo_gi_, L"Original (No GI)");
+  AddComboItem(combo_gi_, L"RUBICON-GI");
+  AddComboItem(combo_gi_, L"RTGI");
+
+  combo_shadows_ = make_combo(kIdComboShadows, 632, kGraphicsRowY0 + (kGraphicsRowStep * 6), 256, 180);
+  AddComboItem(combo_shadows_, L"Original");
+  AddComboItem(combo_shadows_, L"2x Res Shadows + Better Filtering");
+  AddComboItem(combo_shadows_, L"NVIDIA PCSS");
+  AddComboItem(combo_shadows_, L"RT Shadows");
+
+  combo_reflections_ = make_combo(kIdComboReflections, 632, kGraphicsRowY0 + (kGraphicsRowStep * 7), 256, 160);
+  AddComboItem(combo_reflections_, L"Original (Planar Only)");
+  AddComboItem(combo_reflections_, L"SSR");
+  AddComboItem(combo_reflections_, L"RT Reflections");
+
+  combo_dof_ = make_combo(kIdComboDof, 632, kGraphicsRowY0 + (kGraphicsRowStep * 8), 256, 160);
+  AddComboItem(combo_dof_, L"Original");
+  AddComboItem(combo_dof_, L"OG+");
+  AddComboItem(combo_dof_, L"Off");
+
+  combo_bloom_ = make_combo(kIdComboBloom, 632, kGraphicsRowY0 + (kGraphicsRowStep * 9), 256, 160);
+  AddComboItem(combo_bloom_, L"Original");
+  AddComboItem(combo_bloom_, L"OG+");
+
+  combo_shading_ = make_combo(kIdComboShading, 632, kGraphicsRowY0 + (kGraphicsRowStep * 10), 256, 160);
   AddComboItem(combo_shading_, L"Original (Unnormalized Phong)");
   AddComboItem(combo_shading_, L"GGX Diffuse/Specular");
 
-  combo_shadow_res_ = make_combo(kIdComboShadowRes, 632, kGraphicsRowY0 + (kGraphicsRowStep * 6), 256, 160);
-  AddComboItem(combo_shadow_res_, L"Original (1920x1920)");
-  AddComboItem(combo_shadow_res_, L"2x (3840x3840)");
-
-  combo_dof_ = make_combo(kIdComboDof, 632, kGraphicsRowY0 + (kGraphicsRowStep * 7), 256, 160);
-  AddComboItem(combo_dof_, L"On");
-  AddComboItem(combo_dof_, L"Off");
-
-  combo_aniso_ = make_combo(kIdComboAniso, 632, kGraphicsRowY0 + (kGraphicsRowStep * 8), 256, 160);
+  combo_aniso_ = make_combo(kIdComboAniso, 632, kGraphicsRowY0 + (kGraphicsRowStep * 11), 256, 160);
   AddComboItem(combo_aniso_, L"Off");
   AddComboItem(combo_aniso_, L"4x");
   AddComboItem(combo_aniso_, L"8x");
@@ -1370,7 +1387,7 @@ void LauncherWindow::BuildControls() {
       0, L"COMBOBOX", L"",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
           CBS_HASSTRINGS,
-      Scale(632), Scale(kGraphicsRowY0 + (kGraphicsRowStep * 9)), Scale(256), Scale(200), hwnd_,
+      Scale(632), Scale(kGraphicsRowY0 + (kGraphicsRowStep * 12)), Scale(256), Scale(200), hwnd_,
       reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdComboLowLatency)), instance_, nullptr);
   SendMessageW(combo_low_latency_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
   TrySetDarkTheme(combo_low_latency_, L"DarkMode_CFD");
@@ -1399,13 +1416,10 @@ void LauncherWindow::BuildControls() {
     }
   }
 
-  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 457, 68, 20);
-  check_pcss_ = make_check(kIdCheckPcss, L"NVIDIA PCSS Shadows", 516, 457, 160, 20);
-  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Experimental)", 682, 457, 208, 20);
+  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 521, 66, 20);
   check_added_pointlights_ =
-      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 442, 478, 220, 20);
-  check_improved_planar_refl_ =
-      make_check(kIdCheckImprovedPlanarRefl, L"Improved Planar Reflections", 682, 478, 208, 20);
+      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 514, 521, 184, 20);
+  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Exp.)", 704, 521, 184, 20);
 
   // --- Hover Tooltips for all Graphics Options ---
   tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -1428,93 +1442,100 @@ void LauncherWindow::BuildControls() {
         L"\u2022 1440p (2x): Sharp image with great performance (Recommended).\n"
         L"\u2022 2160p / 4K (3x): Ultra-crisp detail and edges; highest GPU load.";
     constexpr const wchar_t* kTipUpscaling =
-        L"Temporal upscaling & AI anti-aliasing (replaces standard Anti-Aliasing).\n"
-        L"\u2022 Off: Use the standard Anti-Aliasing dropdown below.\n"
-        L"\u2022 NVIDIA DLSS: AI Super Resolution & DLAA via NVIDIA Streamline (RTX GPUs; auto-falls back to RUBICON-SR on non-RTX GPUs).\n"
-        L"\u2022 AMD FSR (4 / 3.1): FidelityFX SDK 2.4 upscaling & Native AA (FSR 4 ML on RDNA 4; automatic FSR 3.1 on all other DX12 GPUs).\n"
-        L"\u2022 Intel XeSS: AI upscaling & Native AA (native XMX on Intel Arc; cross-vendor DP4a SM 6.4 on NVIDIA & AMD GPUs).\n"
-        L"\u2022 RUBICON-SR: Hardware-agnostic D3D12 temporal upscaler & native AA (works on all GPUs).";
+        L"AI / vendor temporal upscaling & anti-aliasing (greys out standard Anti-Aliasing).\n"
+        L"\u2022 Off: Use the Anti-Aliasing dropdown below (Original MSAA, FXAA, or RUBICON-SR).\n"
+        L"\u2022 NVIDIA DLSS: AI Super Resolution & DLAA via NVIDIA Streamline.\n"
+        L"\u2022 AMD FSR (4 / 3.1): FidelityFX SDK 2.4 upscaling & Native AA.\n"
+        L"\u2022 Intel XeSS: AI upscaling & Native AA (XMX on Intel Arc, DP4a cross-vendor).";
     constexpr const wchar_t* kTipUpscalingMode =
         L"Selects internal render resolution relative to your target Resolution above.\n"
         L"\u2022 Performance: ~50% internal scale for maximum FPS.\n"
         L"\u2022 Balanced: ~58-63% internal scale balancing speed and clarity.\n"
         L"\u2022 Quality: ~67-75% internal scale for near-native sharpness.\n"
-        L"\u2022 Native Res (DLAA / FSR Native AA / XeSS Native AA / RUBICON-AA): Full 100% native resolution with AI/temporal anti-aliasing.";
+        L"\u2022 Native Res: Full 100% native resolution with temporal / AI anti-aliasing.";
     constexpr const wchar_t* kTipAa =
-        L"Smooths jagged edges on mechs, geometry, and fine silhouettes (disabled when Upscaling is enabled).\n"
-        L"\u2022 Original (2x MSAA): Native Xbox 360 hardware AA with zero blur.\n"
-        L"\u2022 FXAA: Fast full-screen edge smoothing with slight softness.\n"
-        L"\u2022 SMAA: High-quality pre-HUD edge smoothing that keeps textures sharp.\n"
-        L"\u2022 SSAA (1.25x / 1.5x / 2x): True supersampling above base res with linear-light Lanczos2 downsampling.\n"
-        L"\u2022 SSAA (Auto): Uses saved F6 GPU headroom calibration, or your GPU VRAM tier as fallback.";
+        L"Smooths jagged edges on mechs, geometry, and fine silhouettes (greyed out when DLSS, FSR, or XeSS is selected).\n"
+        L"\u2022 Original MSAA: Native Xbox 360 2x hardware MSAA with zero blur.\n"
+        L"\u2022 FXAA: Fast full-screen edge smoothing.\n"
+        L"\u2022 RUBICON-SR: Hardware-agnostic D3D12 temporal AA & upscaler (works on all GPUs; configure scale in Upscaling Mode above).";
     constexpr const wchar_t* kTipAo =
         L"Adds realistic soft contact shading in crevices, joints, and corners.\n"
-        L"\u2022 Original: Vanilla Xbox 360 lighting with no extra AO pass.\n"
-        L"\u2022 Bitmask GTAO: Full-resolution ambient occlusion for richer depth and mech grounding.";
+        L"\u2022 Original (No AO): Vanilla Xbox 360 lighting with no extra AO pass.\n"
+        L"\u2022 GTAO: Enhanced screen-space Bitmask GTAO.\n"
+        L"\u2022 RTAO: Hardware DXR 1.1 Dual-Band Ray Traced Ambient Occlusion (falls back to GTAO on non-DXR GPUs).";
+    constexpr const wchar_t* kTipGi =
+        L"Adds indirect bounce lighting from sunlight, sky, and colored surfaces.\n"
+        L"\u2022 Original (No GI): Vanilla Xbox 360 ambient lighting.\n"
+        L"\u2022 RUBICON-GI: Fast cross-vendor SHaRC world hash-grid + near bounce GI (Recommended default).\n"
+        L"\u2022 RTGI: Hardware DXR 1.1 Screen-Probe L1-SH Ray Traced Global Illumination.";
+    constexpr const wchar_t* kTipShadows =
+        L"Controls sun shadow resolution, filtering, and raytracing.\n"
+        L"\u2022 Original: Authentic Xbox 360 1920x1920 CSM atlas & vanilla filtering.\n"
+        L"\u2022 2x Res Shadows + Better Filtering: 3840x3840 4x detail atlas with crisp HW 5x5 Tent PCF.\n"
+        L"\u2022 NVIDIA PCSS: 3840x3840 atlas with distance-softening Percentage-Closer Soft Shadows.\n"
+        L"\u2022 RT Shadows: Hardware DXR 1.1 Inline Ray Traced Shadows with dynamic actors.";
+    constexpr const wchar_t* kTipReflections =
+        L"Controls water planar reflections and solid-surface reflections.\n"
+        L"\u2022 Original (Planar Only): Vanilla Xbox 360 planar reflections only.\n"
+        L"\u2022 SSR: Upgraded half-res planar water + Stochastic Hi-Z Screen-Space Reflections on solid surfaces.\n"
+        L"\u2022 RT Reflections: Upgraded planar water + Hardware DXR 1.1 Inline Ray Traced Reflections.";
+    constexpr const wchar_t* kTipDof =
+        L"Cinematic camera focus blur and heat-haze mirage effect.\n"
+        L"\u2022 Original: Authentic Xbox 360 DoF.\n"
+        L"\u2022 OG+: High-resolution 2-pass bilateral Gaussian DoF with silhouette edge protection.\n"
+        L"\u2022 Off: Keeps distant horizons and targets razor-sharp.";
+    constexpr const wchar_t* kTipBloom =
+        L"Controls HDR glow around boosters, thrusters, explosions, and sunlit edges.\n"
+        L"\u2022 Original: Authentic Xbox 360 160x90 bloom.\n"
+        L"\u2022 OG+: High-resolution 13-tap Karis anti-flicker bloom preserving exact mission tints.";
     constexpr const wchar_t* kTipShading =
         L"Controls how light reflects off armor, mechs, and environments.\n"
         L"\u2022 Original (Unnormalized Phong): Classic Xbox 360 specular highlights.\n"
         L"\u2022 GGX Diffuse/Specular: Physically-based lighting with realistic metallic sheen and softer falloff.";
-    constexpr const wchar_t* kTipShadowRes =
-        L"Controls the sharpness of real-time sun shadow maps.\n"
-        L"\u2022 Original (1920x1920): Authentic Xbox 360 shadow atlas resolution.\n"
-        L"\u2022 2x (3840x3840): 4x more shadow detail for cleaner, less pixelated edges.";
-    constexpr const wchar_t* kTipDof =
-        L"Cinematic camera focus blur and heat-haze mirage effect.\n"
-        L"\u2022 On: Keeps the original Xbox 360 cinematic blur and mirage.\n"
-        L"\u2022 Off: Keeps distant horizons, Arms Forts, and targets razor-sharp.";
     constexpr const wchar_t* kTipAniso =
         L"Sharpens ground, road, and armor textures viewed at steep angles.\n"
-        L"\u2022 Off: Vanilla filtering (blurrier surfaces at a distance).\n"
+        L"\u2022 Off: Vanilla filtering.\n"
         L"\u2022 4x / 8x / 16x: Progressively crisper angled textures; 16x is virtually free on modern GPUs.";
     constexpr const wchar_t* kTipLowLatency =
         L"Reduces input-to-display latency by synchronizing CPU frame pacing with the GPU.\n"
-        L"\u2022 NVIDIA GPUs: Uses NVIDIA Reflex (On / On + Boost; Boost keeps GPU clocks high in CPU-bound scenes).\n"
-        L"\u2022 AMD GPUs (RDNA 1+, Adrenalin 24.7.1+): Uses AMD Radeon Anti-Lag 2 (press Alt+Shift+L in-game for Latency Monitor).\n"
-        L"\u2022 Intel GPUs (Arc / compatible Xe): Uses Intel Xe Low Latency (XeLL).";
+        L"\u2022 NVIDIA GPUs: NVIDIA Reflex (On / On + Boost).\n"
+        L"\u2022 AMD GPUs: AMD Radeon Anti-Lag 2.\n"
+        L"\u2022 Intel GPUs: Intel Xe Low Latency (XeLL).";
     constexpr const wchar_t* kTipVsync =
-        L"Syncs frame delivery to your monitor's refresh rate to prevent screen tearing. "
-        L"Turn off for slightly lower input latency.";
-    constexpr const wchar_t* kTipPcss =
-        L"Percentage-Closer Soft Shadows: softens shadow edges naturally with distance "
-        L"from the caster for realistic sunlight. Moderate GPU cost.";
+        L"Syncs frame delivery to your monitor's refresh rate to prevent screen tearing.";
     constexpr const wchar_t* kTipVolfog =
-        L"Experimental volumetric atmosphere with real-time sun light shafts and aerial depth. "
-        L"Higher GPU cost and still under active development.";
+        L"Experimental volumetric atmosphere with real-time sun light shafts (Off by default).";
     constexpr const wchar_t* kTipAddedPointlights =
-        L"Enables custom per-map Forward+ dynamic point lights (including volumetric fog glow) "
-        L"created and saved via the in-game F6 Mod Menu (config/pointlights/<map>.ini).";
-    constexpr const wchar_t* kTipImprovedPlanarRefl =
-        L"Upgrades AC:FA's native planar water reflection target from 512x288 to 640x360 "
-        L"(exact half internal resolution: 1280x720 @ 1440p, 1920x1080 @ 4K). Acts as the "
-        L"high-resolution baseline layer beneath Stochastic SSR and DXR RT Reflections.";
+        L"Enables custom per-map Forward+ dynamic point lights saved via the F6 Mod Menu.";
 
     AddControlTooltip(combo_resolution_, kTipResolution);
     AddControlTooltip(combo_upscaling_, kTipUpscaling);
     AddControlTooltip(combo_upscaling_mode_, kTipUpscalingMode);
     AddControlTooltip(combo_aa_, kTipAa);
     AddControlTooltip(combo_ao_, kTipAo);
-    AddControlTooltip(combo_shading_, kTipShading);
-    AddControlTooltip(combo_shadow_res_, kTipShadowRes);
+    AddControlTooltip(combo_gi_, kTipGi);
+    AddControlTooltip(combo_shadows_, kTipShadows);
+    AddControlTooltip(combo_reflections_, kTipReflections);
     AddControlTooltip(combo_dof_, kTipDof);
+    AddControlTooltip(combo_bloom_, kTipBloom);
+    AddControlTooltip(combo_shading_, kTipShading);
     AddControlTooltip(combo_aniso_, kTipAniso);
     AddControlTooltip(combo_low_latency_, kTipLowLatency);
 
     const wchar_t* label_tips[] = {
-        kTipResolution, kTipUpscaling, kTipUpscalingMode, kTipAa,    kTipAo,
-        kTipShading,    kTipShadowRes, kTipDof,           kTipAniso, kTipLowLatency,
+        kTipResolution, kTipUpscaling,   kTipUpscalingMode, kTipAa,       kTipAo,
+        kTipGi,         kTipShadows,     kTipReflections,   kTipDof,      kTipBloom,
+        kTipShading,    kTipAniso,       kTipLowLatency,
     };
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < 13; ++i) {
       AddRectTooltip(static_cast<UINT_PTR>(2000 + i),
                      ScaleRect(442, kGraphicsRowY0 + (kGraphicsRowStep * i), 188, 22),
                      label_tips[i]);
     }
 
     AddControlTooltip(check_vsync_, kTipVsync);
-    AddControlTooltip(check_pcss_, kTipPcss);
     AddControlTooltip(check_volfog_, kTipVolfog);
     AddControlTooltip(check_added_pointlights_, kTipAddedPointlights);
-    AddControlTooltip(check_improved_planar_refl_, kTipImprovedPlanarRefl);
   }
 
   // --- Card 3: Shader Cache Button ---
@@ -1591,9 +1612,6 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
 
   int up_idx = 0;
   switch (settings.upscaler_backend) {
-    case UpscalerBackend::kOff:
-      up_idx = 0;
-      break;
     case UpscalerBackend::kDlss:
       up_idx = 1;
       break;
@@ -1604,48 +1622,35 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
       up_idx = 3;
       break;
     case UpscalerBackend::kRubiconSr:
-      up_idx = 4;
+    case UpscalerBackend::kOff:
+    default:
+      up_idx = 0;
       break;
   }
   SetComboSelection(combo_upscaling_, up_idx);
   SetComboSelection(combo_upscaling_mode_,
                     std::clamp(static_cast<int>(settings.upscaler_mode), 0, 3));
-  SyncUpscalingModeLabels();
 
   int aa_idx = 0;
-  switch (settings.aa_mode) {
-    case AaMode::kMsaaOriginal:
-      aa_idx = 0;
-      break;
-    case AaMode::kFxaa:
-      aa_idx = 1;
-      break;
-    case AaMode::kSmaa:
-      aa_idx = 2;
-      break;
-    case AaMode::kSsaa125x:
-      aa_idx = 3;
-      break;
-    case AaMode::kSsaa150x:
-      aa_idx = 4;
-      break;
-    case AaMode::kSsaa200x:
-      aa_idx = 5;
-      break;
-    case AaMode::kSsaaAuto:
-      aa_idx = 6;
-      break;
+  if (settings.upscaler_backend == UpscalerBackend::kRubiconSr ||
+      settings.aa_mode == AaMode::kRubiconSr) {
+    aa_idx = 2;
+  } else if (settings.aa_mode == AaMode::kFxaa) {
+    aa_idx = 1;
+  } else {
+    aa_idx = 0;
   }
   SetComboSelection(combo_aa_, aa_idx);
+  SyncUpscalingModeLabels();
 
-  SetComboSelection(combo_ao_, settings.ao_mode == AoMode::kBitmaskGtao ? 1 : 0);
-
+  SetComboSelection(combo_ao_, std::clamp(static_cast<int>(settings.ao_mode), 0, 2));
+  SetComboSelection(combo_gi_, std::clamp(static_cast<int>(settings.gi_mode), 0, 2));
+  SetComboSelection(combo_shadows_, std::clamp(static_cast<int>(settings.shadow_mode), 0, 3));
+  SetComboSelection(combo_reflections_,
+                    std::clamp(static_cast<int>(settings.reflection_mode), 0, 2));
+  SetComboSelection(combo_dof_, std::clamp(static_cast<int>(settings.dof_mode), 0, 2));
+  SetComboSelection(combo_bloom_, std::clamp(static_cast<int>(settings.bloom_mode), 0, 1));
   SetComboSelection(combo_shading_, settings.shading_model == ShadingModel::kGgx ? 1 : 0);
-
-  SetComboSelection(combo_shadow_res_,
-                    settings.shadow_resolution == ShadowResolution::k2x3840 ? 1 : 0);
-
-  SetComboSelection(combo_dof_, settings.depth_of_field ? 0 : 1);
 
   int aniso_idx = 3;
   switch (settings.aniso_mode) {
@@ -1672,15 +1677,11 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   SetComboSelection(combo_low_latency_, ll_idx);
 
   vsync_checked_ = settings.vsync;
-  pcss_checked_ = settings.nvidia_pcss;
   volfog_checked_ = settings.volumetric_fog;
   added_pointlights_checked_ = settings.added_dynamic_pointlights;
-  improved_planar_refl_checked_ = settings.improved_planar_reflections;
   InvalidateRect(check_vsync_, nullptr, FALSE);
-  InvalidateRect(check_pcss_, nullptr, FALSE);
   InvalidateRect(check_volfog_, nullptr, FALSE);
   InvalidateRect(check_added_pointlights_, nullptr, FALSE);
-  InvalidateRect(check_improved_planar_refl_, nullptr, FALSE);
 }
 
 LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
@@ -1709,7 +1710,9 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
       break;
   }
 
-  switch (GetComboSelection(combo_upscaling_, 0)) {
+  const int up_sel = GetComboSelection(combo_upscaling_, 0);
+  const int aa_sel = GetComboSelection(combo_aa_, 0);
+  switch (up_sel) {
     case 1:
       out.upscaler_backend = UpscalerBackend::kDlss;
       break;
@@ -1719,11 +1722,9 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
     case 3:
       out.upscaler_backend = UpscalerBackend::kXess;
       break;
-    case 4:
-      out.upscaler_backend = UpscalerBackend::kRubiconSr;
-      break;
     default:
-      out.upscaler_backend = UpscalerBackend::kOff;
+      out.upscaler_backend =
+          (aa_sel == 2) ? UpscalerBackend::kRubiconSr : UpscalerBackend::kOff;
       break;
   }
 
@@ -1742,24 +1743,12 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
       break;
   }
 
-  switch (GetComboSelection(combo_aa_, 0)) {
+  switch (aa_sel) {
     case 1:
       out.aa_mode = AaMode::kFxaa;
       break;
     case 2:
-      out.aa_mode = AaMode::kSmaa;
-      break;
-    case 3:
-      out.aa_mode = AaMode::kSsaa125x;
-      break;
-    case 4:
-      out.aa_mode = AaMode::kSsaa150x;
-      break;
-    case 5:
-      out.aa_mode = AaMode::kSsaa200x;
-      break;
-    case 6:
-      out.aa_mode = AaMode::kSsaaAuto;
+      out.aa_mode = AaMode::kRubiconSr;
       break;
     default:
       out.aa_mode = AaMode::kMsaaOriginal;
@@ -1769,16 +1758,26 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
   out.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
       out.resolution_scale, gpu_info_.dedicated_vram_mb, settings_.ssaa_calibrated_step);
 
-  out.ao_mode = GetComboSelection(combo_ao_, 1) == 1 ? AoMode::kBitmaskGtao : AoMode::kOriginal;
+  out.ao_mode = static_cast<AoMode>(std::clamp(GetComboSelection(combo_ao_, 1), 0, 2));
+  out.gi_mode = static_cast<GiMode>(std::clamp(GetComboSelection(combo_gi_, 1), 0, 2));
+  out.shadow_mode =
+      static_cast<ShadowMode>(std::clamp(GetComboSelection(combo_shadows_, 1), 0, 3));
+  out.shadow_resolution = (out.shadow_mode == ShadowMode::kOriginal)
+                              ? ShadowResolution::kOriginal1920
+                              : ShadowResolution::k2x3840;
+  out.nvidia_pcss = (out.shadow_mode == ShadowMode::kNvidiaPcss);
+
+  out.reflection_mode =
+      static_cast<ReflectionMode>(std::clamp(GetComboSelection(combo_reflections_, 1), 0, 2));
+  out.improved_planar_reflections = (out.reflection_mode != ReflectionMode::kOriginalPlanar);
+
+  out.dof_mode = static_cast<DofMode>(std::clamp(GetComboSelection(combo_dof_, 0), 0, 2));
+  out.depth_of_field = (out.dof_mode != DofMode::kOff);
+
+  out.bloom_mode = static_cast<BloomMode>(std::clamp(GetComboSelection(combo_bloom_, 0), 0, 1));
 
   out.shading_model =
       GetComboSelection(combo_shading_, 1) == 1 ? ShadingModel::kGgx : ShadingModel::kOriginalPhong;
-
-  out.shadow_resolution = GetComboSelection(combo_shadow_res_, 1) == 1
-                              ? ShadowResolution::k2x3840
-                              : ShadowResolution::kOriginal1920;
-
-  out.depth_of_field = GetComboSelection(combo_dof_, 0) == 0;
 
   switch (GetComboSelection(combo_aniso_, 3)) {
     case 0:
@@ -1814,10 +1813,8 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
   }
 
   out.vsync = vsync_checked_;
-  out.nvidia_pcss = pcss_checked_;
   out.volumetric_fog = volfog_checked_;
   out.added_dynamic_pointlights = added_pointlights_checked_;
-  out.improved_planar_reflections = improved_planar_refl_checked_;
   return out;
 }
 
@@ -1854,13 +1851,14 @@ void LauncherWindow::SyncUpscalingModeLabels() {
     return;
   }
   const int up_sel = GetComboSelection(combo_upscaling_, 0);
+  const int aa_sel = combo_aa_ ? GetComboSelection(combo_aa_, 0) : 0;
   const int cur_mode_sel = GetComboSelection(combo_upscaling_mode_, 2);
   const wchar_t* native_label = L"Native Res (DLAA)";
   if (up_sel == 2) {
     native_label = L"Native Res (FSR Native AA)";
   } else if (up_sel == 3) {
     native_label = L"Native Res (XeSS Native AA)";
-  } else if (up_sel == 4) {
+  } else if (up_sel == 0 && aa_sel == 2) {
     native_label = L"Native Res (RUBICON-AA)";
   }
   if (SendMessageW(combo_upscaling_mode_, CB_GETCOUNT, 0, 0) >= 4) {
@@ -2054,28 +2052,32 @@ void LauncherWindow::RefreshInteractiveControlStates() {
     }
   };
 
-  const bool upscaler_selected =
+  const bool vendor_upscaler_selected =
       combo_upscaling_ && (GetComboSelection(combo_upscaling_, 0) != 0);
+  const bool rubicon_sr_selected =
+      !vendor_upscaler_selected && combo_aa_ && (GetComboSelection(combo_aa_, 0) == 2);
 
   set_enabled(edit_game_path_, !any_busy);
   set_enabled(btn_browse_iso_, !any_busy);
   set_enabled(btn_browse_folder_, !any_busy);
   set_enabled(combo_resolution_, !any_busy);
   set_enabled(combo_upscaling_, !any_busy);
-  set_enabled(combo_upscaling_mode_, !any_busy && upscaler_selected);
-  // Gray out Anti-Aliasing whenever DLSS or RUBICON-SR upscaling is active.
-  set_enabled(combo_aa_, !any_busy && !upscaler_selected);
+  set_enabled(combo_upscaling_mode_,
+              !any_busy && (vendor_upscaler_selected || rubicon_sr_selected));
+  // Grey out the entire Anti-Aliasing dropdown whenever DLSS, FSR, or XeSS is selected.
+  set_enabled(combo_aa_, !any_busy && !vendor_upscaler_selected);
   set_enabled(combo_ao_, !any_busy);
-  set_enabled(combo_shading_, !any_busy);
-  set_enabled(combo_shadow_res_, !any_busy);
+  set_enabled(combo_gi_, !any_busy);
+  set_enabled(combo_shadows_, !any_busy);
+  set_enabled(combo_reflections_, !any_busy);
   set_enabled(combo_dof_, !any_busy);
+  set_enabled(combo_bloom_, !any_busy);
+  set_enabled(combo_shading_, !any_busy);
   set_enabled(combo_aniso_, !any_busy);
   set_enabled(combo_low_latency_, !any_busy);
   set_enabled(check_vsync_, !any_busy);
-  set_enabled(check_pcss_, !any_busy);
   set_enabled(check_volfog_, !any_busy);
   set_enabled(check_added_pointlights_, !any_busy);
-  set_enabled(check_improved_planar_refl_, !any_busy);
   set_enabled(btn_compile_shaders_, !any_busy);
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
@@ -2427,19 +2429,15 @@ void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
   g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
   // Custom dark-mode checkbox toggles.
-  if (dis->CtlID == kIdCheckVsync || dis->CtlID == kIdCheckPcss || dis->CtlID == kIdCheckVolfog ||
-      dis->CtlID == kIdCheckAddedPointlights || dis->CtlID == kIdCheckImprovedPlanarRefl) {
+  if (dis->CtlID == kIdCheckVsync || dis->CtlID == kIdCheckVolfog ||
+      dis->CtlID == kIdCheckAddedPointlights) {
     bool is_checked = false;
     if (dis->CtlID == kIdCheckVsync) {
       is_checked = vsync_checked_;
-    } else if (dis->CtlID == kIdCheckPcss) {
-      is_checked = pcss_checked_;
     } else if (dis->CtlID == kIdCheckVolfog) {
       is_checked = volfog_checked_;
-    } else if (dis->CtlID == kIdCheckAddedPointlights) {
-      is_checked = added_pointlights_checked_;
     } else {
-      is_checked = improved_planar_refl_checked_;
+      is_checked = added_pointlights_checked_;
     }
 
     const Gdiplus::REAL box_sz = static_cast<Gdiplus::REAL>(Scale(16));
@@ -2701,6 +2699,10 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
   if ((control_id == kIdComboResolution || control_id == kIdComboUpscalingMode ||
        control_id == kIdComboAa) &&
       notify_code == CBN_SELCHANGE) {
+    if (control_id == kIdComboAa) {
+      SyncUpscalingModeLabels();
+      RefreshInteractiveControlStates();
+    }
     UpdateFooterSummary();
     RefreshShaderCacheStatus();
     return;
@@ -2723,10 +2725,6 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       vsync_checked_ = !vsync_checked_;
       InvalidateRect(check_vsync_, nullptr, FALSE);
       break;
-    case kIdCheckPcss:
-      pcss_checked_ = !pcss_checked_;
-      InvalidateRect(check_pcss_, nullptr, FALSE);
-      break;
     case kIdCheckVolfog:
       volfog_checked_ = !volfog_checked_;
       InvalidateRect(check_volfog_, nullptr, FALSE);
@@ -2734,10 +2732,6 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
     case kIdCheckAddedPointlights:
       added_pointlights_checked_ = !added_pointlights_checked_;
       InvalidateRect(check_added_pointlights_, nullptr, FALSE);
-      break;
-    case kIdCheckImprovedPlanarRefl:
-      improved_planar_refl_checked_ = !improved_planar_refl_checked_;
-      InvalidateRect(check_improved_planar_refl_, nullptr, FALSE);
       break;
     case kIdBtnCompileShaders:
       OnCompileShaders(/*from_play_prompt=*/false);
