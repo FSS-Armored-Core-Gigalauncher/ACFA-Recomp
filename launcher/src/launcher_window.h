@@ -99,6 +99,7 @@ class LauncherWindow {
   void OnBrowseFolder();
   void OnExtractOrCancel();
   bool OnCompileShaders(bool from_play_prompt);
+  bool OnBakeNeuralPbr();
   void StartBackgroundUpdateCheck();
   void OnCheckOrCancelUpdate();
   bool ShowUpdateAvailableDialog(const UpdateCheckResult& result);
@@ -171,6 +172,7 @@ class LauncherWindow {
   HWND tooltip_hwnd_ = nullptr;
 
   HWND btn_compile_shaders_ = nullptr;
+  HWND btn_bake_pbr_ = nullptr;
   HWND btn_update_ = nullptr;
   HWND btn_save_ = nullptr;
   HWND btn_play_ = nullptr;

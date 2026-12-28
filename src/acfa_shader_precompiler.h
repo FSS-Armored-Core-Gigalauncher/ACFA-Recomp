@@ -41,7 +41,11 @@ struct AcfaPrecompileOptions {
   std::filesystem::path game_data_root;
   std::filesystem::path user_root;
   std::filesystem::path catalog_path;
+  std::filesystem::path exe_dir;
   bool force = false;
+  bool bake_pbr = false;
+  bool bake_pbr_only = false;
+  uint32_t max_pbr_textures = 0;  // 0 = unlimited (all unique eligible albedos)
 };
 
 struct AcfaPrecompileSummary {
@@ -67,6 +71,12 @@ struct AcfaPrecompileSummary {
   uint32_t library_hits = 0;
   uint32_t newly_compiled = 0;
   uint64_t plib_size_bytes = 0;
+  uint32_t pbr_unique_textures = 0;
+  uint32_t pbr_normals_baked = 0;
+  uint32_t pbr_normals_cached = 0;
+  uint32_t pbr_specs_baked = 0;
+  uint32_t pbr_specs_cached = 0;
+  bool pbr_used_directml = false;
   uint64_t elapsed_ms = 0;
 };
 
@@ -103,5 +113,8 @@ uint64_t ComputeFileFnv1a64(const std::filesystem::path& path);
 
 AcfaPrecompileSummary RunAcfaShaderPrecompile(const AcfaPrecompileOptions& options,
                                               const PrecompileProgressFn& progress_cb = {});
+
+AcfaPrecompileSummary RunAcfaNeuralPbrPrebakeOnly(const AcfaPrecompileOptions& options,
+                                                  const PrecompileProgressFn& progress_cb = {});
 
 }  // namespace acfa

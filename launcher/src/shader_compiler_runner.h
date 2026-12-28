@@ -48,7 +48,15 @@ struct ShaderCompileResult {
   uint32_t compiled = 0;
   double plib_mb = 0.0;
   uint64_t elapsed_ms = 0;
+  uint32_t pbr_normals = 0;
+  uint32_t pbr_specs = 0;
   std::string error;
+};
+
+enum class ShaderCompileMode {
+  kShadersOnly = 0,
+  kShadersAndPbr = 1,
+  kBakePbrOnly = 2,
 };
 
 enum class CompilerEventKind {
@@ -107,7 +115,8 @@ class ShaderCompilerRunner {
              const LauncherSettings& settings,
              bool force,
              std::function<void(const ShaderCompileProgress&)> on_progress,
-             std::function<void(const ShaderCompileResult&)> on_complete);
+             std::function<void(const ShaderCompileResult&)> on_complete,
+             ShaderCompileMode mode = ShaderCompileMode::kShadersOnly);
 
   void Cancel();
   void StopAndJoin();

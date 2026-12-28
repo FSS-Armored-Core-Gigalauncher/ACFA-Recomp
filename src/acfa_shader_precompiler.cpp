@@ -10,6 +10,7 @@
 #include <format>
 #include <fstream>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <toml++/toml.hpp>
@@ -873,6 +874,332 @@ AcfaPrecompileSummary RunAcfaShaderPrecompile(const AcfaPrecompileOptions& optio
 
   const std::filesystem::path state_ini_path = local_root / "precompile_state.ini";
   if (!WritePrecompileStateIni(state_ini_path, summary, summary.error)) {
+    return summary;
+  }
+
+  if (options.bake_pbr) {
+    AcfaPrecompileSummary pbr_summary = RunAcfaNeuralPbrPrebakeOnly(options, progress_cb);
+    if (!pbr_summary.ok) {
+      summary.error = pbr_summary.error;
+      return summary;
+    }
+    summary.pbr_unique_textures = pbr_summary.pbr_unique_textures;
+    summary.pbr_normals_baked = pbr_summary.pbr_normals_baked;
+    summary.pbr_normals_cached = pbr_summary.pbr_normals_cached;
+    summary.pbr_specs_baked = pbr_summary.pbr_specs_baked;
+    summary.pbr_specs_cached = pbr_summary.pbr_specs_cached;
+    summary.pbr_used_directml = pbr_summary.pbr_used_directml;
+  }
+
+  const auto end_tp = std::chrono::steady_clock::now();
+  summary.elapsed_ms = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(end_tp - start_tp).count());
+  summary.ok = true;
+  return summary;
+}
+
+namespace {
+
+struct ExtractedXprRaw {
+  std::string name;
+  uint32_t tf0_fc[6]{};
+  std::vector<uint8_t> tf0_data;
+  bool has_tf1 = false;
+  uint32_t tf1_fc[6]{};
+  std::vector<uint8_t> tf1_data;
+  bool has_native_normal_sibling = false;
+};
+
+bool ParseFirstXpr2Tx2d(const uint8_t* data, size_t size, uint32_t out_fc[6],
+                        const uint8_t*& out_tex_ptr, uint32_t& out_tex_size) {
+  if (!data || size < 32 || std::memcmp(data, "XPR2", 4) != 0) {
+    return false;
+  }
+  const uint32_t hdr_size = ReadBE32(data + 4);
+  const uint32_t data_size = ReadBE32(data + 8);
+  const uint32_t res_count = ReadBE32(data + 12);
+  if (res_count == 0 || res_count > 4096u || 12ull + hdr_size >= size || data_size == 0) {
+    return false;
+  }
+  const size_t data_off = 12ull + hdr_size;
+  const uint32_t avail_data = static_cast<uint32_t>(std::min<size_t>(data_size, size - data_off));
+
+  for (uint32_t ri = 0; ri < res_count; ++ri) {
+    const size_t ent_off = 16ull + static_cast<size_t>(ri) * 16ull;
+    if (ent_off + 16ull > size) {
+      break;
+    }
+    if (std::memcmp(data + ent_off, "TX2D", 4) != 0) {
+      continue;
+    }
+    const uint32_t roff = ReadBE32(data + ent_off + 4);
+    const size_t rbase = 12ull + roff;
+    if (rbase + 52ull > size) {
+      continue;
+    }
+    // D3DBaseTexture has 7 header dwords + 6 Xenos fetch-constant dwords at +28 (0x1C).
+    for (int k = 0; k < 6; ++k) {
+      out_fc[k] = ReadBE32(data + rbase + 28ull + static_cast<size_t>(k) * 4ull);
+    }
+    out_tex_ptr = data + data_off;
+    out_tex_size = avail_data;
+    return true;
+  }
+  return false;
+}
+
+std::string StemLowerFromArchiveName(const std::string& name) {
+  std::string base = name;
+  const size_t slash = base.find_last_of("/\\");
+  if (slash != std::string::npos) {
+    base = base.substr(slash + 1);
+  }
+  const size_t dot = base.find_last_of('.');
+  if (dot != std::string::npos) {
+    base = base.substr(0, dot);
+  }
+  return ToLowerAscii(base);
+}
+
+bool IsNonAlbedoTextureStem(const std::string& stem_lower) {
+  static constexpr std::string_view kSkipSuffixes[] = {"_n", "_s", "_e", "_h", "_m", "_r", "_g"};
+  for (std::string_view suf : kSkipSuffixes) {
+    if (stem_lower.size() > suf.size() && stem_lower.ends_with(suf)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ScanBndForXpr2Textures(const uint8_t* raw, size_t raw_size, int depth,
+                            std::unordered_set<uint64_t>& seen_raw_sigs,
+                            std::vector<ExtractedXprRaw>& out_textures, uint32_t max_textures) {
+  if (depth > 3 || !raw || raw_size < 32 || std::memcmp(raw, "BND3", 4) != 0) {
+    return;
+  }
+  if (max_textures > 0 && out_textures.size() >= max_textures) {
+    return;
+  }
+  std::vector<Bnd3Entry> entries;
+  if (!ParseBnd3Smart(raw, raw_size, entries)) {
+    return;
+  }
+
+  std::unordered_map<std::string, size_t> xpr_by_stem;
+  xpr_by_stem.reserve(entries.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (entries[i].data.size() >= 32 && std::memcmp(entries[i].data.data(), "XPR2", 4) == 0) {
+      xpr_by_stem.emplace(StemLowerFromArchiveName(entries[i].name), i);
+    }
+  }
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (max_textures > 0 && out_textures.size() >= max_textures) {
+      return;
+    }
+    const auto& ent = entries[i];
+    if (ent.data.size() >= 32 && std::memcmp(ent.data.data(), "BND3", 4) == 0) {
+      ScanBndForXpr2Textures(ent.data.data(), ent.data.size(), depth + 1, seen_raw_sigs,
+                             out_textures, max_textures);
+      continue;
+    }
+    if (ent.data.size() < 32 || std::memcmp(ent.data.data(), "XPR2", 4) != 0) {
+      continue;
+    }
+    const std::string stem = StemLowerFromArchiveName(ent.name);
+    if (IsNonAlbedoTextureStem(stem)) {
+      continue;
+    }
+
+    uint32_t fc0[6]{};
+    const uint8_t* ptr0 = nullptr;
+    uint32_t sz0 = 0;
+    if (!ParseFirstXpr2Tx2d(ent.data.data(), ent.data.size(), fc0, ptr0, sz0)) {
+      continue;
+    }
+    const uint32_t fmt0 = fc0[1] & 0x3Fu;
+    // Skip DXN normal maps (0x31) and non-albedo formats early to save memory.
+    if (fmt0 != 0x12u && fmt0 != 0x13u && fmt0 != 0x14u && fmt0 != 0x06u) {
+      continue;
+    }
+    const uint32_t w = (fc0[2] & 0x1FFFu) + 1u;
+    const uint32_t h = ((fc0[2] >> 13) & 0x1FFFu) + 1u;
+    if (w < 32u || h < 32u || w > 2048u || h > 2048u || (w & 3u) != 0u || (h & 3u) != 0u) {
+      continue;
+    }
+
+    // Fast deduplication key (format + dims + first 64 KB of tiled mip 0) to bound peak RAM.
+    uint64_t raw_sig = rex::gpu::d3d12::ComputeXenosStorageHash(
+        ptr0, std::min<size_t>(sz0, 65536u));
+    raw_sig ^= (static_cast<uint64_t>(fc0[1]) << 32) ^ static_cast<uint64_t>(fc0[2]);
+    if (!seen_raw_sigs.insert(raw_sig).second) {
+      continue;
+    }
+
+    ExtractedXprRaw item;
+    item.name = ent.name;
+    // OfflineParseXprTextureMeta calls OfflineByteSwap32 on tf0_fetch_dwords_be, so store
+    // big-endian byte-swapped form matching raw XPR2 dword bytes.
+    for (int k = 0; k < 6; ++k) {
+      item.tf0_fc[k] = ByteSwap32(fc0[k]);
+    }
+    // Cap stored slice to base mip upper bound (at most 2048*2048*4 = 16 MiB, typically <= 512 KB).
+    const uint32_t keep0 = std::min<uint32_t>(sz0, 16u * 1024u * 1024u);
+    item.tf0_data.assign(ptr0, ptr0 + keep0);
+    item.has_native_normal_sibling = xpr_by_stem.contains(stem + "_n");
+
+    if (auto sit = xpr_by_stem.find(stem + "_s"); sit != xpr_by_stem.end()) {
+      const auto& sent = entries[sit->second];
+      uint32_t fc1[6]{};
+      const uint8_t* ptr1 = nullptr;
+      uint32_t sz1 = 0;
+      if (ParseFirstXpr2Tx2d(sent.data.data(), sent.data.size(), fc1, ptr1, sz1)) {
+        item.has_tf1 = true;
+        for (int k = 0; k < 6; ++k) {
+          item.tf1_fc[k] = ByteSwap32(fc1[k]);
+        }
+        const uint32_t keep1 = std::min<uint32_t>(sz1, 16u * 1024u * 1024u);
+        item.tf1_data.assign(ptr1, ptr1 + keep1);
+      }
+    }
+
+    out_textures.push_back(std::move(item));
+  }
+}
+
+bool RunNeuralPbrPrebakeStage(const AcfaPrecompileOptions& options,
+                              const AcfaTomlGpuSettings& toml_cfg,
+                              const std::filesystem::path& user_root,
+                              AcfaPrecompileSummary& summary,
+                              const PrecompileProgressFn& progress_cb) {
+  auto emit = [&](const std::string& stage, uint32_t done, uint32_t total,
+                  const std::string& detail) {
+    if (progress_cb) {
+      progress_cb(stage, done, total, detail);
+    }
+  };
+
+  const std::filesystem::path model_dir = options.game_data_root / "bind" / "model";
+  std::error_code ec;
+  if (!std::filesystem::exists(model_dir, ec)) {
+    summary.error = "bind/model directory not found under game_data_root.";
+    return false;
+  }
+
+  std::vector<std::filesystem::path> bnd_files;
+  for (const auto& entry : std::filesystem::recursive_directory_iterator(model_dir, ec)) {
+    if (!ec && entry.is_regular_file(ec)) {
+      if (ToLowerAscii(entry.path().extension().string()) == ".bnd") {
+        bnd_files.push_back(entry.path());
+      }
+    }
+  }
+  std::sort(bnd_files.begin(), bnd_files.end());
+
+  std::unordered_set<uint64_t> seen_raw_sigs;
+  std::vector<ExtractedXprRaw> extracted;
+  extracted.reserve(4096);
+
+  const uint32_t total_bnds = static_cast<uint32_t>(std::max<size_t>(bnd_files.size(), 1u));
+  emit("Scanning AC:FA texture archives", 0, total_bnds, "");
+  for (size_t bi = 0; bi < bnd_files.size(); ++bi) {
+    if (options.max_pbr_textures > 0 && extracted.size() >= options.max_pbr_textures) {
+      break;
+    }
+    std::vector<uint8_t> raw;
+    if (ReadWholeFile(bnd_files[bi], raw)) {
+      ScanBndForXpr2Textures(raw.data(), raw.size(), 0, seen_raw_sigs, extracted,
+                             options.max_pbr_textures);
+    }
+    emit("Scanning AC:FA texture archives", static_cast<uint32_t>(bi + 1), total_bnds,
+         std::format("{} textures found", extracted.size()));
+  }
+
+  std::vector<rex::gpu::d3d12::OfflineXprTextureView> views;
+  views.reserve(extracted.size());
+  for (const auto& tex : extracted) {
+    rex::gpu::d3d12::OfflineXprTextureView v{};
+    std::memcpy(v.tf0_fetch_dwords_be, tex.tf0_fc, sizeof(v.tf0_fetch_dwords_be));
+    v.tf0_data = tex.tf0_data.data();
+    v.tf0_data_size = static_cast<uint32_t>(tex.tf0_data.size());
+    v.has_tf1 = tex.has_tf1;
+    std::memcpy(v.tf1_fetch_dwords_be, tex.tf1_fc, sizeof(v.tf1_fetch_dwords_be));
+    v.tf1_data = tex.has_tf1 ? tex.tf1_data.data() : nullptr;
+    v.tf1_data_size = tex.has_tf1 ? static_cast<uint32_t>(tex.tf1_data.size()) : 0u;
+    v.has_native_normal_sibling = tex.has_native_normal_sibling;
+    v.name = tex.name.c_str();
+    views.push_back(v);
+  }
+
+  const std::wstring cache_root_w = (user_root / "cache").wstring();
+  const std::wstring exe_dir_w = options.exe_dir.wstring();
+  rex::gpu::d3d12::OfflineNeuralBakeParams bake_params{};
+  bake_params.cache_root = cache_root_w.c_str();
+  bake_params.exe_dir = exe_dir_w.empty() ? nullptr : exe_dir_w.c_str();
+  bake_params.adapter_index = toml_cfg.adapter_index;
+  bake_params.force_rebuild = options.force ? 1u : 0u;
+  bake_params.bake_normals = 1u;
+  bake_params.bake_speculars = 1u;
+
+  struct BakeCbCtx {
+    const PrecompileProgressFn* progress_cb = nullptr;
+  } cb_ctx{&progress_cb};
+
+  rex::gpu::d3d12::OfflinePrecompileCallbacks cbs{};
+  cbs.user_data = &cb_ctx;
+  cbs.on_progress = [](void* ud, const char* stage, uint32_t done, uint32_t total,
+                       const char* detail) {
+    auto* ctx = static_cast<BakeCbCtx*>(ud);
+    if (ctx->progress_cb && *ctx->progress_cb) {
+      (*ctx->progress_cb)(stage ? std::string(stage) : std::string(), done, total,
+                          detail ? std::string(detail) : std::string());
+    }
+  };
+
+  const rex::gpu::d3d12::OfflineNeuralBakeResult bake_res =
+      rex::gpu::d3d12::RunOfflineNeuralPbrBake(bake_params, views.data(), views.size(), &cbs);
+  if (!bake_res.ok) {
+    summary.error =
+        bake_res.error[0] != '\0' ? std::string(bake_res.error) : "Offline neural PBR bake failed.";
+    return false;
+  }
+
+  summary.pbr_unique_textures = bake_res.total_unique_textures;
+  summary.pbr_normals_baked = bake_res.normals_baked;
+  summary.pbr_normals_cached = bake_res.normals_skipped_cached;
+  summary.pbr_specs_baked = bake_res.speculars_baked;
+  summary.pbr_specs_cached = bake_res.speculars_skipped_cached;
+  summary.pbr_used_directml = bake_res.used_directml;
+  return true;
+}
+
+}  // namespace
+
+AcfaPrecompileSummary RunAcfaNeuralPbrPrebakeOnly(const AcfaPrecompileOptions& options,
+                                                  const PrecompileProgressFn& progress_cb) {
+  const auto start_tp = std::chrono::steady_clock::now();
+  AcfaPrecompileSummary summary;
+
+  AcfaTomlGpuSettings toml_cfg;
+  if (!LoadAcfaTomlGpuSettings(options.config_file, toml_cfg, summary.error)) {
+    return summary;
+  }
+
+  std::filesystem::path user_root = options.user_root;
+  if (user_root.empty() && !toml_cfg.user_root_override.empty()) {
+    user_root = std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(toml_cfg.user_root_override.data()),
+        toml_cfg.user_root_override.size()));
+  }
+  if (user_root.empty()) {
+    user_root = GetCentralUserRoot();
+  }
+  if (user_root.empty()) {
+    summary.error = "Unable to resolve AC:FA user cache directory.";
+    return summary;
+  }
+
+  if (!RunNeuralPbrPrebakeStage(options, toml_cfg, user_root, summary, progress_cb)) {
     return summary;
   }
 

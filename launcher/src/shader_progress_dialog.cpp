@@ -154,6 +154,7 @@ struct DialogState {
   const ResolvedPaths* paths = nullptr;
   const LauncherSettings* settings = nullptr;
   bool force = false;
+  ShaderCompileMode mode = ShaderCompileMode::kShadersOnly;
 
   std::wstring gpu_subtitle;
   std::wstring stage_text = L"Initializing D3D12 shader compiler...";
@@ -332,11 +333,14 @@ void PaintDialog(DialogState* st) {
   SelectObject(mem_dc, st->font_title);
   SetTextColor(mem_dc, kColorText);
   RECT title_rc = st->ScaleRect(20, 16, kDlgLogicalW - 40, 26);
-  const wchar_t* title_str = (st->phase == ModalPhase::kSucceeded)
-                                 ? L"AC: For Answer Shaders Compiled"
-                                 : (st->phase == ModalPhase::kFailed
-                                        ? L"Shader Compilation Failed"
-                                        : L"Compiling AC: For Answer Shaders");
+  const bool pbr_only = (st->mode == ShaderCompileMode::kBakePbrOnly);
+  const wchar_t* title_str =
+      (st->phase == ModalPhase::kSucceeded)
+          ? (pbr_only ? L"Neural PBR Textures Baked" : L"AC: For Answer Shaders Compiled")
+          : (st->phase == ModalPhase::kFailed
+                 ? (pbr_only ? L"Neural PBR Pre-bake Failed" : L"Shader Compilation Failed")
+                 : (pbr_only ? L"Pre-baking AC: For Answer Neural PBR"
+                             : L"Compiling AC: For Answer Shaders"));
   DrawTextW(mem_dc, title_str, -1, &title_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -589,7 +593,8 @@ LRESULT CALLBACK DialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                               reinterpret_cast<LPARAM>(copy))) {
               delete copy;
             }
-          });
+          },
+          st->mode);
 
       if (!started) {
         st->phase = ModalPhase::kFailed;
@@ -705,15 +710,23 @@ LRESULT CALLBACK DialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         st->target_fraction = 1.0;
         st->outcome.compiled_ok = true;
         st->outcome.cancelled = false;
-        st->stage_text = L"Shaders compiled!";
-
-        wchar_t summary_buf[256]{};
-        swprintf_s(summary_buf,
-                   L"%s shaders  \u2022  %s pipelines (%s cached, %s new)  \u2022  %.1f MB",
-                   FormatWithCommas(res->shaders).c_str(), FormatWithCommas(res->psos).c_str(),
-                   FormatWithCommas(res->hits).c_str(), FormatWithCommas(res->compiled).c_str(),
-                   res->plib_mb);
-        st->detail_text = summary_buf;
+        if (st->mode == ShaderCompileMode::kBakePbrOnly) {
+          st->stage_text = L"Neural PBR textures baked!";
+          wchar_t summary_buf[256]{};
+          swprintf_s(summary_buf, L"%s neural normals  \u2022  %s neural speculars baked",
+                     FormatWithCommas(res->pbr_normals).c_str(),
+                     FormatWithCommas(res->pbr_specs).c_str());
+          st->detail_text = summary_buf;
+        } else {
+          st->stage_text = L"Shaders compiled!";
+          wchar_t summary_buf[256]{};
+          swprintf_s(summary_buf,
+                     L"%s shaders  \u2022  %s pipelines (%s cached, %s new)  \u2022  %.1f MB",
+                     FormatWithCommas(res->shaders).c_str(), FormatWithCommas(res->psos).c_str(),
+                     FormatWithCommas(res->hits).c_str(), FormatWithCommas(res->compiled).c_str(),
+                     res->plib_mb);
+          st->detail_text = summary_buf;
+        }
 
         if (st->btn_cancel) {
           SetWindowTextW(st->btn_cancel, L"Done");
@@ -770,7 +783,8 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
                                                      const ResolvedPaths& paths,
                                                      const LauncherSettings& settings,
                                                      const GpuAdapterInfo& gpu,
-                                                     bool force) {
+                                                     bool force,
+                                                     ShaderCompileMode mode) {
   static bool s_registered = false;
   if (!s_registered) {
     WNDCLASSEXW wc{};
@@ -793,6 +807,11 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
   state.paths = &paths;
   state.settings = &settings;
   state.force = force;
+  state.mode = mode;
+  if (mode == ShaderCompileMode::kBakePbrOnly) {
+    state.stage_text = L"Initializing Neural PBR Pre-baker...";
+    state.detail_text = L"Scanning AC:FA textures for local DirectML normal & specular baking";
+  }
 
   if (gpu.valid && !gpu.name.empty()) {
     state.gpu_subtitle = Utf8ToWide(gpu.name);
@@ -825,8 +844,11 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
     if (pos_y < wa.top) pos_y = wa.top;
   }
 
+  const wchar_t* dlg_caption = (mode == ShaderCompileMode::kBakePbrOnly)
+                                   ? L"Pre-baking AC: For Answer Neural PBR"
+                                   : L"Compiling AC: For Answer Shaders";
   HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kDialogClassName,
-                             L"Compiling AC: For Answer Shaders", kStyle, pos_x, pos_y, dlg_w,
+                             dlg_caption, kStyle, pos_x, pos_y, dlg_w,
                              dlg_h, parent, nullptr, instance, &state);
   if (!dlg) {
     return state.outcome;

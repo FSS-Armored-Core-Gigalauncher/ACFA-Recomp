@@ -98,11 +98,19 @@ int main(int argc, char** argv) {
   std::string game_data_str;
   std::string user_root_str;
   std::string catalog_str;
+  std::string max_pbr_str;
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--force") {
       opts.force = true;
+    } else if (arg == "--bake-pbr") {
+      opts.bake_pbr = true;
+    } else if (arg == "--bake-pbr-only") {
+      opts.bake_pbr = true;
+      opts.bake_pbr_only = true;
+    } else if (ParseFlagValue(argc, argv, i, "--max-pbr-textures", max_pbr_str)) {
+      opts.max_pbr_textures = static_cast<uint32_t>(std::strtoul(max_pbr_str.c_str(), nullptr, 10));
     } else if (ParseFlagValue(argc, argv, i, "--config_file", config_str)) {
       opts.config_file = PathFromUtf8(config_str);
     } else if (ParseFlagValue(argc, argv, i, "--game_data_root", game_data_str)) {
@@ -120,6 +128,7 @@ int main(int argc, char** argv) {
   }
 
   const std::filesystem::path exe_dir = GetExecutableDirectory();
+  opts.exe_dir = exe_dir;
   if (opts.config_file.empty()) {
     const auto candidate = exe_dir / "acfa.toml";
     std::error_code ec;
@@ -151,7 +160,9 @@ int main(int argc, char** argv) {
     }
   };
 
-  const acfa::AcfaPrecompileSummary res = acfa::RunAcfaShaderPrecompile(opts, progress_cb);
+  const acfa::AcfaPrecompileSummary res =
+      opts.bake_pbr_only ? acfa::RunAcfaNeuralPbrPrebakeOnly(opts, progress_cb)
+                         : acfa::RunAcfaShaderPrecompile(opts, progress_cb);
   if (!res.ok) {
     EmitLine(std::format("ERROR {}", res.error.empty() ? "Unknown precompile failure" : res.error));
     return 1;
@@ -159,8 +170,8 @@ int main(int argc, char** argv) {
 
   const double plib_mb = static_cast<double>(res.plib_size_bytes) / (1024.0 * 1024.0);
   EmitLine(std::format(
-      "DONE shaders={} psos={} hits={} compiled={} plib_mb={:.2f} elapsed_ms={}",
+      "DONE shaders={} psos={} hits={} compiled={} plib_mb={:.2f} elapsed_ms={} pbr_normals={} pbr_specs={}",
       res.compiled_shaders, res.compiled_psos, res.library_hits, res.newly_compiled, plib_mb,
-      res.elapsed_ms));
+      res.elapsed_ms, res.pbr_normals_baked, res.pbr_specs_baked));
   return 0;
 }

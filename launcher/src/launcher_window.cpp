@@ -75,6 +75,7 @@ enum ControlId : WORD {
   kIdBtnPatreon = 1206,
   kIdBtnKofi = 1207,
   kIdBtnCompileShaders = 1208,
+  kIdBtnBakePbr = 1209,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -1511,9 +1512,11 @@ void LauncherWindow::BuildControls() {
     AddControlTooltip(check_added_pointlights_, kTipAddedPointlights);
   }
 
-  // --- Card 3: Shader Cache Button ---
+  // --- Card 3: Shader Cache & Neural PBR Buttons ---
   btn_compile_shaders_ = make_btn(kIdBtnCompileShaders, L"Compile Shaders",
-                                  kRightColX + kRightColW - 188, kShaderCardY + 7, 178, 32);
+                                  kRightColX + kRightColW - 216, kShaderCardY + 7, 124, 32);
+  btn_bake_pbr_ = make_btn(kIdBtnBakePbr, L"Bake PBR",
+                           kRightColX + kRightColW - 86, kShaderCardY + 7, 78, 32);
 
   // --- Action Row ---
   btn_report_bug_ = make_btn(kIdBtnReportBug, L"Report a Bug",
@@ -1535,6 +1538,11 @@ void LauncherWindow::BuildControls() {
         btn_compile_shaders_,
         L"Precompiles all AC:FA Xbox 360 shaders, G-Buffer MRT, Z-Prepass, and Landscape "
         L"Hardware Tessellation PSOs into your local D3D12 pipeline library.");
+    AddControlTooltip(
+        btn_bake_pbr_,
+        L"Optional offline DirectML pass: pre-bakes neural normal & specular/roughness maps "
+        L"from your local AC:FA assets into %APPDATA%\\ACFA-Recomp\\user\\cache for zero "
+        L"gameplay compute hitching. Safe to cancel & resume anytime.");
     AddControlTooltip(
         btn_report_bug_,
         L"Opens the GitHub Issues page (fromsoftserve/ACFA-Recomp) in your browser to report a bug.");
@@ -2064,6 +2072,7 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(check_volfog_, !any_busy);
   set_enabled(check_added_pointlights_, !any_busy);
   set_enabled(btn_compile_shaders_, !any_busy);
+  set_enabled(btn_bake_pbr_, !any_busy);
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
   set_enabled(btn_play_, !any_busy);
@@ -2125,7 +2134,7 @@ void LauncherWindow::RefreshShaderCacheStatus() {
 
   if (btn_compile_shaders_) {
     if (shader_status_.state == ShaderCacheState::kCompiled) {
-      SetWindowTextW(btn_compile_shaders_, L"Shaders Compiled");
+      SetWindowTextW(btn_compile_shaders_, L"Shaders Ready");
       std::wstring tip = L"Shaders are compiled and up to date for this GPU & configuration.\n";
       if (gpu_info_.valid && !gpu_info_.name.empty()) {
         tip += L"\u2022 GPU: " + Utf8ToWide(gpu_info_.name) + L"\n";
@@ -2246,13 +2255,13 @@ void LauncherWindow::OnPaint() {
     SelectObject(mem_dc, font_body_bold_);
     SetTextColor(mem_dc, shader_status_.state == ShaderCacheState::kCompiled ? kColorCompiledGreen
                                                                              : kColorText);
-    RECT sc_t_rc = ScaleRect(kRightColX + 30, kShaderCardY + 6, kRightColW - 226, 17);
+    RECT sc_t_rc = ScaleRect(kRightColX + 30, kShaderCardY + 6, kRightColW - 252, 17);
     DrawTextW(mem_dc, cache_title.c_str(), -1, &sc_t_rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SelectObject(mem_dc, font_small_);
     SetTextColor(mem_dc, kColorMuted);
-    RECT sc_d_rc = ScaleRect(kRightColX + 30, kShaderCardY + 23, kRightColW - 226, 16);
+    RECT sc_d_rc = ScaleRect(kRightColX + 30, kShaderCardY + 23, kRightColW - 252, 16);
     DrawTextW(mem_dc, cache_detail.c_str(), -1, &sc_d_rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
   }
@@ -2721,6 +2730,9 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
     case kIdBtnCompileShaders:
       OnCompileShaders(/*from_play_prompt=*/false);
       break;
+    case kIdBtnBakePbr:
+      OnBakeNeuralPbr();
+      break;
     case kIdBtnUpdate:
       OnCheckOrCancelUpdate();
       break;
@@ -3001,6 +3013,41 @@ bool LauncherWindow::OnCompileShaders(bool from_play_prompt) {
 
   RefreshShaderCacheStatus();
   UpdateFooterSummary();
+  return dlg_res.compiled_ok;
+}
+
+bool LauncherWindow::OnBakeNeuralPbr() {
+  RefreshValidation();
+  RefreshShaderCacheStatus();
+
+  if (shader_status_.state == ShaderCacheState::kMissingCompiler) {
+    MessageBoxW(hwnd_,
+                L"acfa_shader_compiler.exe was not found next to acfa.exe.\n\n"
+                L"Please build the project first so the offline Neural PBR pre-baker is available.",
+                L"Compiler Not Found", MB_OK | MB_ICONERROR);
+    return false;
+  }
+
+  if (!validation_.valid || shader_status_.state == ShaderCacheState::kMissingGameData) {
+    MessageBoxW(hwnd_,
+                L"Select a valid extracted AC:FA game folder (with default.xex and bind/model/*.bnd) "
+                L"before pre-baking Neural PBR textures.",
+                L"Game Files Required", MB_OK | MB_ICONWARNING);
+    return false;
+  }
+
+  std::string save_err;
+  if (!SaveCurrentSettings(&save_err)) {
+    const std::wstring msg =
+        save_err.empty() ? L"Failed to save acfa.toml before pre-baking Neural PBR."
+                         : Utf8ToWide(save_err);
+    MessageBoxW(hwnd_, msg.c_str(), L"Save Failed", MB_OK | MB_ICONERROR);
+    return false;
+  }
+
+  const ShaderProgressDialogResult dlg_res = ShaderProgressDialog::Run(
+      hwnd_, instance_, dpi_, paths_, settings_, gpu_info_, /*force=*/false,
+      ShaderCompileMode::kBakePbrOnly);
   return dlg_res.compiled_ok;
 }
 

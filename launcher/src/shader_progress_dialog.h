@@ -32,13 +32,15 @@ class ShaderProgressDialog {
  public:
   // Displays a modal Armored Core industrial dark-gunmetal & amber progress
   // popup centered over `parent`, drives ShaderCompilerRunner, and returns the outcome.
-  static ShaderProgressDialogResult Run(HWND parent,
-                                        HINSTANCE instance,
-                                        UINT dpi,
-                                        const ResolvedPaths& paths,
-                                        const LauncherSettings& settings,
-                                        const GpuAdapterInfo& gpu,
-                                        bool force);
+  static ShaderProgressDialogResult Run(
+      HWND parent,
+      HINSTANCE instance,
+      UINT dpi,
+      const ResolvedPaths& paths,
+      const LauncherSettings& settings,
+      const GpuAdapterInfo& gpu,
+      bool force,
+      ShaderCompileMode mode = ShaderCompileMode::kShadersOnly);
 };
 
 }  // namespace acfa_launcher

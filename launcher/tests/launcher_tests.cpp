@@ -1770,6 +1770,14 @@ void TestShaderPrecompilerRunner(const std::filesystem::path& temp_dir) {
     const auto mc_st = EvaluateShaderCacheStatusWithVersion(no_comp, settings, gpu, 0xb8a59485u);
     Expect(mc_st.state == ShaderCacheState::kMissingCompiler,
            "Missing compiler evaluates to kMissingCompiler");
+
+    // DONE line with pbr_normals / pbr_specs fields
+    const auto pbr_ev = ParseCompilerLine(
+        "DONE shaders=0 psos=0 hits=0 compiled=0 plib_mb=0.00 elapsed_ms=1234 pbr_normals=120 pbr_specs=145");
+    Expect(pbr_ev.kind == CompilerEventKind::kDone && pbr_ev.done_result.ok &&
+               pbr_ev.done_result.pbr_normals == 120 && pbr_ev.done_result.pbr_specs == 145 &&
+               pbr_ev.done_result.elapsed_ms == 1234,
+           "ParseCompilerLine parses pbr_normals and pbr_specs fields");
   }
 }
 

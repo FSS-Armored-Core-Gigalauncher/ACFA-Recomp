@@ -333,6 +333,14 @@ ParsedCompilerEvent ParseCompilerLine(std::string_view line) {
           if (const auto v = ParseU64Auto(val)) {
             ev.done_result.elapsed_ms = *v;
           }
+        } else if (key == "pbr_normals") {
+          if (const auto v = ParseU32Auto(val)) {
+            ev.done_result.pbr_normals = *v;
+          }
+        } else if (key == "pbr_specs") {
+          if (const auto v = ParseU32Auto(val)) {
+            ev.done_result.pbr_specs = *v;
+          }
         }
       }
     }
@@ -720,7 +728,8 @@ bool ShaderCompilerRunner::Start(
     const LauncherSettings& settings,
     bool force,
     std::function<void(const ShaderCompileProgress&)> on_progress,
-    std::function<void(const ShaderCompileResult&)> on_complete) {
+    std::function<void(const ShaderCompileResult&)> on_complete,
+    ShaderCompileMode mode) {
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true)) {
     return false;
@@ -732,7 +741,7 @@ bool ShaderCompilerRunner::Start(
 
   cancel_requested_.store(false);
 
-  worker_ = std::thread([this, paths, settings, force,
+  worker_ = std::thread([this, paths, settings, force, mode,
                          on_progress = std::move(on_progress),
                          on_complete = std::move(on_complete)]() {
     ShaderCompileResult result;
@@ -784,6 +793,11 @@ bool ShaderCompilerRunner::Start(
     }
     if (force) {
       cmdline += L" --force";
+    }
+    if (mode == ShaderCompileMode::kShadersAndPbr) {
+      cmdline += L" --bake-pbr";
+    } else if (mode == ShaderCompileMode::kBakePbrOnly) {
+      cmdline += L" --bake-pbr-only";
     }
 
     const std::wstring work_dir = paths.shader_compiler_exe.parent_path().wstring();

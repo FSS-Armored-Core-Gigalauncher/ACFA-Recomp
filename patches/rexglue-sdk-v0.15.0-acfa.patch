@@ -1502,10 +1502,10 @@ index 47adebb..f92b1bd 100644
                Range{-1, 5});
 diff --git a/include/rex/gpu/xenos/d3d12/offline_precompiler.h b/include/rex/gpu/xenos/d3d12/offline_precompiler.h
 new file mode 100644
-index 0000000..5ebdf5a
+index 0000000..a3d7bbf
 --- /dev/null
 +++ b/include/rex/gpu/xenos/d3d12/offline_precompiler.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,188 @@
 +/**
 + * @file        rex/gpu/xenos/d3d12/offline_precompiler.h
 + * @brief       Headless D3D12 Xenos shader translation and PSO precompilation API
@@ -1647,6 +1647,51 @@ index 0000000..5ebdf5a
 +    const OfflinePrecompileParams& params, const OfflineShaderView* shaders, size_t shader_count,
 +    const OfflineStoredPipelineRecord* psos, size_t pso_count,
 +    const OfflinePrecompileCallbacks* callbacks = nullptr);
++
++// Offline Neural PBR pre-baking input: raw Xenos XPR2 texture fetch dwords (big-endian as stored
++// in .xpr) and raw tiled/linear texture data bytes (matching guest physical RAM).
++struct OfflineXprTextureView {
++  u32 tf0_fetch_dwords_be[6]{};
++  const u8* tf0_data = nullptr;
++  u32 tf0_data_size = 0;
++
++  bool has_tf1 = false;
++  u32 tf1_fetch_dwords_be[6]{};
++  const u8* tf1_data = nullptr;
++  u32 tf1_data_size = 0;
++
++  bool has_native_normal_sibling = false;
++  const char* name = nullptr;
++};
++
++struct OfflineNeuralBakeParams {
++  const wchar_t* cache_root = nullptr;  // <user_root>/cache (writes normals/ and speculars/)
++  const wchar_t* exe_dir = nullptr;     // exe dir for onnxruntime.dll, DirectML.dll, models/
++  i32 adapter_index = -1;
++  u32 force_rebuild = 0;
++  u32 bake_normals = 1;
++  u32 bake_speculars = 1;
++};
++
++struct OfflineNeuralBakeResult {
++  bool ok = false;
++  char error[512]{};
++
++  u32 total_unique_textures = 0;
++  u32 normals_baked = 0;
++  u32 normals_skipped_cached = 0;
++  u32 speculars_baked = 0;
++  u32 speculars_skipped_cached = 0;
++  u32 failed_textures = 0;
++  bool used_directml = false;
++};
++
++// Runs local offline DirectML/ONNX Neural PBR pre-baking (DeepBump normals + 1x-PBRify specular/
++// roughness) directly into acfa_normals.{idx,dat} and acfa_speculars.{idx,dat} using the exact
++// runtime XXH3 texture content hashes.
++REX_GPU_XENOS_D3D12_API OfflineNeuralBakeResult RunOfflineNeuralPbrBake(
++    const OfflineNeuralBakeParams& params, const OfflineXprTextureView* textures,
++    size_t texture_count, const OfflinePrecompileCallbacks* callbacks = nullptr);
 +
 +}  // namespace rex::gpu::d3d12
 diff --git a/include/rex/platform/thread.h b/include/rex/platform/thread.h
@@ -3631,10 +3676,10 @@ index 0000000..ed198bc
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.cpp b/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.cpp
 new file mode 100644
-index 0000000..77899f9
+index 0000000..ac0485a
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.cpp
-@@ -0,0 +1,1009 @@
+@@ -0,0 +1,1020 @@
 +#include "gpu/xenos/d3d12/acfa_neural_normal_refiner.h"
 +
 +#ifndef WIN32_LEAN_AND_MEAN
@@ -4278,6 +4323,11 @@ index 0000000..77899f9
 +  return static_cast<uint32_t>(job_queue_.size());
 +}
 +
++bool AcfaNeuralNormalRefiner::IsIdle() const {
++  std::lock_guard<std::mutex> lock(queue_mutex_);
++  return job_queue_.empty() && !job_in_flight_.load(std::memory_order_acquire);
++}
++
 +void AcfaNeuralNormalRefiner::WorkerMain() {
 +  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 +  const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -4295,7 +4345,13 @@ index 0000000..77899f9
 +      }
 +      job = std::move(job_queue_.front());
 +      job_queue_.pop_front();
++      job_in_flight_.store(true, std::memory_order_release);
 +    }
++
++    struct InFlightGuard {
++      std::atomic<bool>& flag;
++      ~InFlightGuard() { flag.store(false, std::memory_order_release); }
++    } in_flight_guard{job_in_flight_};
 +
 +    const uint64_t epoch_now = active_epoch_.load(std::memory_order_acquire);
 +    if (job.generation_epoch != epoch_now) {
@@ -4646,10 +4702,10 @@ index 0000000..77899f9
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.h b/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.h
 new file mode 100644
-index 0000000..3d0b72b
+index 0000000..0ce9091
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_neural_normal_refiner.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,133 @@
 +#pragma once
 +
 +#include <atomic>
@@ -4735,6 +4791,7 @@ index 0000000..3d0b72b
 +  std::vector<AcfaNeuralRefineResult> PopCompletedResults(size_t max_count);
 +
 +  uint32_t GetPendingJobCount() const;
++  bool IsIdle() const;
 +  uint32_t GetCompletedCount() const { return completed_total_.load(std::memory_order_relaxed); }
 +  float GetLastInferenceMs() const { return last_inference_ms_.load(std::memory_order_relaxed); }
 +
@@ -4763,6 +4820,7 @@ index 0000000..3d0b72b
 +  uint32_t model_out_channels_ = 3;
 +
 +  std::atomic<AcfaNeuralStatus> status_{AcfaNeuralStatus::kIdleOrOff};
++  std::atomic<bool> job_in_flight_{false};
 +  std::atomic<uint64_t> active_epoch_{0};
 +  std::atomic<uint32_t> completed_total_{0};
 +  std::atomic<float> last_inference_ms_{0.0f};
@@ -4783,10 +4841,10 @@ index 0000000..3d0b72b
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.cpp b/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.cpp
 new file mode 100644
-index 0000000..ce0e463
+index 0000000..41126e3
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.cpp
-@@ -0,0 +1,1150 @@
+@@ -0,0 +1,1161 @@
 +#include "gpu/xenos/d3d12/acfa_neural_spec_refiner.h"
 +
 +#ifndef WIN32_LEAN_AND_MEAN
@@ -5538,6 +5596,11 @@ index 0000000..ce0e463
 +  return static_cast<uint32_t>(job_queue_.size());
 +}
 +
++bool AcfaNeuralSpecRefiner::IsIdle() const {
++  std::lock_guard<std::mutex> lock(queue_mutex_);
++  return job_queue_.empty() && !job_in_flight_.load(std::memory_order_acquire);
++}
++
 +void AcfaNeuralSpecRefiner::WorkerMain() {
 +  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 +  const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -5555,7 +5618,13 @@ index 0000000..ce0e463
 +      }
 +      job = std::move(job_queue_.front());
 +      job_queue_.pop_front();
++      job_in_flight_.store(true, std::memory_order_release);
 +    }
++
++    struct InFlightGuard {
++      std::atomic<bool>& flag;
++      ~InFlightGuard() { flag.store(false, std::memory_order_release); }
++    } in_flight_guard{job_in_flight_};
 +
 +    const uint64_t epoch_now = active_epoch_.load(std::memory_order_acquire);
 +    if (job.generation_epoch != epoch_now) {
@@ -5939,10 +6008,10 @@ index 0000000..ce0e463
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.h b/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.h
 new file mode 100644
-index 0000000..ca07127
+index 0000000..f47f5dc
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_neural_spec_refiner.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,146 @@
 +#pragma once
 +
 +#include <atomic>
@@ -6030,6 +6099,7 @@ index 0000000..ca07127
 +  }
 +  bool HasHeightModel() const { return height_session_ != nullptr; }
 +  uint32_t GetPendingJobCount() const;
++  bool IsIdle() const;
 +  uint32_t GetCompletedTotal() const { return completed_total_.load(std::memory_order_relaxed); }
 +  float GetLastInferenceMs() const { return last_inference_ms_.load(std::memory_order_relaxed); }
 +
@@ -6082,6 +6152,7 @@ index 0000000..ca07127
 +
 +  std::atomic<uint64_t> active_epoch_{1};
 +  std::atomic<AcfaNeuralSpecStatus> status_{AcfaNeuralSpecStatus::kIdleOrOff};
++  std::atomic<bool> job_in_flight_{false};
 +  std::atomic<uint32_t> completed_total_{0};
 +  std::atomic<float> last_inference_ms_{0.0f};
 +};
@@ -47320,10 +47391,10 @@ index 0000000..cd20624
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_synth_normal_cache.cpp b/src/gpu/xenos/d3d12/acfa_synth_normal_cache.cpp
 new file mode 100644
-index 0000000..e116a72
+index 0000000..ba902ee
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_synth_normal_cache.cpp
-@@ -0,0 +1,3031 @@
+@@ -0,0 +1,3037 @@
 +#include "gpu/xenos/d3d12/acfa_synth_normal_cache.h"
 +#include "gpu/xenos/d3d12/generated/acfa_synth_pbr.gen.hpp"
 +
@@ -48936,6 +49007,12 @@ index 0000000..e116a72
 +  {
 +    std::lock_guard<std::mutex> lock(disk_mutex_);
 +    auto it = disk_index_.find(combined_hash);
++    if (it == disk_index_.end() && base_tf0_hash != 0 && base_tf0_hash != combined_hash) {
++      auto base_it = disk_index_.find(base_tf0_hash);
++      if (base_it != disk_index_.end() && base_it->second.quality_tier >= kQualityTierNeural) {
++        it = base_it;
++      }
++    }
 +    if (it == disk_index_.end()) {
 +      return false;
 +    }
@@ -50798,10 +50875,10 @@ index 0000000..ff22628
 +}  // namespace rex::gpu::d3d12
 diff --git a/src/gpu/xenos/d3d12/acfa_synth_spec_cache.cpp b/src/gpu/xenos/d3d12/acfa_synth_spec_cache.cpp
 new file mode 100644
-index 0000000..acb68c5
+index 0000000..8dc307d
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/acfa_synth_spec_cache.cpp
-@@ -0,0 +1,2393 @@
+@@ -0,0 +1,2399 @@
 +#include "gpu/xenos/d3d12/acfa_synth_spec_cache.h"
 +#include "gpu/xenos/d3d12/generated/acfa_synth_pbr.gen.hpp"
 +
@@ -52922,6 +52999,12 @@ index 0000000..acb68c5
 +  {
 +    std::lock_guard<std::mutex> lock(disk_mutex_);
 +    auto it = disk_index_.find(combined_hash);
++    if (it == disk_index_.end() && base_tf0_hash != 0 && base_tf0_hash != combined_hash) {
++      auto base_it = disk_index_.find(base_tf0_hash);
++      if (base_it != disk_index_.end() && base_it->second.quality_tier >= kQualityTierNeural) {
++        it = base_it;
++      }
++    }
 +    if (it == disk_index_.end()) {
 +      return false;
 +    }
@@ -103051,10 +103134,10 @@ index 0000000..126cbe7
 +}
 diff --git a/src/gpu/xenos/d3d12/offline_precompiler.cpp b/src/gpu/xenos/d3d12/offline_precompiler.cpp
 new file mode 100644
-index 0000000..97c0f4c
+index 0000000..3a4bde6
 --- /dev/null
 +++ b/src/gpu/xenos/d3d12/offline_precompiler.cpp
-@@ -0,0 +1,1972 @@
+@@ -0,0 +1,2858 @@
 +/**
 + * @file        gpu/xenos/d3d12/offline_precompiler.cpp
 + * @brief       Headless D3D12 Xenos shader translation and PSO precompilation for AC:FA
@@ -103071,6 +103154,7 @@ index 0000000..97c0f4c
 +#include <cstring>
 +#include <filesystem>
 +#include <format>
++#include <fstream>
 +#include <memory>
 +#include <mutex>
 +#include <set>
@@ -103089,6 +103173,10 @@ index 0000000..97c0f4c
 +#include <rex/platform/thread.h>
 +#include <rex/string/text.h>
 +
++#include "gpu/xenos/d3d12/acfa_neural_normal_refiner.h"
++#include "gpu/xenos/d3d12/acfa_neural_spec_refiner.h"
++#include "gpu/xenos/d3d12/acfa_synth_normal_cache.h"
++#include "gpu/xenos/d3d12/acfa_synth_spec_cache.h"
 +#include "gpu/xenos/d3d12/command_processor.h"
 +#include "gpu/xenos/d3d12/pipeline_cache.h"
 +#include "gpu/xenos/d3d12/render_target_cache.h"
@@ -105024,6 +105112,887 @@ index 0000000..97c0f4c
 +    const OfflineStoredPipelineRecord* psos, size_t pso_count,
 +    const OfflinePrecompileCallbacks* callbacks) {
 +  return OfflineD3D12Precompiler::Run(params, shaders, shader_count, psos, pso_count, callbacks);
++}
++
++namespace {
++
++constexpr u32 kNormalDiskMagic = 0x494D4E41u;   // 'ANMI'
++constexpr u32 kNormalDiskFmtVer = 1u;
++constexpr u32 kNormalDiskGenVer = 2u;
++
++constexpr u32 kSpecDiskMagic = 0x49505341u;     // 'ASPI'
++constexpr u32 kSpecDiskFmtVer = 1u;
++constexpr u32 kSpecDiskGenVer = 2u;
++
++struct OfflineDiskIndexHeader {
++  u32 magic;
++  u32 format_version;
++  u32 generator_version;
++  u32 entry_count;
++  u64 dat_size;
++  u64 index_xxh3;
++};
++static_assert(sizeof(OfflineDiskIndexHeader) == 32);
++
++struct OfflineNormalDiskEntry {
++  u64 hash;
++  u64 dat_offset;
++  u32 packed_size;
++  u32 payload_xxh3_lo;
++  u16 width;
++  u16 height;
++  u8 mip_count;
++  u8 quality_tier;
++  u8 flags;
++  u8 reserved;
++  float micro_variance;
++  u32 pad0;
++};
++static_assert(sizeof(OfflineNormalDiskEntry) == 40);
++
++struct OfflineSpecDiskEntry {
++  u64 hash;
++  u64 dat_offset;
++  u32 packed_size;
++  u32 payload_xxh3_lo;
++  u16 width;
++  u16 height;
++  u8 mip_count;
++  u8 quality_tier;
++  u8 flags;
++  u8 reserved;
++  u32 pad0;
++  u32 pad1;
++};
++static_assert(sizeof(OfflineSpecDiskEntry) == 40);
++
++inline u32 OfflineByteSwap32(u32 v) {
++  return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) | ((v & 0x00FF0000u) >> 8) |
++         ((v & 0xFF000000u) >> 24);
++}
++
++u8 OfflineCalcMipCount(u32 w, u32 h) {
++  u32 m = std::max(w, h);
++  u8 count = 1;
++  while (m > 1u && count < 12u) {
++    m >>= 1u;
++    ++count;
++  }
++  return count;
++}
++
++bool OfflineWriteAtomic(const std::filesystem::path& path, const void* data, size_t size) {
++  std::filesystem::path tmp = path;
++  tmp += L".tmp";
++  {
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    if (!out) {
++      return false;
++    }
++    if (size > 0) {
++      out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
++    }
++    out.flush();
++    if (!out) {
++      return false;
++    }
++  }
++  if (!MoveFileExW(tmp.c_str(), path.c_str(),
++                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++    std::error_code ec;
++    std::filesystem::remove(tmp, ec);
++    return false;
++  }
++  return true;
++}
++
++void OfflineApplyXenosEndianSwap(u8* dst, const u8* src, size_t bytes, xenos::Endian endian) {
++  if (endian == xenos::Endian::k8in16) {
++    for (size_t i = 0; i + 1 < bytes; i += 2) {
++      dst[i] = src[i + 1];
++      dst[i + 1] = src[i];
++    }
++    if (bytes & 1u) {
++      dst[bytes - 1] = src[bytes - 1];
++    }
++  } else if (endian == xenos::Endian::k8in32) {
++    for (size_t i = 0; i + 3 < bytes; i += 4) {
++      dst[i] = src[i + 3];
++      dst[i + 1] = src[i + 2];
++      dst[i + 2] = src[i + 1];
++      dst[i + 3] = src[i];
++    }
++  } else if (endian == xenos::Endian::k16in32) {
++    for (size_t i = 0; i + 3 < bytes; i += 4) {
++      dst[i] = src[i + 2];
++      dst[i + 1] = src[i + 3];
++      dst[i + 2] = src[i];
++      dst[i + 3] = src[i + 1];
++    }
++  } else {
++    std::memcpy(dst, src, bytes);
++  }
++}
++
++void OfflineDecodeRgb565(u16 c, u8& r, u8& g, u8& b) {
++  const u32 r5 = (c >> 11) & 31u;
++  const u32 g6 = (c >> 5) & 63u;
++  const u32 b5 = c & 31u;
++  r = static_cast<u8>((r5 << 3) | (r5 >> 2));
++  g = static_cast<u8>((g6 << 2) | (g6 >> 4));
++  b = static_cast<u8>((b5 << 3) | (b5 >> 2));
++}
++
++void OfflineDecodeBc1Block(const u8 block[8], u8 out_rgba[16 * 4], bool is_dxt1_mode) {
++  const u16 c0 = static_cast<u16>(block[0] | (block[1] << 8));
++  const u16 c1 = static_cast<u16>(block[2] | (block[3] << 8));
++  u8 pal[4][4]{};
++  OfflineDecodeRgb565(c0, pal[0][0], pal[0][1], pal[0][2]);
++  pal[0][3] = 255;
++  OfflineDecodeRgb565(c1, pal[1][0], pal[1][1], pal[1][2]);
++  pal[1][3] = 255;
++  if (!is_dxt1_mode || c0 > c1) {
++    for (int ch = 0; ch < 3; ++ch) {
++      pal[2][ch] = static_cast<u8>((2u * pal[0][ch] + pal[1][ch] + 1u) / 3u);
++      pal[3][ch] = static_cast<u8>((pal[0][ch] + 2u * pal[1][ch] + 1u) / 3u);
++    }
++    pal[2][3] = 255;
++    pal[3][3] = 255;
++  } else {
++    for (int ch = 0; ch < 3; ++ch) {
++      pal[2][ch] = static_cast<u8>((pal[0][ch] + pal[1][ch]) / 2u);
++      pal[3][ch] = 0;
++    }
++    pal[2][3] = 255;
++    pal[3][3] = 0;
++  }
++  const u32 bits = static_cast<u32>(block[4]) | (static_cast<u32>(block[5]) << 8) |
++                   (static_cast<u32>(block[6]) << 16) | (static_cast<u32>(block[7]) << 24);
++  for (int i = 0; i < 16; ++i) {
++    const u32 idx = (bits >> (i * 2)) & 3u;
++    out_rgba[i * 4 + 0] = pal[idx][0];
++    out_rgba[i * 4 + 1] = pal[idx][1];
++    out_rgba[i * 4 + 2] = pal[idx][2];
++    out_rgba[i * 4 + 3] = pal[idx][3];
++  }
++}
++
++void OfflineDecodeBc3Block(const u8 block[16], u8 out_rgba[16 * 4]) {
++  OfflineDecodeBc1Block(block + 8, out_rgba, false);
++  const u8 a0 = block[0];
++  const u8 a1 = block[1];
++  u8 apal[8]{};
++  apal[0] = a0;
++  apal[1] = a1;
++  if (a0 > a1) {
++    for (int i = 1; i <= 6; ++i) {
++      apal[i + 1] = static_cast<u8>(((7 - i) * a0 + i * a1 + 3) / 7);
++    }
++  } else {
++    for (int i = 1; i <= 4; ++i) {
++      apal[i + 1] = static_cast<u8>(((5 - i) * a0 + i * a1 + 2) / 5);
++    }
++    apal[6] = 0;
++    apal[7] = 255;
++  }
++  u64 abits = 0;
++  for (int i = 0; i < 6; ++i) {
++    abits |= static_cast<u64>(block[2 + i]) << (i * 8);
++  }
++  for (int i = 0; i < 16; ++i) {
++    out_rgba[i * 4 + 3] = apal[(abits >> (i * 3)) & 7u];
++  }
++}
++
++void OfflineDecodeBc2Block(const u8 block[16], u8 out_rgba[16 * 4]) {
++  OfflineDecodeBc1Block(block + 8, out_rgba, false);
++  for (int i = 0; i < 16; ++i) {
++    const u8 nibble = (block[i >> 1] >> ((i & 1) * 4)) & 0xFu;
++    out_rgba[i * 4 + 3] = static_cast<u8>((nibble << 4) | nibble);
++  }
++}
++
++void OfflineApplyHostSwizzle(u8 px[4], u32 host_swizzle) {
++  if (host_swizzle == xenos::REXGPU_SWIZZLE_RGBA) {
++    return;
++  }
++  const u8 src[4] = {px[0], px[1], px[2], px[3]};
++  for (u32 c = 0; c < 4; ++c) {
++    const u32 sel = (host_swizzle >> (c * 3)) & 0x7u;
++    if (sel < 4u) {
++      px[c] = src[sel];
++    } else if (sel == 4u) {
++      px[c] = 0u;
++    } else {
++      px[c] = 255u;
++    }
++  }
++}
++
++struct DecodedXprTextureMeta {
++  u64 content_hash = 0;
++  u32 width = 0;
++  u32 height = 0;
++  xenos::TextureFormat format = xenos::TextureFormat::k_DXT1;
++  xenos::Endian endianness = xenos::Endian::kNone;
++  u32 host_swizzle = xenos::REXGPU_SWIZZLE_RGBA;
++  bool tiled = false;
++  u32 row_pitch_bytes = 0;
++  u32 guest_base_size = 0;
++  u32 bytes_per_block_log2 = 3;
++};
++
++bool OfflineParseXprTextureMeta(const u32 fetch_dwords_be[6], const u8* data, u32 data_size,
++                                DecodedXprTextureMeta& out) {
++  if (!data || data_size == 0) {
++    return false;
++  }
++  xenos::TextureFetch fetch{};
++  fetch.dword_0 = OfflineByteSwap32(fetch_dwords_be[0]);
++  fetch.dword_1 = OfflineByteSwap32(fetch_dwords_be[1]);
++  fetch.dword_2 = OfflineByteSwap32(fetch_dwords_be[2]);
++  fetch.dword_3 = OfflineByteSwap32(fetch_dwords_be[3]);
++  fetch.dword_4 = OfflineByteSwap32(fetch_dwords_be[4]);
++  fetch.dword_5 = OfflineByteSwap32(fetch_dwords_be[5]);
++  // Offline XPRs have base_address==0 prior to Xbox 360 kernel fixup; patch to a dummy non-zero
++  // page so GetSubresourcesFromFetchConstant returns the base mip dimensions accurately.
++  if (fetch.base_address == 0) {
++    fetch.base_address = 1;
++  }
++  if (fetch.dimension != xenos::DataDimension::k2DOrStacked) {
++    return false;
++  }
++  u32 w_m1 = 0, h_m1 = 0, d_m1 = 0, base_page = 0, mip_page = 0, mip_max = 0;
++  xenos::GetSubresourcesFromFetchConstant(fetch, &w_m1, &h_m1, &d_m1, &base_page, &mip_page,
++                                          nullptr, &mip_max);
++  if (d_m1 != 0) {
++    return false;
++  }
++  const u32 w = w_m1 + 1u;
++  const u32 h = h_m1 + 1u;
++  if (w < 32u || h < 32u || w > 2048u || h > 2048u || (w & 3u) != 0u || (h & 3u) != 0u) {
++    return false;
++  }
++
++  xenos::TextureFormat fmt = xenos::GetBaseFormat(fetch.format);
++  u32 bpb_log2 = 0;
++  switch (fmt) {
++    case xenos::TextureFormat::k_DXT1:
++      bpb_log2 = 3;  // 8 bytes / 4x4 block
++      break;
++    case xenos::TextureFormat::k_DXT2_3:
++    case xenos::TextureFormat::k_DXT4_5:
++      bpb_log2 = 4;  // 16 bytes / 4x4 block
++      break;
++    case xenos::TextureFormat::k_8_8_8_8:
++      bpb_log2 = 2;  // 4 bytes / texel
++      break;
++    default:
++      return false;
++  }
++
++  const xenos::GuestTextureLayout layout = xenos::GetGuestTextureLayout(
++      fetch.dimension, fetch.pitch, w, h, 1u, fetch.tiled != 0, fmt, fetch.packed_mips != 0,
++      /*has_base=*/true, mip_max);
++  const u32 guest_base_size = layout.base.level_data_extent_bytes;
++  if (guest_base_size == 0 || guest_base_size > data_size) {
++    return false;
++  }
++
++  const u32 host_swizzle =
++      TextureCache::GuestToHostSwizzle(fetch.swizzle, xenos::REXGPU_SWIZZLE_RGBA);
++
++  // Exact match to AcfaSyntheticNormalCache::ComputeTextureContentHash / AcfaSynthSpecCache.
++  struct ContentHashHeader {
++    u32 width;
++    u32 height;
++    u32 format;
++    u32 endianness;
++    u32 host_swizzle;
++    u32 guest_base_size;
++  } hdr{w, h, static_cast<u32>(fmt), static_cast<u32>(fetch.endianness), host_swizzle,
++        guest_base_size};
++
++  XXH3_state_t state;
++  XXH3_64bits_reset(&state);
++  XXH3_64bits_update(&state, &hdr, sizeof(hdr));
++  XXH3_64bits_update(&state, data, guest_base_size);
++  u64 digest = XXH3_64bits_digest(&state);
++  if (digest == 0) {
++    digest = 1;
++  }
++
++  out.content_hash = digest;
++  out.width = w;
++  out.height = h;
++  out.format = fmt;
++  out.endianness = fetch.endianness;
++  out.host_swizzle = host_swizzle;
++  out.tiled = fetch.tiled != 0;
++  out.row_pitch_bytes = layout.base.row_pitch_bytes;
++  out.guest_base_size = guest_base_size;
++  out.bytes_per_block_log2 = bpb_log2;
++  return true;
++}
++
++bool OfflineDecodeXprToRgba8(const DecodedXprTextureMeta& meta, const u8* data, u32 data_size,
++                             std::vector<u8>& out_rgba8) {
++  out_rgba8.assign(static_cast<size_t>(meta.width) * meta.height * 4u, 0u);
++  const u32 bpb = 1u << meta.bytes_per_block_log2;
++  const u32 pitch_blocks = meta.row_pitch_bytes >> meta.bytes_per_block_log2;
++
++  if (meta.format == xenos::TextureFormat::k_8_8_8_8) {
++    for (u32 y = 0; y < meta.height; ++y) {
++      for (u32 x = 0; x < meta.width; ++x) {
++        const u32 off = meta.tiled
++                            ? static_cast<u32>(xenos::GetTiledOffset2D(
++                                  static_cast<i32>(x), static_cast<i32>(y), pitch_blocks,
++                                  meta.bytes_per_block_log2))
++                            : (y * meta.row_pitch_bytes + (x << 2));
++        if (off + 4u > data_size) {
++          continue;
++        }
++        u8 px[4]{};
++        OfflineApplyXenosEndianSwap(px, data + off, 4, meta.endianness);
++        OfflineApplyHostSwizzle(px, meta.host_swizzle);
++        std::memcpy(&out_rgba8[(static_cast<size_t>(y) * meta.width + x) * 4u], px, 4);
++      }
++    }
++    return true;
++  }
++
++  const u32 bx_count = meta.width >> 2;
++  const u32 by_count = meta.height >> 2;
++  u8 swapped[16]{};
++  u8 block_rgba[16 * 4]{};
++  for (u32 by = 0; by < by_count; ++by) {
++    for (u32 bx = 0; bx < bx_count; ++bx) {
++      const u32 off = meta.tiled
++                          ? static_cast<u32>(xenos::GetTiledOffset2D(
++                                static_cast<i32>(bx), static_cast<i32>(by), pitch_blocks,
++                                meta.bytes_per_block_log2))
++                          : (by * meta.row_pitch_bytes + (bx << meta.bytes_per_block_log2));
++      if (off + bpb > data_size) {
++        continue;
++      }
++      OfflineApplyXenosEndianSwap(swapped, data + off, bpb, meta.endianness);
++      if (meta.format == xenos::TextureFormat::k_DXT1) {
++        OfflineDecodeBc1Block(swapped, block_rgba, true);
++      } else if (meta.format == xenos::TextureFormat::k_DXT2_3) {
++        OfflineDecodeBc2Block(swapped, block_rgba);
++      } else {
++        OfflineDecodeBc3Block(swapped, block_rgba);
++      }
++      for (u32 py = 0; py < 4; ++py) {
++        const u32 y = by * 4u + py;
++        for (u32 px_i = 0; px_i < 4; ++px_i) {
++          const u32 x = bx * 4u + px_i;
++          u8* dst_px = &out_rgba8[(static_cast<size_t>(y) * meta.width + x) * 4u];
++          std::memcpy(dst_px, &block_rgba[(py * 4u + px_i) * 4u], 4);
++          OfflineApplyHostSwizzle(dst_px, meta.host_swizzle);
++        }
++      }
++    }
++  }
++  return true;
++}
++
++template <typename EntryT>
++void LoadOfflineDiskIndex(const std::filesystem::path& idx_path,
++                          const std::filesystem::path& dat_path, u32 magic, u32 fmt_ver,
++                          u32 gen_ver, bool hash_includes_header,
++                          std::unordered_map<u64, EntryT>& out_map, u64& out_dat_size) {
++  out_map.clear();
++  out_dat_size = 0;
++  std::error_code ec;
++  if (!std::filesystem::exists(idx_path, ec) || !std::filesystem::exists(dat_path, ec)) {
++    return;
++  }
++  const u64 actual_dat_size = std::filesystem::file_size(dat_path, ec);
++  if (ec) {
++    return;
++  }
++  std::ifstream in(idx_path, std::ios::binary);
++  if (!in) {
++    return;
++  }
++  OfflineDiskIndexHeader hdr{};
++  in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
++  if (!in || hdr.magic != magic || hdr.format_version != fmt_ver ||
++      hdr.generator_version != gen_ver || hdr.dat_size > actual_dat_size ||
++      hdr.entry_count > 100000u) {
++    return;
++  }
++  std::vector<EntryT> entries(hdr.entry_count);
++  if (hdr.entry_count > 0) {
++    in.read(reinterpret_cast<char*>(entries.data()),
++            static_cast<std::streamsize>(entries.size() * sizeof(EntryT)));
++    if (!in) {
++      return;
++    }
++  }
++  u64 computed = 0;
++  if (hash_includes_header) {
++    XXH3_state_t xxh;
++    XXH3_64bits_reset(&xxh);
++    XXH3_64bits_update(&xxh, &hdr.format_version, sizeof(hdr.format_version));
++    XXH3_64bits_update(&xxh, &hdr.generator_version, sizeof(hdr.generator_version));
++    XXH3_64bits_update(&xxh, &hdr.entry_count, sizeof(hdr.entry_count));
++    XXH3_64bits_update(&xxh, &hdr.dat_size, sizeof(hdr.dat_size));
++    if (!entries.empty()) {
++      XXH3_64bits_update(&xxh, entries.data(), entries.size() * sizeof(EntryT));
++    }
++    computed = XXH3_64bits_digest(&xxh);
++  } else {
++    computed = entries.empty() ? 0ull
++                               : XXH3_64bits(entries.data(), entries.size() * sizeof(EntryT));
++  }
++  if (computed != hdr.index_xxh3) {
++    return;
++  }
++  for (const auto& e : entries) {
++    if (e.hash != 0 && e.packed_size <= actual_dat_size &&
++        e.dat_offset <= actual_dat_size - e.packed_size) {
++      out_map[e.hash] = e;
++    }
++  }
++  out_dat_size = actual_dat_size;
++}
++
++template <typename EntryT>
++void SaveOfflineDiskIndex(const std::filesystem::path& idx_path, u32 magic, u32 fmt_ver,
++                          u32 gen_ver, bool hash_includes_header,
++                          const std::unordered_map<u64, EntryT>& map, u64 dat_size) {
++  std::vector<EntryT> entries;
++  entries.reserve(map.size());
++  for (const auto& [h, e] : map) {
++    entries.push_back(e);
++  }
++  OfflineDiskIndexHeader hdr{};
++  hdr.magic = magic;
++  hdr.format_version = fmt_ver;
++  hdr.generator_version = gen_ver;
++  hdr.entry_count = static_cast<u32>(entries.size());
++  hdr.dat_size = dat_size;
++  if (hash_includes_header) {
++    XXH3_state_t xxh;
++    XXH3_64bits_reset(&xxh);
++    XXH3_64bits_update(&xxh, &hdr.format_version, sizeof(hdr.format_version));
++    XXH3_64bits_update(&xxh, &hdr.generator_version, sizeof(hdr.generator_version));
++    XXH3_64bits_update(&xxh, &hdr.entry_count, sizeof(hdr.entry_count));
++    XXH3_64bits_update(&xxh, &hdr.dat_size, sizeof(hdr.dat_size));
++    if (!entries.empty()) {
++      XXH3_64bits_update(&xxh, entries.data(), entries.size() * sizeof(EntryT));
++    }
++    hdr.index_xxh3 = XXH3_64bits_digest(&xxh);
++  } else {
++    hdr.index_xxh3 = entries.empty()
++                         ? 0ull
++                         : XXH3_64bits(entries.data(), entries.size() * sizeof(EntryT));
++  }
++  std::vector<u8> buf(sizeof(hdr) + entries.size() * sizeof(EntryT));
++  std::memcpy(buf.data(), &hdr, sizeof(hdr));
++  if (!entries.empty()) {
++    std::memcpy(buf.data() + sizeof(hdr), entries.data(), entries.size() * sizeof(EntryT));
++  }
++  OfflineWriteAtomic(idx_path, buf.data(), buf.size());
++}
++
++}  // namespace
++
++OfflineNeuralBakeResult RunOfflineNeuralPbrBake(const OfflineNeuralBakeParams& params,
++                                                const OfflineXprTextureView* textures,
++                                                size_t texture_count,
++                                                const OfflinePrecompileCallbacks* callbacks) {
++  OfflineNeuralBakeResult out{};
++  auto report = [&](const char* stage, u32 done, u32 total, const std::string& detail) {
++    if (callbacks && callbacks->on_progress) {
++      callbacks->on_progress(callbacks->user_data, stage, done, total,
++                             detail.empty() ? nullptr : detail.c_str());
++    }
++  };
++  auto set_error = [&](const std::string& msg) {
++    out.ok = false;
++    std::snprintf(out.error, sizeof(out.error), "%s", msg.c_str());
++  };
++
++  if (!params.cache_root || !params.cache_root[0]) {
++    set_error("cache_root is required for offline neural PBR bake.");
++    return out;
++  }
++
++  const std::filesystem::path cache_root(params.cache_root);
++  const std::filesystem::path exe_dir =
++      (params.exe_dir && params.exe_dir[0]) ? std::filesystem::path(params.exe_dir)
++                                            : std::filesystem::path();
++
++  // Resolve exact dGPU LUID matching acfa.exe on hybrid laptops.
++  u64 adapter_luid = 0;
++  {
++    D3D12Settings d3d12_settings;
++    auto provider = D3D12Provider::Create(params.adapter_index, d3d12_settings, /*headless=*/true);
++    if (provider && provider->GetDevice()) {
++      const LUID luid = provider->GetDevice()->GetAdapterLuid();
++      adapter_luid = (static_cast<u64>(static_cast<u32>(luid.HighPart)) << 32) |
++                     static_cast<u64>(luid.LowPart);
++    }
++  }
++
++  report("Initializing Neural PBR Runtime", 0, 1, "Loading DirectML + ONNX models");
++
++  std::unique_ptr<AcfaNeuralNormalRefiner> normal_refiner;
++  std::unique_ptr<AcfaNeuralSpecRefiner> spec_refiner;
++
++  if (params.bake_normals != 0u) {
++    normal_refiner = std::make_unique<AcfaNeuralNormalRefiner>();
++    if (normal_refiner->Initialize(cache_root, exe_dir, adapter_luid)) {
++      AcfaNeuralRefineConfig cfg{};
++      cfg.pacing_mode = 2;  // Fast (0ms sleep) for offline batching
++      normal_refiner->UpdateConfig(cfg);
++      normal_refiner->ResetQueue(1u);
++      if (normal_refiner->GetStatus() == AcfaNeuralStatus::kReadyDirectML) {
++        out.used_directml = true;
++      }
++    } else {
++      normal_refiner.reset();
++    }
++  }
++  if (params.bake_speculars != 0u) {
++    spec_refiner = std::make_unique<AcfaNeuralSpecRefiner>();
++    if (spec_refiner->Initialize(cache_root, exe_dir, adapter_luid)) {
++      AcfaNeuralSpecConfig cfg{};
++      cfg.pacing_mode = 2;  // Fast (0ms sleep) for offline batching
++      spec_refiner->UpdateConfig(cfg);
++      spec_refiner->ResetQueue(1u);
++      if (spec_refiner->GetStatus() == AcfaNeuralSpecStatus::kReadyDirectML) {
++        out.used_directml = true;
++      }
++    } else {
++      spec_refiner.reset();
++    }
++  }
++
++  if (!normal_refiner && !spec_refiner) {
++    set_error(
++        "ONNX Runtime / DirectML DLLs or models/ (.onnx) were not found next to "
++        "acfa_shader_compiler.exe.");
++    return out;
++  }
++
++  const std::filesystem::path normals_dir = cache_root / L"normals";
++  const std::filesystem::path normals_idx_path = normals_dir / L"acfa_normals.idx";
++  const std::filesystem::path normals_dat_path = normals_dir / L"acfa_normals.dat";
++  const std::filesystem::path spec_dir = cache_root / L"speculars";
++  const std::filesystem::path spec_idx_path = spec_dir / L"acfa_speculars.idx";
++  const std::filesystem::path spec_dat_path = spec_dir / L"acfa_speculars.dat";
++
++  std::error_code ec;
++  std::filesystem::create_directories(normals_dir, ec);
++  std::filesystem::create_directories(spec_dir, ec);
++
++  std::unordered_map<u64, OfflineNormalDiskEntry> normal_index;
++  u64 normal_dat_size = 0;
++  std::unordered_map<u64, OfflineSpecDiskEntry> spec_index;
++  u64 spec_dat_size = 0;
++
++  if (params.force_rebuild != 0u) {
++    if (normal_refiner) {
++      std::filesystem::remove(normals_idx_path, ec);
++      std::filesystem::remove(normals_dat_path, ec);
++    }
++    if (spec_refiner) {
++      std::filesystem::remove(spec_idx_path, ec);
++      std::filesystem::remove(spec_dat_path, ec);
++    }
++  } else {
++    if (normal_refiner) {
++      LoadOfflineDiskIndex(normals_idx_path, normals_dat_path, kNormalDiskMagic, kNormalDiskFmtVer,
++                           kNormalDiskGenVer, /*hash_includes_header=*/true, normal_index,
++                           normal_dat_size);
++    }
++    if (spec_refiner) {
++      LoadOfflineDiskIndex(spec_idx_path, spec_dat_path, kSpecDiskMagic, kSpecDiskFmtVer,
++                           kSpecDiskGenVer, /*hash_includes_header=*/false, spec_index,
++                           spec_dat_size);
++    }
++  }
++
++  struct BakeCandidate {
++    size_t view_idx = 0;
++    DecodedXprTextureMeta tf0_meta{};
++    bool has_tf1 = false;
++    DecodedXprTextureMeta tf1_meta{};
++    u64 spec_hash = 0;
++    bool need_normal = false;
++    bool need_spec = false;
++  };
++
++  std::unordered_set<u64, rex::IdentityHasher<u64>> seen_tf0;
++  std::unordered_set<u64, rex::IdentityHasher<u64>> seen_spec;
++  std::vector<BakeCandidate> todo;
++  todo.reserve(texture_count);
++
++  for (size_t i = 0; i < texture_count; ++i) {
++    const OfflineXprTextureView& v = textures[i];
++    DecodedXprTextureMeta tf0_meta{};
++    if (!OfflineParseXprTextureMeta(v.tf0_fetch_dwords_be, v.tf0_data, v.tf0_data_size, tf0_meta)) {
++      continue;
++    }
++
++    DecodedXprTextureMeta tf1_meta{};
++    bool valid_tf1 = false;
++    if (v.has_tf1 && v.tf1_data && v.tf1_data_size > 0) {
++      valid_tf1 =
++          OfflineParseXprTextureMeta(v.tf1_fetch_dwords_be, v.tf1_data, v.tf1_data_size, tf1_meta);
++    }
++    const u64 spec_hash =
++        valid_tf1 ? AcfaSynthSpecCache::MixHash(tf0_meta.content_hash, tf1_meta.content_hash)
++                  : tf0_meta.content_hash;
++
++    const bool first_tf0 = seen_tf0.insert(tf0_meta.content_hash).second;
++    const bool first_spec = seen_spec.insert(spec_hash).second;
++    if (!first_tf0 && !first_spec) {
++      continue;
++    }
++
++    BakeCandidate c{};
++    c.view_idx = i;
++    c.tf0_meta = tf0_meta;
++    c.has_tf1 = valid_tf1;
++    c.tf1_meta = tf1_meta;
++    c.spec_hash = spec_hash;
++
++    if (normal_refiner && first_tf0 && !v.has_native_normal_sibling) {
++      auto it = normal_index.find(tf0_meta.content_hash);
++      if (it != normal_index.end() &&
++          it->second.quality_tier >= AcfaSyntheticNormalCache::kQualityTierNeural) {
++        ++out.normals_skipped_cached;
++      } else {
++        c.need_normal = true;
++      }
++    }
++    if (spec_refiner && first_spec) {
++      auto it = spec_index.find(spec_hash);
++      if (it != spec_index.end() &&
++          it->second.quality_tier >= AcfaSynthSpecCache::kQualityTierNeural) {
++        ++out.speculars_skipped_cached;
++      } else {
++        c.need_spec = true;
++      }
++    }
++    if (c.need_normal || c.need_spec) {
++      todo.push_back(c);
++    }
++  }
++
++  out.total_unique_textures = static_cast<u32>(seen_tf0.size());
++
++  auto flush_normal_results = [&](bool force_index_save, u32& dirty_count) {
++    if (!normal_refiner) return;
++    auto results = normal_refiner->PopCompletedResults(64);
++    if (!results.empty()) {
++      std::ofstream dat(normals_dat_path, std::ios::binary | std::ios::app);
++      if (dat) {
++        dat.seekp(0, std::ios::end);
++        u64 cursor = static_cast<u64>(dat.tellp());
++        for (const auto& r : results) {
++          if (r.packed_bc5.empty()) continue;
++          dat.write(reinterpret_cast<const char*>(r.packed_bc5.data()),
++                    static_cast<std::streamsize>(r.packed_bc5.size()));
++          if (!dat) break;
++          OfflineNormalDiskEntry e{};
++          e.hash = r.hash;
++          e.dat_offset = cursor;
++          e.packed_size = static_cast<u32>(r.packed_bc5.size());
++          e.payload_xxh3_lo =
++              static_cast<u32>(XXH3_64bits(r.packed_bc5.data(), r.packed_bc5.size()) & 0xFFFFFFFFu);
++          e.width = static_cast<u16>(r.width);
++          e.height = static_cast<u16>(r.height);
++          e.mip_count = r.mip_count;
++          e.quality_tier = AcfaSyntheticNormalCache::kQualityTierNeural;
++          e.micro_variance = r.micro_variance;
++          normal_index[e.hash] = e;
++          cursor += e.packed_size;
++          ++out.normals_baked;
++          ++dirty_count;
++        }
++        dat.flush();
++        if (dat) {
++          normal_dat_size = cursor;
++        }
++      }
++    }
++    if (dirty_count > 0 && (force_index_save || dirty_count >= 32u)) {
++      SaveOfflineDiskIndex(normals_idx_path, kNormalDiskMagic, kNormalDiskFmtVer, kNormalDiskGenVer,
++                           /*hash_includes_header=*/true, normal_index, normal_dat_size);
++      dirty_count = 0;
++    }
++  };
++
++  auto flush_spec_results = [&](bool force_index_save, u32& dirty_count) {
++    if (!spec_refiner) return;
++    auto results = spec_refiner->PopCompletedResults(64);
++    if (!results.empty()) {
++      std::ofstream dat(spec_dat_path, std::ios::binary | std::ios::app);
++      if (dat) {
++        dat.seekp(0, std::ios::end);
++        u64 cursor = static_cast<u64>(dat.tellp());
++        for (const auto& r : results) {
++          if (r.packed_bc3.empty()) continue;
++          dat.write(reinterpret_cast<const char*>(r.packed_bc3.data()),
++                    static_cast<std::streamsize>(r.packed_bc3.size()));
++          if (!dat) break;
++          OfflineSpecDiskEntry e{};
++          e.hash = r.content_hash;
++          e.dat_offset = cursor;
++          e.packed_size = static_cast<u32>(r.packed_bc3.size());
++          e.payload_xxh3_lo =
++              static_cast<u32>(XXH3_64bits(r.packed_bc3.data(), r.packed_bc3.size()) & 0xFFFFFFFFu);
++          e.width = r.width;
++          e.height = r.height;
++          e.mip_count = r.mip_count;
++          e.quality_tier = AcfaSynthSpecCache::kQualityTierNeural;
++          spec_index[e.hash] = e;
++          cursor += e.packed_size;
++          ++out.speculars_baked;
++          ++dirty_count;
++        }
++        dat.flush();
++        if (dat) {
++          spec_dat_size = cursor;
++        }
++      }
++    }
++    if (dirty_count > 0 && (force_index_save || dirty_count >= 32u)) {
++      SaveOfflineDiskIndex(spec_idx_path, kSpecDiskMagic, kSpecDiskFmtVer, kSpecDiskGenVer,
++                           /*hash_includes_header=*/false, spec_index, spec_dat_size);
++      dirty_count = 0;
++    }
++  };
++
++  const u32 total_jobs = static_cast<u32>(todo.size());
++  u32 total_bake_ops = 0;
++  for (const auto& c : todo) {
++    if (c.need_normal) ++total_bake_ops;
++    if (c.need_spec) ++total_bake_ops;
++  }
++  const u32 progress_total = std::max<u32>(total_bake_ops, 1u);
++  u32 last_reported_done = UINT32_MAX;
++  auto report_bake_progress = [&](bool force_emit) {
++    const u32 done_ops = std::min<u32>(out.normals_baked + out.speculars_baked, progress_total);
++    if (force_emit || done_ops != last_reported_done) {
++      last_reported_done = done_ops;
++      report("Baking Neural PBR Textures", done_ops, progress_total,
++             std::format("normals={} specs={} ({} cached)", out.normals_baked, out.speculars_baked,
++                         out.normals_skipped_cached + out.speculars_skipped_cached));
++    }
++  };
++  report("Baking Neural PBR Textures", 0, progress_total,
++         std::format("{} textures ({} ops to bake; {} cached)", total_jobs, total_bake_ops,
++                     out.normals_skipped_cached + out.speculars_skipped_cached));
++
++  u32 normal_dirty = 0;
++  u32 spec_dirty = 0;
++  std::vector<u8> tf0_rgba8;
++  std::vector<u8> tf1_rgba8;
++
++  for (u32 idx = 0; idx < total_jobs; ++idx) {
++    const BakeCandidate& c = todo[idx];
++    const OfflineXprTextureView& v = textures[c.view_idx];
++
++    if (!OfflineDecodeXprToRgba8(c.tf0_meta, v.tf0_data, v.tf0_data_size, tf0_rgba8)) {
++      ++out.failed_textures;
++      continue;
++    }
++
++    const u8 mips = OfflineCalcMipCount(c.tf0_meta.width, c.tf0_meta.height);
++
++    // Back-pressure so CPU decode stays ~8 jobs ahead of DirectML GPU inference.
++    while ((normal_refiner && normal_refiner->GetPendingJobCount() >= 8u) ||
++           (spec_refiner && spec_refiner->GetPendingJobCount() >= 8u)) {
++      flush_normal_results(false, normal_dirty);
++      flush_spec_results(false, spec_dirty);
++      report_bake_progress(false);
++      std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++
++    if (c.need_normal && normal_refiner) {
++      AcfaNeuralRefineJob nj{};
++      nj.hash = c.tf0_meta.content_hash;
++      nj.width = c.tf0_meta.width;
++      nj.height = c.tf0_meta.height;
++      nj.mip_count = mips;
++      nj.generation_epoch = 1u;
++      nj.albedo_rgba8 = tf0_rgba8;
++      if (!normal_refiner->EnqueueJob(std::move(nj))) {
++        ++out.failed_textures;
++      }
++    }
++
++    if (c.need_spec && spec_refiner) {
++      AcfaNeuralSpecJob sj{};
++      sj.content_hash = c.spec_hash;
++      sj.generation_epoch = 1u;
++      sj.width = c.tf0_meta.width;
++      sj.height = c.tf0_meta.height;
++      sj.mip_count = mips;
++      sj.has_tf1 = 0;
++      sj.albedo_spec_rgba8 = tf0_rgba8;
++      if (c.has_tf1 && OfflineDecodeXprToRgba8(c.tf1_meta, v.tf1_data, v.tf1_data_size, tf1_rgba8)) {
++        sj.has_tf1 = 1;
++        const u32 w = c.tf0_meta.width;
++        const u32 h = c.tf0_meta.height;
++        const u32 sw = c.tf1_meta.width;
++        const u32 sh = c.tf1_meta.height;
++        for (u32 y = 0; y < h; ++y) {
++          const u32 sy = (y * sh) / h;
++          for (u32 x = 0; x < w; ++x) {
++            const u32 sx = (x * sw) / w;
++            const u8* sp = &tf1_rgba8[(static_cast<size_t>(sy) * sw + sx) * 4u];
++            const float lum =
++                0.2126f * static_cast<float>(sp[0]) + 0.7152f * static_cast<float>(sp[1]) +
++                0.0722f * static_cast<float>(sp[2]);
++            sj.albedo_spec_rgba8[(static_cast<size_t>(y) * w + x) * 4u + 3u] =
++                static_cast<u8>(std::clamp(lum + 0.5f, 0.0f, 255.0f));
++          }
++        }
++      }
++      if (!spec_refiner->EnqueueJob(std::move(sj))) {
++        ++out.failed_textures;
++      }
++    }
++
++    flush_normal_results(false, normal_dirty);
++    flush_spec_results(false, spec_dirty);
++    report_bake_progress(false);
++  }
++
++  // Wait for all queued AND currently-executing DirectML jobs to finish cleanly.
++  while ((normal_refiner && !normal_refiner->IsIdle()) ||
++         (spec_refiner && !spec_refiner->IsIdle())) {
++    flush_normal_results(false, normal_dirty);
++    flush_spec_results(false, spec_dirty);
++    report_bake_progress(false);
++    std::this_thread::sleep_for(std::chrono::milliseconds(5));
++  }
++
++  // Drain any final completed results and flush atomic disk indices BEFORE Shutdown() clears queues.
++  flush_normal_results(/*force_index_save=*/true, normal_dirty);
++  flush_spec_results(/*force_index_save=*/true, spec_dirty);
++
++  if (normal_refiner) {
++    normal_refiner->Shutdown();
++  }
++  if (spec_refiner) {
++    spec_refiner->Shutdown();
++  }
++
++  report("Baking Neural PBR Textures", progress_total, progress_total,
++         std::format("normals={} specs={} ({} cached)", out.normals_baked, out.speculars_baked,
++                     out.normals_skipped_cached + out.speculars_skipped_cached));
++
++  out.ok = true;
++  return out;
 +}
 +
 +}  // namespace rex::gpu::d3d12

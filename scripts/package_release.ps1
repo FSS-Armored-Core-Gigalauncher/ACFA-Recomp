@@ -237,6 +237,74 @@ if ($XessSrc) {
     Write-Warning "Intel XeSS SDK 3.0.2 runtime DLLs not found; packaging without XeSS/XeLL binaries."
 }
 
+# Copy ONNX Runtime + DirectML runtime DLLs and Neural PBR models (DeepBump + 1x-PBRify) using explicit allowlists.
+$ExpectedOnnxDlls = @(
+    "onnxruntime.dll",
+    "DirectML.dll"
+)
+$OnnxDllCandidates = @(
+    (Join-Path $RepoRoot "thirdparty\onnxruntime-dml\bin"),
+    $AcfaBinDir
+)
+$OnnxDllSrc = $null
+foreach ($cand in $OnnxDllCandidates) {
+    if (Test-Path $cand) {
+        $allPresent = $true
+        foreach ($dllName in $ExpectedOnnxDlls) {
+            if (-not (Test-Path (Join-Path $cand $dllName))) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $OnnxDllSrc = $cand
+            break
+        }
+    }
+}
+if ($OnnxDllSrc) {
+    foreach ($dllName in $ExpectedOnnxDlls) {
+        Copy-Item (Join-Path $OnnxDllSrc $dllName) $StageDir
+    }
+} else {
+    Write-Warning "ONNX Runtime / DirectML DLLs not found; packaging without GPU neural PBR acceleration (will fall back to fast analytic synth)."
+}
+
+$ExpectedNeuralModels = @(
+    "deepbump256.onnx",
+    "1x-PBRify_RoughnessV2.onnx",
+    "1x-PBRify_Height.onnx"
+)
+$NeuralModelCandidates = @(
+    (Join-Path $RepoRoot "config\models"),
+    (Join-Path $AcfaBinDir "models")
+)
+$NeuralModelSrc = $null
+foreach ($cand in $NeuralModelCandidates) {
+    if (Test-Path $cand) {
+        $allPresent = $true
+        foreach ($mName in $ExpectedNeuralModels) {
+            if (-not (Test-Path (Join-Path $cand $mName))) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) {
+            $NeuralModelSrc = $cand
+            break
+        }
+    }
+}
+if ($NeuralModelSrc) {
+    $ModelsDst = Join-Path $StageDir "models"
+    New-Item -ItemType Directory -Force -Path $ModelsDst | Out-Null
+    foreach ($mName in $ExpectedNeuralModels) {
+        Copy-Item (Join-Path $NeuralModelSrc $mName) $ModelsDst
+    }
+} else {
+    Write-Warning "Neural PBR ONNX models not found; packaging without models/ directory."
+}
+
 # Copy clean config templates (NEVER copy out/build/.../acfa.toml).
 Copy-Item (Join-Path $RepoRoot "config\acfa.toml") $StageDir
 Copy-Item (Join-Path $RepoRoot "config\acfa_pso_catalog.xpso") $StageDir
