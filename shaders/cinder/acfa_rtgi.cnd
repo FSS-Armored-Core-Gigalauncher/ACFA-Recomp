@@ -1,0 +1,1815 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — DXR 1.1 Screen-Probe L1-SH RTGI Cartridge
+// Single-source Cinder (.cnd) graph (Mixed SM 6.5 DXR + SM 5.1 Compute):
+//   Passes:
+//     0. RtgiSkyCapture   (cs_5_1) — 16x8 zenith-centered live sky dome capture (4 KB)
+//     1. RtgiSkyResolve   (cs_5_1) — non-decaying world sky EMA + IndirectArgs clear
+//     2. RtgiProbePlace   (cs_5_1) — 8x8 tile primary + world-plane/actor split probes
+//     3. RtgiFinalizeArgs (cs_5_1) — race-free 2D ExecuteIndirect dispatch args (4K+ safe)
+//     4. RtgiTrace        (cs_6_5) — ExecuteIndirect 1-thread=1-ray LDS-reduced L1-SH DXR
+//     5. RtgiProbeFilter  (cs_5_1) — 3x3 plane-aware spatial + world/DynMV temporal filter
+//     6. RtgiGather       (cs_5_1) — 4-tile LDS probe cache + full-res Geomerics L1-SH
+//   Generates:
+//     - thirdparty/rexglue-sdk/src/gpu/xenos/d3d12/generated/acfa_rtgi.gen.hpp
+//     - shaders/bytecode/d3d12_5_1/acfa_rtgi_*_cs.h
+//     - shaders/bytecode/d3d12_6_5/acfa_rtgi_trace_cs.h
+//   Verified against profile("acfa"): Standard-Z, Left-Handed, D3D12 SM 6.5 / SM 5.1
+// ============================================================================
+
+effect AcfaRtgi
+    targets(dx12_sm65, dx12_sm51)
+    profile("acfa")
+
+include_hlsl("acfa_gi_common.hlsli");
+
+shared_hlsl {
+static const uint kRtgiSkyW = 16u;
+static const uint kRtgiSkyH = 8u;
+static const uint kRtgiSkyBins = 128u;
+static const uint kRtgiSkyStrideBytes = 32u;
+
+static const uint kRtgiGeomStrideBytes = 32u;
+static const uint kRtgiShStrideBytes = 32u;
+static const uint kRtgiTileHdrStrideBytes = 8u;
+static const uint kRtgiInvalidProbe = 0xFFFFFFFFu;
+static const uint kRtgiDispatchMaxX = 4096u;
+
+static const uint kRtgiFlagIsReversedZ = (1u << 0);
+static const uint kRtgiFlagHasGbufNormal = (1u << 1);
+static const uint kRtgiFlagHasDynVel = (1u << 2);
+static const uint kRtgiFlagSwapRb = (1u << 3);
+static const uint kRtgiFlagResetSky = (1u << 4);
+static const uint kRtgiFlagHasHistory = (1u << 5);
+static const uint kRtgiFlagCameraCut = (1u << 6);
+static const uint kRtgiFlagHasGiHash = (1u << 7);
+static const uint kRtgiFlagHasLighting = (1u << 8);
+static const uint kRtgiFlagHalfResGather = (1u << 9);
+static const uint kRtgiFlagHasGbufAlbedo = (1u << 10);
+
+static const uint kRtgiProbeFlagValid = (1u << 0);
+static const uint kRtgiProbeFlagDyn = (1u << 1);
+static const uint kRtgiProbeFlagSplit = (1u << 2);
+
+int2 RtgiClampPx(int2 px, uint2 sz) {
+  int2 maxC = int2((int)max(1u, sz.x) - 1, (int)max(1u, sz.y) - 1);
+  return clamp(px, int2(0, 0), maxC);
+}
+
+uint RtgiPcg(uint v) {
+  uint state = v * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+uint RtgiPcg2D(uint2 p) {
+  return RtgiPcg(p.x ^ RtgiPcg(p.y * 1664525u + 1013904223u));
+}
+
+// Zenith-centered octahedral encoding: +Y zenith sits at (0.5, 0.5) so upper hemisphere is seam-free.
+float2 RtgiOctEncodeZenith(float3 d) {
+  float3 n = float3(d.x, d.z, d.y);
+  float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+  float2 p = n.xy * invL1;
+  if (n.z < 0.0) {
+    float2 s = float2((p.x >= 0.0) ? 1.0 : -1.0, (p.y >= 0.0) ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return p * 0.5 + 0.5;
+}
+
+float3 RtgiOctDecodeZenith(float2 uv) {
+  float2 p = uv * 2.0 - 1.0;
+  float3 n = float3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+  if (n.z < 0.0) {
+    float2 s = float2((n.x >= 0.0) ? 1.0 : -1.0, (n.y >= 0.0) ? 1.0 : -1.0);
+    n.xy = (1.0 - abs(n.yx)) * s;
+  }
+  float3 d = float3(n.x, n.z, n.y);
+  return d * rsqrt(max(dot(d, d), 1e-12));
+}
+
+uint RtgiSkyBinFromDir(float3 d) {
+  float2 uv = saturate(RtgiOctEncodeZenith(d));
+  uint x = min((uint)(uv.x * float(kRtgiSkyW)), kRtgiSkyW - 1u);
+  uint y = min((uint)(uv.y * float(kRtgiSkyH)), kRtgiSkyH - 1u);
+  return y * kRtgiSkyW + x;
+}
+
+float3 RtgiSampleSkyBuf(ByteAddressBuffer skyBuf, float3 d) {
+  float2 uv = saturate(RtgiOctEncodeZenith(d));
+  float2 f = uv * float2(float(kRtgiSkyW), float(kRtgiSkyH)) - 0.5;
+  int2 p0 = int2(floor(f));
+  float2 w = saturate(f - float2(p0));
+  float3 acc = float3(0.0, 0.0, 0.0);
+  [unroll]
+  for (int oy = 0; oy <= 1; ++oy) {
+    [unroll]
+    for (int ox = 0; ox <= 1; ++ox) {
+      int2 c = clamp(p0 + int2(ox, oy), int2(0, 0), int2((int)kRtgiSkyW - 1, (int)kRtgiSkyH - 1));
+      uint bin = uint(c.y) * kRtgiSkyW + uint(c.x);
+      uint3 raw = skyBuf.Load3(bin * kRtgiSkyStrideBytes + 20u);
+      float3 rgb = asfloat(raw);
+      float bw = ((ox == 0) ? (1.0 - w.x) : w.x) * ((oy == 0) ? (1.0 - w.y) : w.y);
+      acc += rgb * bw;
+    }
+  }
+  return GiSanitizeRgb(acc, 12.0);
+}
+
+float3 RtgiSanitizeL1(float3 c, float maxAbs) {
+  uint3 bits = asuint(c);
+  if ((bits.x & 0x7F800000u) == 0x7F800000u) c.x = 0.0;
+  if ((bits.y & 0x7F800000u) == 0x7F800000u) c.y = 0.0;
+  if ((bits.z & 0x7F800000u) == 0x7F800000u) c.z = 0.0;
+  return clamp(c, float3(-maxAbs, -maxAbs, -maxAbs), float3(maxAbs, maxAbs, maxAbs));
+}
+
+uint2 RtgiPackHalf4(float4 v) {
+  uint x = f32tof16(v.x) & 0xFFFFu;
+  uint y = f32tof16(v.y) & 0xFFFFu;
+  uint z = f32tof16(v.z) & 0xFFFFu;
+  uint w = f32tof16(v.w) & 0xFFFFu;
+  return uint2(x | (y << 16u), z | (w << 16u));
+}
+
+float4 RtgiUnpackHalf4(uint2 p) {
+  return float4(f16tof32(p.x & 0xFFFFu),
+                f16tof32((p.x >> 16u) & 0xFFFFu),
+                f16tof32(p.y & 0xFFFFu),
+                f16tof32((p.y >> 16u) & 0xFFFFu));
+}
+
+uint RtgiPackHalf2(float2 v) {
+  return (f32tof16(v.x) & 0xFFFFu) | ((f32tof16(v.y) & 0xFFFFu) << 16u);
+}
+
+float2 RtgiUnpackHalf2(uint p) {
+  return float2(f16tof32(p & 0xFFFFu), f16tof32((p >> 16u) & 0xFFFFu));
+}
+
+void RtgiStoreProbeSh(RWByteAddressBuffer buf, uint probeIdx,
+                      float4 shR, float4 shG, float4 shB,
+                      float skyVis, float hitDist, float histLen, float aux) {
+  uint off = probeIdx * kRtgiShStrideBytes;
+  uint2 pR = RtgiPackHalf4(shR);
+  uint2 pG = RtgiPackHalf4(shG);
+  uint2 pB = RtgiPackHalf4(shB);
+  uint m0 = RtgiPackHalf2(float2(saturate(skyVis), clamp(hitDist, 0.0, 65000.0)));
+  uint m1 = RtgiPackHalf2(float2(clamp(histLen, 0.0, 255.0), aux));
+  buf.Store4(off + 0u, uint4(pR.x, pR.y, pG.x, pG.y));
+  buf.Store4(off + 16u, uint4(pB.x, pB.y, m0, m1));
+}
+
+void RtgiLoadProbeSh(ByteAddressBuffer buf, uint probeIdx,
+                     out float4 shR, out float4 shG, out float4 shB,
+                     out float skyVis, out float hitDist, out float histLen, out float aux) {
+  uint off = probeIdx * kRtgiShStrideBytes;
+  uint4 w0 = buf.Load4(off + 0u);
+  uint4 w1 = buf.Load4(off + 16u);
+  shR = RtgiUnpackHalf4(w0.xy);
+  shG = RtgiUnpackHalf4(w0.zw);
+  shB = RtgiUnpackHalf4(w1.xy);
+  float2 m0 = RtgiUnpackHalf2(w1.z);
+  float2 m1 = RtgiUnpackHalf2(w1.w);
+  skyVis = saturate(m0.x);
+  hitDist = max(m0.y, 0.0);
+  histLen = max(m1.x, 0.0);
+  aux = m1.y;
+}
+
+// Hybrid Linear / Geomerics non-negative L1 SH evaluation for uniform-hemisphere moments:
+//   m0 = mean(rad_i), m1 = mean(rad_i * dir_i)
+//   R0 = 0.5 * m0, R1 = 0.25 * m1
+//   Linear E(N)/pi = 0.5 * m0 + dot(m1, N) = R0 + 4 * dot(R1, N)
+//   Linear is exact (1.0 on uniform hemisphere) and strictly non-negative for r = |R1|/R0 <= 0.25.
+//   Blend smoothly into Geomerics only for concentrated directional lobes (r > 0.25).
+float RtgiEvalShChannel(float4 sh, float3 N) {
+  float m0 = max(sh.x, 0.0);
+  float3 m1 = sh.yzw;
+  float R0 = 0.5 * m0;
+  float3 R1 = 0.25 * m1;
+  float eLin = R0 + 4.0 * dot(R1, N);
+  float result = max(eLin, 0.0);
+  if (R0 > 1e-5) {
+    float lenR1 = length(R1);
+    float r = saturate(lenR1 / R0);
+    if (r > 0.25) {
+      float3 dir = R1 / max(lenR1, 1e-6);
+      float q = saturate(0.5 * (1.0 + dot(dir, N)));
+      float p = 1.0 + 2.0 * r;
+      float a = (1.0 - r) / (1.0 + r);
+      float eGeom = R0 * (a + (1.0 - a) * (p + 1.0) * pow(max(q, 1e-4), p));
+      float blend = saturate((r - 0.25) * 4.0);
+      result = lerp(max(eLin, 0.0), max(eGeom, 0.0), blend);
+    }
+  }
+  return result;
+}
+
+float3 RtgiEvalShRgb(float4 shR, float4 shG, float4 shB, float3 N) {
+  return float3(RtgiEvalShChannel(shR, N),
+                RtgiEvalShChannel(shG, N),
+                RtgiEvalShChannel(shB, N));
+}
+
+void RtgiBuildBasis(float3 n, out float3 t, out float3 b) {
+  float3 up = (abs(n.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  t = normalize(cross(up, n));
+  b = cross(n, t);
+}
+
+// Reconstruct world-space position from Linear-Z using exact active (jittered) inv_view_proj.
+float3 RtgiWorldPosFromLinZ(float2 uv, float linZ, float depthNear, float depthFar,
+                            bool isRev, float4x4 invVp) {
+  float rawD = GiRawDepthFromLinear(linZ, depthNear, depthFar, isRev);
+  float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, rawD, 1.0);
+  float4 wH = mul(invVp, clip);
+  float invW = (abs(wH.w) > 1e-6) ? (1.0 / wH.w) : 0.0;
+  return wH.xyz * invW;
+}
+
+// Cross-edge-safe geometric world normal from Linear-Z (rejects silhouette/sky neighbors).
+float3 RtgiReconstructSafeGeoNormal(Texture2D<float> linZTex, int2 px, uint2 depthSize,
+                                    float linC, float invFx, float invFy,
+                                    float3 row0, float3 row1, float3 row2,
+                                    float2 curJitterPx) {
+  float2 invSz = 1.0 / max(float2(1.0, 1.0), float2(depthSize));
+  float2 jitUv = curJitterPx * invSz;
+  int2 pL = RtgiClampPx(px + int2(-1, 0), depthSize);
+  int2 pR = RtgiClampPx(px + int2(1, 0), depthSize);
+  int2 pU = RtgiClampPx(px + int2(0, -1), depthSize);
+  int2 pD = RtgiClampPx(px + int2(0, 1), depthSize);
+
+  float zL = linZTex.Load(int3(pL, 0));
+  float zR = linZTex.Load(int3(pR, 0));
+  float zU = linZTex.Load(int3(pU, 0));
+  float zD = linZTex.Load(int3(pD, 0));
+
+  bool okL = (zL < 64000.0);
+  bool okR = (zR < 64000.0);
+  bool okU = (zU < 64000.0);
+  bool okD = (zD < 64000.0);
+
+  bool useR = !okL ? okR : (okR && (abs(zR - linC) < abs(linC - zL)));
+  bool useD = !okU ? okD : (okD && (abs(zD - linC) < abs(linC - zU)));
+
+  float3 posC = GiViewPosFromUvLinZ((float2(px) + 0.5) * invSz - jitUv, linC, invFx, invFy);
+  float3 viewDirV = -posC * rsqrt(max(dot(posC, posC), 1e-8));
+  float3 nV = viewDirV;
+
+  if ((useR ? okR : okL) && (useD ? okD : okU)) {
+    int2 pxX = useR ? pR : pL;
+    int2 pxY = useD ? pD : pU;
+    float zX = useR ? zR : zL;
+    float zY = useD ? zD : zU;
+    float3 posX = GiViewPosFromUvLinZ((float2(pxX) + 0.5) * invSz - jitUv, zX, invFx, invFy);
+    float3 posY = GiViewPosFromUvLinZ((float2(pxY) + 0.5) * invSz - jitUv, zY, invFx, invFy);
+    float3 dPdx = useR ? (posX - posC) : (posC - posX);
+    float3 dPdy = useD ? (posY - posC) : (posC - posY);
+    float3 cand = cross(dPdy, dPdx);
+    float l2 = dot(cand, cand);
+    if (l2 > 1e-12) {
+      nV = cand * rsqrt(l2);
+      if (dot(nV, viewDirV) < 0.0) {
+        nV = -nV;
+      }
+    }
+  }
+  return GiViewToWorldDir(nV, row0, row1, row2);
+}
+}
+
+// --- Single-Source ABI Constant Buffers ---
+
+cbuffer AcfaRtgiSkyConstants layout(cbuffer16) {
+    color_size         : u32x2;
+    depth_size         : u32x2;
+    frame_index        : u32;
+    flags              : u32;
+    ema_alpha          : f32;
+    pad0               : u32;
+    inv_fx             : f32;
+    inv_fy             : f32;
+    cur_jitter_px      : f32x2;
+    view_row0          : f32x4;
+    view_row1          : f32x4;
+    view_row2          : f32x4;
+    sky_ambient_rgb    : f32x4;
+    ground_ambient_rgb : f32x4;
+}
+
+cbuffer AcfaRtgiPlaceConstants layout(cbuffer16) {
+    full_size          : u32x2;
+    depth_size         : u32x2;
+    tile_size          : u32x2;
+    frame_index        : u32;
+    flags              : u32;
+    max_split_probes   : u32;
+    probes_per_group   : u32;
+    depth_near         : f32;
+    depth_far          : f32;
+    inv_fx             : f32;
+    inv_fy             : f32;
+    cur_jitter_px      : f32x2;
+    view_row0          : f32x4;
+    view_row1          : f32x4;
+    view_row2          : f32x4;
+    trace_inv_vp       : f32x4x4;
+}
+
+cbuffer AcfaRtgiTraceConstants layout(cbuffer16) {
+    color_size         : u32x2;
+    depth_size         : u32x2;
+    frame_index        : u32;
+    flags              : u32;
+    ray_mode           : u32;
+    debug_mode         : u32;
+    depth_near         : f32;
+    depth_far          : f32;
+    max_ray_dist       : f32;
+    bias_normal        : f32;
+    bias_dist_scale    : f32;
+    firefly_clamp      : f32;
+    pad0               : u32;
+    pad1               : u32;
+    cam_pos_world      : f32x4;
+    sun_dir_world      : f32x4;
+    sun_color_rgb      : f32x4;
+    sky_ambient_rgb    : f32x4;
+    ground_ambient_rgb : f32x4;
+    trace_vp           : f32x4x4;
+}
+
+cbuffer AcfaRtgiFilterConstants layout(cbuffer16) {
+    full_size          : u32x2;
+    tile_size          : u32x2;
+    prev_tile_size     : u32x2;
+    frame_index        : u32;
+    flags              : u32;
+    temporal_blend     : f32;
+    clamp_sigma        : f32;
+    spatial_radius     : u32;
+    pad0               : u32;
+    prev_vp            : f32x4x4;
+}
+
+cbuffer AcfaRtgiGatherConstants layout(cbuffer16) {
+    output_size        : u32x2;
+    depth_size         : u32x2;
+    tile_size          : u32x2;
+    frame_index        : u32;
+    flags              : u32;
+    depth_near         : f32;
+    depth_far          : f32;
+    inv_fx             : f32;
+    inv_fy             : f32;
+    cur_jitter_px      : f32x2;
+    normal_blend       : f32;
+    fog_fade_start     : f32;
+    fog_fade_end       : f32;
+    pad0               : f32;
+    pad1               : f32;
+    pad2               : f32;
+    view_row0          : f32x4;
+    view_row1          : f32x4;
+    view_row2          : f32x4;
+    trace_inv_vp       : f32x4x4;
+}
+
+resources {
+    import g_Tlas         : TLAS<R32U>                       state(SRV, restore: SRV);
+    import g_SceneColor   : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_LinearZ      : Tex2D<R32F, Depth<LinearZ>>      state(SRV, restore: SRV);
+    import g_GbufNormal   : Tex2D<R10G10B10A2_UNORM, Normal<World>> state(SRV, restore: SRV);
+    import g_DynVel       : Tex2D<RG16F>                     state(SRV, restore: SRV);
+    import g_GiHashSrv    : RawBuffer<R32U>                  state(SRV, restore: SRV);
+
+    persistent(key: Fixed) g_RtgiSkyBuf       : RawBuffer<R32_TYPELESS>;
+    persistent(key: Fixed) g_RtgiIndirectArgs : RawBuffer<R32_TYPELESS>;
+
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiTileHeader[2]  : RawBuffer<R32_TYPELESS>;
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiActiveList     : RawBuffer<R32_TYPELESS>;
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiProbeGeom[2]   : RawBuffer<R32_TYPELESS>;
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiProbeShRaw     : RawBuffer<R32_TYPELESS>;
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiProbeShHist[2] : RawBuffer<R32_TYPELESS>;
+    persistent(key: Viewport, retire: 3, banks: 8) g_RtgiOut            : Tex2D<RGBA16F, Color<LinearHDR>> size(Viewport);
+}
+
+// ============================================================================
+// Pass 0: Capture Live Sky Radiance into 4 KB 16x8 Zenith-Centered Octahedral Dome
+// ============================================================================
+pass RtgiSkyCapture : compute(8, 8, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiSkyConstants);
+    reads(g_SceneColor, g_LinearZ);
+    writes(g_RtgiSkyBuf);
+    dispatch(16, 16, 1);
+    ipc_slot("acfa_rtgi_sky_capture_cs");
+    bytecode_sym("kAcfaRtgiSkyCaptureCS");
+    bytecode_file("acfa_rtgi_sky_capture_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= 128u || dispatch_id.y >= 128u || color_size.x == 0u || depth_size.x == 0u) {
+    return;
+  }
+  uint h = RtgiPcg2D(dispatch_id.xy + uint2((frame_index * 19u) & 255u, (frame_index * 37u) & 255u));
+  float2 jit = float2(float(h & 0xFFu) * (1.0 / 256.0), float((h >> 8u) & 0xFFu) * (1.0 / 256.0));
+  float2 uv = (float2(dispatch_id.xy) + jit) * (1.0 / 128.0);
+  int2 dpx = RtgiClampPx(int2(uv * float2(depth_size)), depth_size);
+  float linZ = g_LinearZ.Load(int3(dpx, 0));
+  if (linZ < 64000.0) {
+    return;
+  }
+
+  int2 cpx = RtgiClampPx(int2(uv * float2(color_size)), color_size);
+  float3 rgb = g_SceneColor.Load(int3(cpx, 0)).rgb;
+  if ((flags & kRtgiFlagSwapRb) != 0u) {
+    rgb = rgb.bgr;
+  }
+  rgb = GiSanitizeRgb(rgb, 8.0);
+
+  float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float3 pv = GiViewPosFromUvLinZ(uv - cur_jitter_px * invDepth, 1.0, inv_fx, inv_fy);
+  float3 dirW = GiViewToWorldDir(pv, view_row0.xyz, view_row1.xyz, view_row2.xyz);
+
+  uint bin = RtgiSkyBinFromDir(dirW);
+  uint off = bin * kRtgiSkyStrideBytes;
+  g_RtgiSkyBuf.InterlockedAdd(off + 0u, (uint)round(rgb.r * 256.0));
+  g_RtgiSkyBuf.InterlockedAdd(off + 4u, (uint)round(rgb.g * 256.0));
+  g_RtgiSkyBuf.InterlockedAdd(off + 8u, (uint)round(rgb.b * 256.0));
+  g_RtgiSkyBuf.InterlockedAdd(off + 16u, 1u);
+    }
+}
+
+// ============================================================================
+// Pass 1: Non-Decaying World Sky Dome EMA Resolve + IndirectArgs Counter Reset
+// ============================================================================
+pass RtgiSkyResolve : compute(128, 1, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiSkyConstants);
+    writes(g_RtgiSkyBuf, g_RtgiIndirectArgs);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_rtgi_sky_resolve_cs");
+    bytecode_sym("kAcfaRtgiSkyResolveCS");
+    bytecode_file("acfa_rtgi_sky_resolve_cs.h");
+
+    raw_hlsl {
+  uint bin = dispatch_id.x;
+  if (bin == 0u) {
+    // Reset active probe counter [0] and split probe counter [1] before RtgiProbePlace.
+    g_RtgiIndirectArgs.Store4(0u, uint4(0u, 0u, 1u, 1u));
+    g_RtgiIndirectArgs.Store4(16u, uint4(0u, 0u, 0u, 0u));
+  }
+  if (bin >= kRtgiSkyBins) {
+    return;
+  }
+
+  uint off = bin * kRtgiSkyStrideBytes;
+  uint3 sumQ = g_RtgiSkyBuf.Load3(off + 0u);
+  uint cnt = g_RtgiSkyBuf.Load(off + 16u);
+  g_RtgiSkyBuf.Store4(off + 0u, uint4(0u, 0u, 0u, 0u));
+  g_RtgiSkyBuf.Store(off + 16u, 0u);
+
+  float3 outRgb;
+  if ((flags & kRtgiFlagResetSky) != 0u) {
+    uint bx = bin % kRtgiSkyW;
+    uint by = bin / kRtgiSkyW;
+    float2 octUv = (float2(float(bx) + 0.5, float(by) + 0.5)) / float2(float(kRtgiSkyW), float(kRtgiSkyH));
+    float3 d = RtgiOctDecodeZenith(octUv);
+    float3 fallback = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(d.y * 0.5 + 0.5));
+    if (cnt > 0u) {
+      float invW = (1.0 / 256.0) / float(cnt);
+      outRgb = GiSanitizeRgb(float3(float(sumQ.x) * invW, float(sumQ.y) * invW, float(sumQ.z) * invW), 8.0);
+    } else {
+      outRgb = GiSanitizeRgb(fallback, 8.0);
+    }
+  } else {
+    float3 prevRgb = GiSanitizeRgb(asfloat(g_RtgiSkyBuf.Load3(off + 20u)), 8.0);
+    if (cnt > 0u) {
+      float invW = (1.0 / 256.0) / float(cnt);
+      float3 curRgb = GiSanitizeRgb(float3(float(sumQ.x) * invW, float(sumQ.y) * invW, float(sumQ.z) * invW), 8.0);
+      outRgb = lerp(prevRgb, curRgb, clamp(ema_alpha, 0.04, 0.50));
+    } else {
+      // CRITICAL: Never decay sky radiance to black when looking down or inside a hangar!
+      outRgb = prevRgb;
+    }
+  }
+  g_RtgiSkyBuf.Store3(off + 20u, asuint(outRgb));
+    }
+}
+
+// ============================================================================
+// Pass 2: 8x8 Tile Primary + World-Plane / Dynamic-Actor Split Probe Placement
+// ============================================================================
+pass RtgiProbePlace : compute(8, 8, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiPlaceConstants);
+    reads(g_LinearZ, g_GbufNormal, g_DynVel);
+    writes(g_RtgiTileHeader[curr], g_RtgiActiveList, g_RtgiProbeGeom[curr], g_RtgiIndirectArgs);
+    dispatch(ceil_div(Viewport.x, 64), ceil_div(Viewport.y, 64), 1);
+    ipc_slot("acfa_rtgi_probe_place_cs");
+    bytecode_sym("kAcfaRtgiProbePlaceCS");
+    bytecode_file("acfa_rtgi_probe_place_cs.h");
+
+    preamble_hlsl {
+bool ReadGbufNormalAndWater(uint2 gbufDim, float2 uv, out float3 outGbufN, out bool outHasN) {
+  outGbufN = float3(0.0, 1.0, 0.0);
+  outHasN = false;
+  bool isW = false;
+  if (gbufDim.x > 0u && gbufDim.y > 0u) {
+    int2 gpx = RtgiClampPx(int2(uv * float2(gbufDim)), gbufDim);
+    float4 gn = g_GbufNormal.Load(int3(gpx, 0));
+    if (gn.a > 0.15 && gn.a < 0.55) {
+      isW = true;
+    } else if (gn.a > 0.55) {
+      float3 cand = gn.xyz * 2.0 - 1.0;
+      float l2 = dot(cand, cand);
+      if (l2 > 1e-4) {
+        outGbufN = cand * rsqrt(l2);
+        outHasN = true;
+      }
+    }
+  }
+  return isW;
+}
+
+bool SampleDynVel(uint2 velDim, float2 uv, out float2 outMv) {
+  outMv = float2(0.0, 0.0);
+  bool isDyn = false;
+  if (velDim.x > 0u && velDim.y > 0u) {
+    int2 vpx = RtgiClampPx(int2(uv * float2(velDim)), velDim);
+    float2 mv = g_DynVel.Load(int3(vpx, 0));
+    if (abs(mv.x) > 1e-6 || abs(mv.y) > 1e-6) {
+      outMv = mv;
+      isDyn = true;
+    }
+  }
+  return isDyn;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= tile_size.x || dispatch_id.y >= tile_size.y) {
+    return;
+  }
+
+  const bool isRev = (flags & kRtgiFlagIsReversedZ) != 0u;
+  const bool hasGbuf = (flags & kRtgiFlagHasGbufNormal) != 0u;
+  const bool hasVel = (flags & kRtgiFlagHasDynVel) != 0u;
+
+  uint2 gbufDim = uint2(0u, 0u);
+  if (hasGbuf) {
+    g_GbufNormal.GetDimensions(gbufDim.x, gbufDim.y);
+  }
+  uint2 velDim = uint2(0u, 0u);
+  if (hasVel) {
+    g_DynVel.GetDimensions(velDim.x, velDim.y);
+  }
+
+  uint tileIdx = dispatch_id.y * tile_size.x + dispatch_id.x;
+  uint numPrimary = tile_size.x * tile_size.y;
+  float2 invFull = 1.0 / max(float2(1.0, 1.0), float2(full_size));
+  float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+
+  // Stable 9-tap anchor grid inside the 8x8 tile (center first so static anchors never swim).
+  static const int2 kTaps[9] = {
+    int2(4, 4),
+    int2(1, 1), int2(4, 1), int2(6, 1),
+    int2(1, 4),             int2(6, 4),
+    int2(1, 6), int2(4, 6), int2(6, 6)
+  };
+
+  bool havePri = false;
+  int2 priDpx = int2(0, 0);
+  float2 priUv = float2(0.0, 0.0);
+  float priLinZ = 65000.0;
+  float3 priPos = float3(0.0, 0.0, 0.0);
+  float3 priN = float3(0.0, 1.0, 0.0);
+  bool priDyn = false;
+  float2 priMv = float2(0.0, 0.0);
+
+  bool haveSplit = false;
+  float bestSplitScore = 0.0;
+  float2 splitUv = float2(0.0, 0.0);
+  float splitLinZ = 65000.0;
+  float3 splitPos = float3(0.0, 0.0, 0.0);
+  float3 splitN = float3(0.0, 1.0, 0.0);
+  bool splitDyn = false;
+  float2 splitMv = float2(0.0, 0.0);
+
+  int2 tileOrigin = int2(dispatch_id.xy * 8u);
+
+  [unroll]
+  for (uint ti = 0u; ti < 9u; ++ti) {
+    int2 fpx = tileOrigin + kTaps[ti];
+    if (fpx.x >= (int)full_size.x || fpx.y >= (int)full_size.y) {
+      continue;
+    }
+    float2 uv = (float2(fpx) + 0.5) * invFull;
+    int2 dpx = RtgiClampPx(int2(uv * float2(depth_size)), depth_size);
+    float z = g_LinearZ.Load(int3(dpx, 0));
+    if (z >= 64000.0) {
+      continue;
+    }
+    float3 gbufN = float3(0.0, 1.0, 0.0);
+    bool hasGbufN = false;
+    if (hasGbuf && ReadGbufNormalAndWater(gbufDim, uv, gbufN, hasGbufN)) {
+      continue;
+    }
+
+    float2 dUv = (float2(dpx) + 0.5) * invDepth;
+    float3 pos = RtgiWorldPosFromLinZ(dUv, z, depth_near, depth_far, isRev, trace_inv_vp);
+    float3 nGeo = RtgiReconstructSafeGeoNormal(g_LinearZ, dpx, depth_size, z, inv_fx, inv_fy,
+                                               view_row0.xyz, view_row1.xyz, view_row2.xyz, cur_jitter_px);
+    // Stabilize distant probe normals with analytical Host G-Buffer normals so 24-bit depth
+    // quantization stair-steps at 500-2500m never flip probe hemispheres!
+    if (hasGbufN) {
+      if (dot(gbufN, nGeo) < -0.35) {
+        gbufN = -gbufN;
+      }
+      float farBlend = smoothstep(40.0, 180.0, z) * 0.90;
+      if (farBlend > 0.01) {
+        float3 bn = lerp(nGeo, gbufN, farBlend);
+        float bl2 = dot(bn, bn);
+        if (bl2 > 1e-4) {
+          nGeo = bn * rsqrt(bl2);
+        }
+      }
+    }
+    float2 mv = float2(0.0, 0.0);
+    bool isDyn = hasVel && SampleDynVel(velDim, uv, mv);
+
+    if (!havePri) {
+      havePri = true;
+      priDpx = dpx;
+      priUv = dUv;
+      priLinZ = z;
+      priPos = pos;
+      priN = nGeo;
+      priDyn = isDyn;
+      priMv = mv;
+    } else {
+      // Scale-proportional plane threshold so 24-bit depth jitter at 1-2km never splits flat walls.
+      float planeSep = abs(dot(priN, pos - priPos));
+      float planeThresh = clamp(priLinZ * 0.035, 0.45, 30.0);
+      float nDot = dot(priN, nGeo);
+      bool ownerMismatch = (isDyn != priDyn);
+      float score = 0.0;
+      if (ownerMismatch) {
+        score = 10.0 + planeSep;
+      } else if (planeSep > planeThresh) {
+        score = planeSep / max(planeThresh, 0.1);
+      } else if (nDot < 0.55) {
+        score = (0.55 - nDot) * 4.0;
+      }
+      if (score > bestSplitScore) {
+        bestSplitScore = score;
+        haveSplit = true;
+        splitUv = dUv;
+        splitLinZ = z;
+        splitPos = pos;
+        splitN = nGeo;
+        splitDyn = isDyn;
+        splitMv = mv;
+      }
+    }
+  }
+
+  uint outPri = kRtgiInvalidProbe;
+  uint outSplit = kRtgiInvalidProbe;
+
+  if (havePri) {
+    outPri = tileIdx;
+    uint activeSlot = 0u;
+    g_RtgiIndirectArgs.InterlockedAdd(0u, 1u, activeSlot);
+    g_RtgiActiveList.Store(activeSlot * 4u, outPri);
+
+    uint priFlags = kRtgiProbeFlagValid | (priDyn ? kRtgiProbeFlagDyn : 0u);
+    uint priOff = outPri * kRtgiGeomStrideBytes;
+    uint uvPack = ((uint)round(saturate(priUv.x) * 65535.0) & 0xFFFFu) |
+                  (((uint)round(saturate(priUv.y) * 65535.0) & 0xFFFFu) << 16u);
+    uint tilePack = (dispatch_id.x & 0xFFFFu) | ((dispatch_id.y & 0xFFFFu) << 16u);
+    uint nFlagsPack = (GiPackOctNormal16(priN) & 0xFFFFu) | ((priFlags & 0xFFFFu) << 16u);
+    g_RtgiProbeGeom_curr.Store4(priOff + 0u, uint4(asuint(priPos.x), asuint(priPos.y), asuint(priPos.z), asuint(priLinZ)));
+    g_RtgiProbeGeom_curr.Store4(priOff + 16u, uint4(nFlagsPack, tilePack, uvPack, RtgiPackHalf2(priMv)));
+
+    if (haveSplit && max_split_probes > 0u) {
+      uint splitSlot = 0u;
+      g_RtgiIndirectArgs.InterlockedAdd(4u, 1u, splitSlot);
+      if (splitSlot < max_split_probes) {
+        outSplit = numPrimary + splitSlot;
+        uint splitActiveSlot = 0u;
+        g_RtgiIndirectArgs.InterlockedAdd(0u, 1u, splitActiveSlot);
+        g_RtgiActiveList.Store(splitActiveSlot * 4u, outSplit);
+
+        uint sFlags = kRtgiProbeFlagValid | kRtgiProbeFlagSplit | (splitDyn ? kRtgiProbeFlagDyn : 0u);
+        uint sOff = outSplit * kRtgiGeomStrideBytes;
+        uint sUvPack = ((uint)round(saturate(splitUv.x) * 65535.0) & 0xFFFFu) |
+                       (((uint)round(saturate(splitUv.y) * 65535.0) & 0xFFFFu) << 16u);
+        uint sNFlags = (GiPackOctNormal16(splitN) & 0xFFFFu) | ((sFlags & 0xFFFFu) << 16u);
+        g_RtgiProbeGeom_curr.Store4(sOff + 0u, uint4(asuint(splitPos.x), asuint(splitPos.y), asuint(splitPos.z), asuint(splitLinZ)));
+        g_RtgiProbeGeom_curr.Store4(sOff + 16u, uint4(sNFlags, tilePack, sUvPack, RtgiPackHalf2(splitMv)));
+      }
+    }
+  } else {
+    uint priOff = tileIdx * kRtgiGeomStrideBytes;
+    g_RtgiProbeGeom_curr.Store4(priOff + 0u, uint4(0u, 0u, 0u, asuint(65000.0)));
+    g_RtgiProbeGeom_curr.Store4(priOff + 16u, uint4(0u, 0u, 0u, 0u));
+  }
+
+  g_RtgiTileHeader_curr.Store2(tileIdx * kRtgiTileHdrStrideBytes, uint2(outPri, outSplit));
+    }
+}
+
+// ============================================================================
+// Pass 3: Race-Free 2D ExecuteIndirect Dispatch Argument Finalizer (4K+ Safe!)
+//   Layout of g_RtgiIndirectArgs:
+//     [0..11]  = D3D12_DISPATCH_ARGUMENTS { dimX, dimY, dimZ=1 } (offset 0)
+//     [16..19] = activeProbeCount (read by RtgiTrace for bounds guard)
+//     [20..23] = splitProbeCount  (diagnostic)
+// ============================================================================
+pass RtgiFinalizeArgs : compute(1, 1, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiPlaceConstants);
+    writes(g_RtgiIndirectArgs);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_rtgi_finalize_args_cs");
+    bytecode_sym("kAcfaRtgiFinalizeArgsCS");
+    bytecode_file("acfa_rtgi_finalize_args_cs.h");
+
+    raw_hlsl {
+  uint activeCnt = g_RtgiIndirectArgs.Load(0u);
+  uint splitCnt = min(g_RtgiIndirectArgs.Load(4u), max_split_probes);
+  uint ppg = max(probes_per_group, 1u);
+  uint totalGroups = (activeCnt + ppg - 1u) / ppg;
+  uint dimX = (totalGroups > 0u) ? min(totalGroups, kRtgiDispatchMaxX) : 0u;
+  uint dimY = (totalGroups > 0u) ? ((totalGroups + kRtgiDispatchMaxX - 1u) / kRtgiDispatchMaxX) : 0u;
+  g_RtgiIndirectArgs.Store4(0u, uint4(dimX, dimY, (totalGroups > 0u) ? 1u : 0u, 0u));
+  g_RtgiIndirectArgs.Store4(16u, uint4(activeCnt, splitCnt, totalGroups, ppg));
+    }
+}
+
+// ============================================================================
+// Pass 4: DXR 1.1 ExecuteIndirect Screen-Probe L1-SH Trace (CS 6.5, DXC -O3 -WX)
+//   Portable [32, 1, 1] LDS-reduced kernel:
+//     ray_mode == 0: 16 rays/probe (2 probes per 32-thread group)
+//     ray_mode == 1: 32 rays/probe (1 probe per 32-thread group)
+//     ray_mode == 2: 1024-ray reference mode (1 probe per group, 32-iter loop)
+// ============================================================================
+pass RtgiTrace : compute(32, 1, 1) {
+    target("dx12_sm65");
+    cbuf(AcfaRtgiTraceConstants);
+    reads(g_Tlas, g_RtgiActiveList, g_RtgiProbeGeom[curr], g_RtgiIndirectArgs,
+          g_SceneColor, g_LinearZ, g_GbufNormal, g_GiHashSrv, g_RtgiSkyBuf);
+    writes(g_RtgiProbeShRaw);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_rtgi_trace_cs");
+    bytecode_sym("acfa_rtgi_trace_cs");
+    bytecode_file("../d3d12_6_5/acfa_rtgi_trace_cs.h");
+
+    preamble_hlsl {
+groupshared float4 gs_shR[32];
+groupshared float4 gs_shG[32];
+groupshared float4 gs_shB[32];
+groupshared float4 gs_meta[32]; // x=skyVis, y=hitDistSum, z=hitCount, w=ghostCount
+
+float3 CompressFireflyRgb(float3 c, float knee) {
+  float3 p = GiSanitizeRgb(c, 32.0);
+  float peak = max(p.r, max(p.g, p.b));
+  if (peak > knee && knee > 0.1) {
+    float comp = knee + (peak - knee) / (1.0 + (peak - knee) * 0.25);
+    p *= (comp / peak);
+  }
+  return p;
+}
+
+// True uniform-hemisphere stratified direction around nGeo (ZERO horizon ring clamping!).
+float3 UniformHemisphereStratified(float3 nGeo, float3 T, float3 B,
+                                   uint probeIdx, uint frameIdx, uint rayIdx, uint totalRays) {
+  uint h0 = RtgiPcg(probeIdx * 1664525u + 1013904223u);
+  uint h1 = RtgiPcg(h0 ^ 0x9E3779B9u);
+  float2 base = float2(float(h0 & 0xFFFFu) * (1.0 / 65536.0),
+                       float(h1 & 0xFFFFu) * (1.0 / 65536.0));
+  float k = float(frameIdx & 1023u);
+  float2 r2 = frac(base + k * float2(0.7548776662, 0.5698402909));
+
+  // Stratify cosTheta (z) uniformly across [0, 1] and permute azimuth with golden ratio.
+  float invN = 1.0 / float(max(totalRays, 1u));
+  float uZ = (float(rayIdx) + r2.x) * invN;
+  float uPhi = frac(r2.y + float(rayIdx) * 0.61803398875);
+  float z = clamp(uZ, 1e-4, 1.0);
+  float r = sqrt(max(0.0, 1.0 - z * z));
+  float phi = uPhi * 6.28318530718;
+  float sPhi, cPhi;
+  sincos(phi, sPhi, cPhi);
+  return normalize(T * (cPhi * r) + B * (sPhi * r) + nGeo * z);
+}
+
+bool QueryRtgiWorldHash(float3 hitW, float3 rayDir, float hitT, float3 rayJit, out float3 outRad) {
+  outRad = float3(0.0, 0.0, 0.0);
+  float camDist = length(hitW - cam_pos_world.xyz);
+  uint baseLvl = GiCascadeLevelDithered(camDist, rayJit.z);
+
+  float3 jT, jB;
+  RtgiBuildBasis(-rayDir, jT, jB);
+  uint f0 = 0u, f1 = 0u;
+  bool hasSecond = false;
+  GiTop2Faces(-rayDir, f0, f1, hasSecond);
+  uint faces[2] = { f0, f1 };
+
+  [unroll]
+  for (uint attempt = 0u; attempt < 2u; ++attempt) {
+    uint lvl = min(baseLvl + attempt, 3u);
+    if (attempt > 0u && hitT < GiCellSize(lvl) * 0.85) {
+      break;
+    }
+    float csz = GiCellSize(lvl);
+    // SHaRC tangent-plane cell jitter hides discrete voxel seams across the 16-32 probe rays.
+    float3 jitPos = hitW + (jT * (rayJit.x - 0.5) + jB * (rayJit.y - 0.5)) * (csz * 0.35);
+    int3 cell = int3(floor(jitPos / csz));
+
+    [unroll]
+    for (uint fi = 0u; fi < 2u; ++fi) {
+      if (fi == 0u || (attempt == 0u && hasSecond)) {
+        uint baseOff = 0u;
+        if (GiHashLookupFace(g_GiHashSrv, cell, lvl, faces[fi], baseOff)) {
+          uint2 packed = g_GiHashSrv.Load2(baseOff + 20u);
+          uint meta = g_GiHashSrv.Load(baseOff + 28u);
+          float3 cellN = GiUnpackOctNormal16(meta);
+          float facing = dot(cellN, -rayDir);
+          float minFacing = (lvl <= 1u) ? 0.05 : -0.10;
+          if (facing > minFacing) {
+            float conf = 0.0;
+            float3 rad = GiUnpackResolvedRgb(packed.x, packed.y, conf);
+            if (conf > 0.08) {
+              outRad = CompressFireflyRgb(rad, firefly_clamp);
+              return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJit, bool hasGbufN,
+                        bool hasGiHash, bool swapRb, uint2 gbufDim, out float3 outRad,
+                        out float outSky, out float outHitDist, out float outGhost) {
+  outRad = float3(0.0, 0.0, 0.0);
+  outSky = 0.0;
+  outHitDist = max_ray_dist;
+  outGhost = 0.0;
+
+  if (debug_mode == 2u) {
+    // White-sky furnace validation: constant 1.0 radiance across hemisphere must yield E/pi = 1.0!
+    outRad = float3(1.0, 1.0, 1.0);
+    outSky = 1.0;
+    return;
+  }
+
+  float curTMin = rayTMin;
+  float3 curOrigin = origin;
+  float accumT = 0.0;
+  bool committedHit = false;
+  float3 hitW = origin;
+
+  // Up to 2 steps so a screen-verified Ghost-TLAS hit can continue past the stale mesh to a real wall.
+  [unroll]
+  for (uint step = 0u; step < 2u; ++step) {
+    RayDesc ray;
+    ray.Origin = curOrigin;
+    ray.Direction = rayDir;
+    ray.TMin = curTMin;
+    ray.TMax = max(max_ray_dist - accumT, 1.0);
+
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> q;
+    q.TraceRayInline(g_Tlas, 0u, 0xFFu, ray);
+    q.Proceed();
+
+    if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
+      committedHit = false;
+      break;
+    }
+
+    float hitT = q.CommittedRayT();
+    accumT += hitT;
+    hitW = curOrigin + rayDir * hitT;
+
+    // Ghost-TLAS check: if hit projects strictly inside screen frustum where 5-tap LinearZ is pure sky,
+    // continue the ray past the stale culled mesh rather than falsely stamping sky over a real wall behind it!
+    bool isGhost = false;
+    float4 gClip = mul(trace_vp, float4(hitW, 1.0));
+    if (gClip.w > depth_near) {
+      float2 gNdc = gClip.xy / gClip.w;
+      float2 gUv = float2(gNdc.x * 0.5 + 0.5, 0.5 - gNdc.y * 0.5);
+      if (gUv.x > 0.02 && gUv.x < 0.98 && gUv.y > 0.02 && gUv.y < 0.98) {
+        int2 dpx = RtgiClampPx(int2(gUv * float2(depth_size)), depth_size);
+        float cz = g_LinearZ.Load(int3(dpx, 0));
+        if (cz >= 64000.0) {
+          float zL = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(-2, 0), depth_size), 0));
+          float zR = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(2, 0), depth_size), 0));
+          float zU = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(0, -2), depth_size), 0));
+          float zD = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(0, 2), depth_size), 0));
+          if (min(min(zL, zR), min(zU, zD)) >= 64000.0) {
+            isGhost = true;
+          }
+        }
+      }
+    }
+
+    if (isGhost) {
+      outGhost = 1.0;
+      curOrigin = hitW + rayDir * 0.25;
+      curTMin = 0.05;
+      committedHit = false;
+      continue;
+    }
+
+    committedHit = true;
+    break;
+  }
+
+  if (!committedHit) {
+    outSky = 1.0;
+    outHitDist = max_ray_dist;
+    if (debug_mode == 1u) {
+      outRad = (outGhost > 0.5) ? float3(1.0, 0.0, 1.0) : float3(0.10, 0.35, 1.0);
+    } else if (debug_mode == 3u) {
+      outRad = float3(1.0, 1.0, 1.0);
+    } else {
+      outRad = RtgiSampleSkyBuf(g_RtgiSkyBuf, rayDir);
+    }
+    return;
+  }
+
+  outHitDist = accumT;
+
+  if (debug_mode == 3u) {
+    // Geometric visibility furnace: hits = 0, misses = 1.
+    outRad = float3(0.0, 0.0, 0.0);
+    return;
+  }
+
+  // Tier 1: Tight-gated Same-Frame On-Screen Direct HDR Radiance
+  float3 tier1Rgb = float3(0.0, 0.0, 0.0);
+  float tier1W = 0.0;
+  float4 hClip = mul(trace_vp, float4(hitW, 1.0));
+  if (hClip.w > depth_near && color_size.x > 0u && color_size.y > 0u) {
+    float2 hNdc = hClip.xy / hClip.w;
+    float2 hitUv = float2(hNdc.x * 0.5 + 0.5, 0.5 - hNdc.y * 0.5);
+    if (hitUv.x > 0.004 && hitUv.x < 0.996 && hitUv.y > 0.004 && hitUv.y < 0.996) {
+      int2 hDepthPx = RtgiClampPx(int2(hitUv * float2(depth_size)), depth_size);
+      float sceneZ = g_LinearZ.Load(int3(hDepthPx, 0));
+      // Tight bounded tolerance (2.5% capped at 4.0m) stops sunlight leaking through hangar walls!
+      float zTol = clamp(hClip.w * 0.025, 0.30, 4.0);
+      float zDiff = abs(sceneZ - hClip.w);
+      if (sceneZ < 64000.0 && zDiff < zTol) {
+        bool sideOk = true;
+        if (hasGbufN && gbufDim.x > 0u && gbufDim.y > 0u) {
+          int2 gnPx = RtgiClampPx(int2(hitUv * float2(gbufDim)), gbufDim);
+          float4 hitGn = g_GbufNormal.Load(int3(gnPx, 0));
+          if (hitGn.a > 0.55) {
+            float3 hitN = hitGn.xyz * 2.0 - 1.0;
+            float l2 = dot(hitN, hitN);
+            if (l2 > 1e-4 && dot(hitN * rsqrt(l2), -rayDir) < -0.15) {
+              sideOk = false;
+            }
+          }
+        }
+        if (sideOk) {
+          int2 cPx = RtgiClampPx(int2(hitUv * float2(color_size)), color_size);
+          float3 col = g_SceneColor.Load(int3(cPx, 0)).rgb;
+          if (swapRb) {
+            col = col.bgr;
+          }
+          tier1Rgb = CompressFireflyRgb(col, firefly_clamp);
+          float2 e2 = min(hitUv, 1.0 - hitUv);
+          float edgeW = smoothstep(0.004, 0.05, min(e2.x, e2.y));
+          float depthW = 1.0 - smoothstep(zTol * 0.50, zTol, zDiff);
+          tier1W = edgeW * depthW;
+        }
+      }
+    }
+  }
+
+  if (tier1W >= 0.98) {
+    outRad = (debug_mode == 1u) ? float3(0.10, 0.90, 0.20) : tier1Rgb;
+    return;
+  }
+
+  // Tier 2: Read-only 4 MiB SHaRC Normal-Keyed 4-Slot L2 World Radiance Hash-Grid
+  float3 offRgb = float3(0.0, 0.0, 0.0);
+  bool hitTier2 = false;
+  if (hasGiHash) {
+    hitTier2 = QueryRtgiWorldHash(hitW, rayDir, accumT, rayJit, offRgb);
+  }
+
+  // Tier 3: Bounded deterministic fallback (zero unconditional sky leak into sealed interiors!)
+  if (!hitTier2) {
+    float3 gndBase = ((flags & kRtgiFlagHasLighting) != 0u)
+                         ? max(ground_ambient_rgb.rgb, float3(0.02, 0.02, 0.025))
+                         : float3(0.05, 0.05, 0.055);
+    offRgb = gndBase * 0.45;
+  }
+
+  if (debug_mode == 1u) {
+    float3 offDbg = hitTier2 ? float3(0.05, 0.85, 0.95) : float3(1.0, 0.45, 0.05);
+    outRad = lerp(offDbg, float3(0.10, 0.90, 0.20), tier1W);
+  } else {
+    outRad = lerp(offRgb, tier1Rgb, tier1W);
+  }
+}
+    }
+
+    raw_hlsl {
+  uint activeCnt = g_RtgiIndirectArgs.Load(16u);
+  uint groupLinear = group_id.y * kRtgiDispatchMaxX + group_id.x;
+  uint lane = group_thread_id.x;
+
+  bool is16Ray = (ray_mode == 0u);
+  uint halfId = is16Ray ? (lane >> 4u) : 0u;
+  uint rayInProbe = is16Ray ? (lane & 15u) : lane;
+  uint activeSlot = is16Ray ? (groupLinear * 2u + halfId) : groupLinear;
+  uint nRays = is16Ray ? 16u : ((ray_mode == 2u) ? 1024u : 32u);
+  uint iters = (ray_mode == 2u) ? 32u : 1u;
+
+  bool hasGbufN = (flags & kRtgiFlagHasGbufNormal) != 0u;
+  bool hasGiHash = (flags & kRtgiFlagHasGiHash) != 0u;
+  bool swapRb = (flags & kRtgiFlagSwapRb) != 0u;
+  uint2 gbufDim = uint2(0u, 0u);
+  if (hasGbufN) {
+    g_GbufNormal.GetDimensions(gbufDim.x, gbufDim.y);
+  }
+
+  float4 shR = float4(0.0, 0.0, 0.0, 0.0);
+  float4 shG = float4(0.0, 0.0, 0.0, 0.0);
+  float4 shB = float4(0.0, 0.0, 0.0, 0.0);
+  float skyAcc = 0.0;
+  float distAcc = 0.0;
+  float hitAcc = 0.0;
+  float ghostAcc = 0.0;
+  uint probeIdx = kRtgiInvalidProbe;
+
+  if (activeSlot < activeCnt) {
+    probeIdx = g_RtgiActiveList.Load(activeSlot * 4u);
+    uint gOff = probeIdx * kRtgiGeomStrideBytes;
+    uint4 gw0 = g_RtgiProbeGeom_curr.Load4(gOff + 0u);
+    uint4 gw1 = g_RtgiProbeGeom_curr.Load4(gOff + 16u);
+    float3 worldPos = asfloat(gw0.xyz);
+    float linZ = asfloat(gw0.w);
+    float3 nGeo = GiUnpackOctNormal16(gw1.x & 0xFFFFu);
+
+    float3 T, B;
+    RtgiBuildBasis(nGeo, T, B);
+    // Scale-adaptive RTXGI-DDGI dual surface bias + linZ-scaled TMin (matching proven RtaoTrace):
+    // tight (0.11m/0.06m) on 15m NEXTs, and >24-bit depth quantization error (2.5-6m) at 1-2.5km
+    // so distant Line Ark / Arms Fort trusses NEVER self-intersect and strobe!
+    float originBias = clamp(bias_normal + bias_dist_scale * linZ, 0.02, 6.0);
+    float rayTMin = clamp(0.04 + 0.0014 * linZ, 0.04, 3.0);
+    float3 toCamV = cam_pos_world.xyz - worldPos;
+    float toCamL2 = dot(toCamV, toCamV);
+    float3 toCam = (toCamL2 > 1e-6) ? (toCamV * rsqrt(toCamL2)) : nGeo;
+    float3 origin = worldPos + nGeo * originBias + toCam * (originBias * 0.45);
+
+    [loop]
+    for (uint it = 0u; it < iters; ++it) {
+      uint rIdx = it * 32u + rayInProbe;
+      float3 rayDir = UniformHemisphereStratified(nGeo, T, B, probeIdx, frame_index, rIdx, nRays);
+      uint jh = RtgiPcg(probeIdx ^ (rIdx * 747796405u) ^ (frame_index * 2654435761u));
+      float3 rayJit = float3(float(jh & 1023u), float((jh >> 10u) & 1023u), float((jh >> 20u) & 1023u)) * (1.0 / 1024.0);
+      float3 rad = float3(0.0, 0.0, 0.0);
+      float sky = 0.0;
+      float hDist = max_ray_dist;
+      float ghost = 0.0;
+      TraceSingleRtgiRay(origin, rayDir, rayTMin, rayJit, hasGbufN, hasGiHash, swapRb, gbufDim,
+                         rad, sky, hDist, ghost);
+
+      shR += float4(rad.r, rad.r * rayDir);
+      shG += float4(rad.g, rad.g * rayDir);
+      shB += float4(rad.b, rad.b * rayDir);
+      skyAcc += sky;
+      if (sky < 0.5) {
+        distAcc += hDist;
+        hitAcc += 1.0;
+      }
+      ghostAcc += ghost;
+    }
+  }
+
+  gs_shR[lane] = shR;
+  gs_shG[lane] = shG;
+  gs_shB[lane] = shB;
+  gs_meta[lane] = float4(skyAcc, distAcc, hitAcc, ghostAcc);
+  GroupMemoryBarrierWithGroupSync();
+
+  // Portable LDS tree reduction (zero wave-lane assumptions, 100% deterministic across all vendors).
+  if (!is16Ray) {
+    if (lane < 16u) {
+      gs_shR[lane] += gs_shR[lane + 16u];
+      gs_shG[lane] += gs_shG[lane + 16u];
+      gs_shB[lane] += gs_shB[lane + 16u];
+      gs_meta[lane] += gs_meta[lane + 16u];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  uint localLane = is16Ray ? (lane & 15u) : lane;
+  uint baseLane = is16Ray ? (halfId * 16u) : 0u;
+
+  if (localLane < 8u) {
+    uint i = baseLane + localLane;
+    gs_shR[i] += gs_shR[i + 8u];
+    gs_shG[i] += gs_shG[i + 8u];
+    gs_shB[i] += gs_shB[i + 8u];
+    gs_meta[i] += gs_meta[i + 8u];
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (localLane < 4u) {
+    uint i = baseLane + localLane;
+    gs_shR[i] += gs_shR[i + 4u];
+    gs_shG[i] += gs_shG[i + 4u];
+    gs_shB[i] += gs_shB[i + 4u];
+    gs_meta[i] += gs_meta[i + 4u];
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (localLane < 2u) {
+    uint i = baseLane + localLane;
+    gs_shR[i] += gs_shR[i + 2u];
+    gs_shG[i] += gs_shG[i + 2u];
+    gs_shB[i] += gs_shB[i + 2u];
+    gs_meta[i] += gs_meta[i + 2u];
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (localLane == 0u && probeIdx != kRtgiInvalidProbe) {
+    uint i = baseLane;
+    float invN = 1.0 / float(nRays);
+    float4 totR = (gs_shR[i] + gs_shR[i + 1u]) * invN;
+    float4 totG = (gs_shG[i] + gs_shG[i + 1u]) * invN;
+    float4 totB = (gs_shB[i] + gs_shB[i + 1u]) * invN;
+    float4 totM = gs_meta[i] + gs_meta[i + 1u];
+
+    float skyVis = saturate(totM.x * invN);
+    float meanHitDist = (totM.z > 0.5) ? (totM.y / totM.z) : max_ray_dist;
+    float hitFrac = saturate(totM.z * invN);
+    RtgiStoreProbeSh(g_RtgiProbeShRaw, probeIdx,
+                     float4(max(totR.x, 0.0), RtgiSanitizeL1(totR.yzw, 16.0)),
+                     float4(max(totG.x, 0.0), RtgiSanitizeL1(totG.yzw, 16.0)),
+                     float4(max(totB.x, 0.0), RtgiSanitizeL1(totB.yzw, 16.0)),
+                     skyVis, meanHitDist, 1.0, hitFrac);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 5: 3x3 Plane-Aware Spatial Reuse + World/DynMV Temporal Probe Filter
+// ============================================================================
+pass RtgiProbeFilter : compute(8, 8, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiFilterConstants);
+    reads(g_RtgiTileHeader[curr], g_RtgiProbeGeom[curr], g_RtgiProbeShRaw,
+          g_RtgiTileHeader[prev], g_RtgiProbeGeom[prev], g_RtgiProbeShHist[prev]);
+    writes(g_RtgiProbeShHist[curr]);
+    dispatch(ceil_div(Viewport.x, 64), ceil_div(Viewport.y, 64), 1);
+    ipc_slot("acfa_rtgi_probe_filter_cs");
+    bytecode_sym("kAcfaRtgiProbeFilterCS");
+    bytecode_file("acfa_rtgi_probe_filter_cs.h");
+
+    preamble_hlsl {
+void FilterSingleProbe(uint probeIdx, int2 tileCoord, bool hasHistory, bool cameraCut) {
+  uint gOff = probeIdx * kRtgiGeomStrideBytes;
+  uint4 gw0 = g_RtgiProbeGeom_curr.Load4(gOff + 0u);
+  uint4 gw1 = g_RtgiProbeGeom_curr.Load4(gOff + 16u);
+  float3 curPos = asfloat(gw0.xyz);
+  float curLinZ = asfloat(gw0.w);
+  float3 curN = GiUnpackOctNormal16(gw1.x & 0xFFFFu);
+  uint curFlags = (gw1.x >> 16u) & 0xFFFFu;
+  bool curDyn = (curFlags & kRtgiProbeFlagDyn) != 0u;
+  float2 curUv = float2(float(gw1.z & 0xFFFFu), float((gw1.z >> 16u) & 0xFFFFu)) * (1.0 / 65535.0);
+  float2 curDynMv = RtgiUnpackHalf2(gw1.w);
+
+  float4 cR, cG, cB;
+  float cSky, cDist, cLen, cAux;
+  RtgiLoadProbeSh(g_RtgiProbeShRaw, probeIdx, cR, cG, cB, cSky, cDist, cLen, cAux);
+
+  // 1. 3x3 Plane-Aware Spatial Reuse across primary + split neighbors (144-288 eff rays/probe!)
+  float4 sumR = cR;
+  float4 sumG = cG;
+  float4 sumB = cB;
+  float sumSky = cSky;
+  float sumDist = cDist;
+  float sumW = 1.0;
+
+  float3 cL0 = float3(cR.x, cG.x, cB.x);
+  float3 m1 = cL0;
+  float3 m2 = cL0 * cL0;
+  float mW = 1.0;
+
+  float planeTol = clamp(curLinZ * 0.025, 0.18, 25.0);
+  int rad = (spatial_radius > 0u) ? 1 : 0;
+
+  if (rad > 0) {
+    [unroll]
+    for (int oy = -1; oy <= 1; ++oy) {
+      [unroll]
+      for (int ox = -1; ox <= 1; ++ox) {
+        if (ox == 0 && oy == 0) continue;
+        int2 nt = tileCoord + int2(ox, oy);
+        if (nt.x < 0 || nt.y < 0 || nt.x >= (int)tile_size.x || nt.y >= (int)tile_size.y) {
+          continue;
+        }
+        uint nTileIdx = uint(nt.y) * tile_size.x + uint(nt.x);
+        uint2 nHdr = g_RtgiTileHeader_curr.Load2(nTileIdx * kRtgiTileHdrStrideBytes);
+        uint cands[2] = { nHdr.x, nHdr.y };
+
+        float bestNW = 0.0;
+        uint bestNP = kRtgiInvalidProbe;
+        [unroll]
+        for (uint ci = 0u; ci < 2u; ++ci) {
+          uint np = cands[ci];
+          if (np == kRtgiInvalidProbe) continue;
+          uint ngOff = np * kRtgiGeomStrideBytes;
+          uint4 nw0 = g_RtgiProbeGeom_curr.Load4(ngOff + 0u);
+          uint4 nw1 = g_RtgiProbeGeom_curr.Load4(ngOff + 16u);
+          uint nFlags = (nw1.x >> 16u) & 0xFFFFu;
+          if (((nFlags & kRtgiProbeFlagDyn) != 0u) != curDyn) continue;
+          float3 nPos = asfloat(nw0.xyz);
+          float3 nN = GiUnpackOctNormal16(nw1.x & 0xFFFFu);
+          float ndp = dot(curN, nN);
+          if (ndp < 0.70) continue;
+          float pDist = abs(dot(curN, nPos - curPos));
+          if (pDist > planeTol) continue;
+          float pW = saturate(1.0 - pDist / planeTol);
+          float nW = smoothstep(0.70, 0.95, ndp);
+          float sW = ((ox != 0 && oy != 0) ? 0.65 : 0.85) * pW * nW;
+          if (sW > bestNW) {
+            bestNW = sW;
+            bestNP = np;
+          }
+        }
+        if (bestNP != kRtgiInvalidProbe && bestNW > 0.02) {
+          float4 nR, nG, nB;
+          float nSky, nDist, nLen, nAux;
+          RtgiLoadProbeSh(g_RtgiProbeShRaw, bestNP, nR, nG, nB, nSky, nDist, nLen, nAux);
+          // Perceptual Reinhard-weighted neighbor suppression (RTXGI anti-firefly): prevents a single
+          // bright specular outlier probe from bleeding blotches across its 3x3 neighborhood.
+          float3 nL0 = float3(nR.x, nG.x, nB.x);
+          float cLuma = dot(cL0, float3(0.2126, 0.7152, 0.0722));
+          float nLuma = dot(nL0, float3(0.2126, 0.7152, 0.0722));
+          float perceptW = clamp((1.0 + cLuma * 0.5) / (1.0 + nLuma * 0.5), 0.25, 1.0);
+          float effW = bestNW * perceptW;
+          sumR += nR * effW;
+          sumG += nG * effW;
+          sumB += nB * effW;
+          sumSky += nSky * effW;
+          sumDist += nDist * effW;
+          sumW += effW;
+
+          m1 += nL0 * bestNW;
+          m2 += (nL0 * nL0) * bestNW;
+          mW += bestNW;
+        }
+      }
+    }
+  }
+
+  float invSW = 1.0 / max(sumW, 1e-4);
+  float4 spR = sumR * invSW;
+  float4 spG = sumG * invSW;
+  float4 spB = sumB * invSW;
+  float spSky = saturate(sumSky * invSW);
+  float spDist = sumDist * invSW;
+
+  float invMW = 1.0 / max(mW, 1e-4);
+  float3 meanL0 = m1 * invMW;
+  float3 stdL0 = sqrt(max(m2 * invMW - meanL0 * meanL0, float3(0.0, 0.0, 0.0)));
+
+  // 2. World-Space + DynMV Temporal Accumulation (alpha=1.0 on disocclusion, ZERO ghosting!)
+  float4 outR = spR;
+  float4 outG = spG;
+  float4 outB = spB;
+  float outSky = spSky;
+  float outDist = spDist;
+  float outLen = 1.0;
+
+  if (hasHistory && !cameraCut && prev_tile_size.x > 0u && prev_tile_size.y > 0u) {
+    float2 prevUv = curUv;
+    bool reprojOk = false;
+    if (curDyn) {
+      prevUv = curUv - curDynMv;
+      reprojOk = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
+    } else {
+      float4 pClip = mul(prev_vp, float4(curPos, 1.0));
+      if (pClip.w > 1e-4) {
+        float2 pNdc = pClip.xy / pClip.w;
+        prevUv = float2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+        reprojOk = (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0);
+      }
+    }
+
+    if (reprojOk) {
+      float2 pTileF = prevUv * float2(prev_tile_size) - 0.5;
+      int2 pBase = int2(floor(pTileF));
+      float2 fT = saturate(pTileF - float2(pBase));
+
+      float4 hR = float4(0.0, 0.0, 0.0, 0.0);
+      float4 hG = float4(0.0, 0.0, 0.0, 0.0);
+      float4 hB = float4(0.0, 0.0, 0.0, 0.0);
+      float hSky = 0.0;
+      float hDist = 0.0;
+      float hLen = 0.0;
+      float hW = 0.0;
+      float reprojPlaneTol = curDyn ? clamp(curLinZ * 0.04, 0.35, 12.0) : planeTol;
+
+      [unroll]
+      for (int py = 0; py <= 1; ++py) {
+        [unroll]
+        for (int px = 0; px <= 1; ++px) {
+          int2 pt = pBase + int2(px, py);
+          if (pt.x < 0 || pt.y < 0 || pt.x >= (int)prev_tile_size.x || pt.y >= (int)prev_tile_size.y) {
+            continue;
+          }
+          uint pTileIdx = uint(pt.y) * prev_tile_size.x + uint(pt.x);
+          uint2 pHdr = g_RtgiTileHeader_prev.Load2(pTileIdx * kRtgiTileHdrStrideBytes);
+          uint pCands[2] = { pHdr.x, pHdr.y };
+
+          float bestPW = 0.0;
+          uint bestPP = kRtgiInvalidProbe;
+          [unroll]
+          for (uint ci = 0u; ci < 2u; ++ci) {
+            uint pp = pCands[ci];
+            if (pp == kRtgiInvalidProbe) continue;
+            uint pgOff = pp * kRtgiGeomStrideBytes;
+            uint4 pw0 = g_RtgiProbeGeom_prev.Load4(pgOff + 0u);
+            uint4 pw1 = g_RtgiProbeGeom_prev.Load4(pgOff + 16u);
+            uint pFlags = (pw1.x >> 16u) & 0xFFFFu;
+            if ((pFlags & kRtgiProbeFlagValid) == 0u) continue;
+            if (((pFlags & kRtgiProbeFlagDyn) != 0u) != curDyn) continue;
+            float3 pPos = asfloat(pw0.xyz);
+            float3 pN = GiUnpackOctNormal16(pw1.x & 0xFFFFu);
+            float ndp = dot(curN, pN);
+            if (ndp < 0.75) continue;
+            float pDist = abs(dot(curN, curPos - pPos));
+            if (!curDyn && pDist > reprojPlaneTol) continue;
+            float pW = curDyn ? 1.0 : saturate(1.0 - pDist / reprojPlaneTol);
+            float w = pW * smoothstep(0.75, 0.96, ndp);
+            if (w > bestPW) {
+              bestPW = w;
+              bestPP = pp;
+            }
+          }
+          if (bestPP != kRtgiInvalidProbe && bestPW > 0.02) {
+            float bW = ((px == 0) ? (1.0 - fT.x) : fT.x) * ((py == 0) ? (1.0 - fT.y) : fT.y);
+            float w = max(bW, 0.05) * bestPW;
+            float4 pR, pG, pB;
+            float pSky, pDist, pLen, pAux;
+            RtgiLoadProbeSh(g_RtgiProbeShHist_prev, bestPP, pR, pG, pB, pSky, pDist, pLen, pAux);
+            hR += pR * w;
+            hG += pG * w;
+            hB += pB * w;
+            hSky += pSky * w;
+            hDist += pDist * w;
+            hLen += pLen * w;
+            hW += w;
+          }
+        }
+      }
+
+      if (hW > 0.05) {
+        float invHW = 1.0 / hW;
+        hR *= invHW;
+        hG *= invHW;
+        hB *= invHW;
+        hSky = saturate(hSky * invHW);
+        hDist *= invHW;
+        hLen *= invHW;
+
+        // Moment clamp L0 and scale L1 proportionally so SH chroma/direction stays physically bounded.
+        float kSig = clamp(clamp_sigma, 1.0, 4.0);
+        float3 cMin = max(float3(0.0, 0.0, 0.0), meanL0 - stdL0 * kSig - 0.05);
+        float3 cMax = meanL0 + stdL0 * kSig + 0.05;
+        float3 prevL0 = float3(hR.x, hG.x, hB.x);
+        float3 clampedL0 = clamp(prevL0, cMin, cMax);
+        float sR = (hR.x > 1e-4) ? (clampedL0.r / hR.x) : 0.0;
+        float sG = (hG.x > 1e-4) ? (clampedL0.g / hG.x) : 0.0;
+        float sB = (hB.x > 1e-4) ? (clampedL0.b / hB.x) : 0.0;
+        hR = float4(clampedL0.r, hR.yzw * sR);
+        hG = float4(clampedL0.g, hG.yzw * sG);
+        hB = float4(clampedL0.b, hB.yzw * sB);
+
+        // Moving-occluder detector on stationary receivers: fast response near-field (<60m),
+        // damped at mid/far range (>120m) so stochastic ray variance during fast pans never resets history.
+        float skyShift = abs(hSky - spSky);
+        float distShift = abs(hDist - spDist) / max(max(hDist, spDist), 2.0);
+        float farDamp = 1.0 - smoothstep(60.0, 260.0, curLinZ) * 0.85;
+        float lightChange = saturate(max((skyShift - 0.25) * 2.5, (distShift - 0.55) * 1.8)) * farDamp;
+
+        float maxHist = curDyn ? 6.0 : 20.0;
+        float nextLen = lerp(min(hLen + 1.0, maxHist), 2.0, lightChange);
+        float minAlpha = curDyn ? 0.18 : clamp(1.0 - temporal_blend, 0.05, 0.35);
+        float alpha = saturate(max(max(minAlpha, lightChange * 0.40), 1.0 / max(nextLen, 1.0)));
+
+        outR = lerp(hR, spR, alpha);
+        outG = lerp(hG, spG, alpha);
+        outB = lerp(hB, spB, alpha);
+        outSky = lerp(hSky, spSky, alpha);
+        outDist = lerp(hDist, spDist, alpha);
+        outLen = nextLen;
+      }
+    }
+  }
+
+  // Disoccluded leading-edge stabilization: when a probe has no valid temporal history (e.g. fast pan
+  // uncovering screen-edge strips), blend a 4-tap stride-2 outer cross so newly revealed surfaces enter smoothly.
+  if (outLen <= 1.01 && rad > 0) {
+    static const int2 kOuter[4] = { int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2) };
+    float4 oR = sumR;
+    float4 oG = sumG;
+    float4 oB = sumB;
+    float oSky = sumSky;
+    float oDist = sumDist;
+    float oW = sumW;
+    [unroll]
+    for (uint oi = 0u; oi < 4u; ++oi) {
+      int2 nt = tileCoord + kOuter[oi];
+      if (nt.x < 0 || nt.y < 0 || nt.x >= (int)tile_size.x || nt.y >= (int)tile_size.y) continue;
+      uint nTileIdx = uint(nt.y) * tile_size.x + uint(nt.x);
+      uint np = g_RtgiTileHeader_curr.Load(nTileIdx * kRtgiTileHdrStrideBytes);
+      if (np == kRtgiInvalidProbe) continue;
+      uint ngOff = np * kRtgiGeomStrideBytes;
+      uint4 nw0 = g_RtgiProbeGeom_curr.Load4(ngOff + 0u);
+      uint4 nw1 = g_RtgiProbeGeom_curr.Load4(ngOff + 16u);
+      uint nFlags = (nw1.x >> 16u) & 0xFFFFu;
+      if (((nFlags & kRtgiProbeFlagDyn) != 0u) != curDyn) continue;
+      float3 nPos = asfloat(nw0.xyz);
+      float3 nN = GiUnpackOctNormal16(nw1.x & 0xFFFFu);
+      float ndp = dot(curN, nN);
+      float pDist = abs(dot(curN, nPos - curPos));
+      if (ndp > 0.78 && pDist < planeTol) {
+        float w = 0.55 * saturate(1.0 - pDist / planeTol) * smoothstep(0.78, 0.96, ndp);
+        float4 nR, nG, nB;
+        float nSky, nDist, nLen, nAux;
+        RtgiLoadProbeSh(g_RtgiProbeShRaw, np, nR, nG, nB, nSky, nDist, nLen, nAux);
+        oR += nR * w;
+        oG += nG * w;
+        oB += nB * w;
+        oSky += nSky * w;
+        oDist += nDist * w;
+        oW += w;
+      }
+    }
+    float invOW = 1.0 / max(oW, 1e-4);
+    outR = oR * invOW;
+    outG = oG * invOW;
+    outB = oB * invOW;
+    outSky = saturate(oSky * invOW);
+    outDist = oDist * invOW;
+  }
+
+  RtgiStoreProbeSh(g_RtgiProbeShHist_curr, probeIdx, outR, outG, outB, outSky, outDist, outLen, cAux);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= tile_size.x || dispatch_id.y >= tile_size.y) {
+    return;
+  }
+  const bool hasHistory = (flags & kRtgiFlagHasHistory) != 0u;
+  const bool cameraCut = (flags & kRtgiFlagCameraCut) != 0u;
+  uint tileIdx = dispatch_id.y * tile_size.x + dispatch_id.x;
+  uint2 hdr = g_RtgiTileHeader_curr.Load2(tileIdx * kRtgiTileHdrStrideBytes);
+  if (hdr.x != kRtgiInvalidProbe) {
+    FilterSingleProbe(hdr.x, int2(dispatch_id.xy), hasHistory, cameraCut);
+  }
+  if (hdr.y != kRtgiInvalidProbe) {
+    FilterSingleProbe(hdr.y, int2(dispatch_id.xy), hasHistory, cameraCut);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 6: Full-Res (or Half-Res) 4-Tile LDS Probe Gather + Geomerics L1-SH
+// ============================================================================
+pass RtgiGather : compute(8, 8, 1) {
+    target("dx12_sm51");
+    cbuf(AcfaRtgiGatherConstants);
+    reads(g_LinearZ, g_GbufNormal, g_RtgiTileHeader[curr], g_RtgiProbeGeom[curr], g_RtgiProbeShHist[curr]);
+    writes(g_RtgiOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_rtgi_gather_cs");
+    bytecode_sym("kAcfaRtgiGatherCS");
+    bytecode_file("acfa_rtgi_gather_cs.h");
+
+    preamble_hlsl {
+// Compact 60-byte packed probe record in LDS (unpacks SH f16->f32 ONLY for probes with nonzero weight!).
+struct PackedLdsProbe {
+  float4 posZ;     // xyz = worldPos, w = linZ
+  float4 normSky;  // xyz = nGeo,     w = skyVis (or -1.0 if invalid)
+  uint4  sh01;     // packed f16 shR (xy) + shG (zw)
+  uint2  sh2;      // packed f16 shB (xy)
+};
+
+// 3x3 neighbor tiles x 2 probes (primary + split) = 18 probes max (~1.0 KB LDS).
+groupshared PackedLdsProbe gs_probes[18];
+// 10x10 LinearZ tile + 1px halo (400B LDS): eliminates 4/5 global LinearZ loads per full-res pixel!
+groupshared float gs_linZ[100];
+
+void LoadTileProbeIntoLds(uint slot, uint probeIdx) {
+  PackedLdsProbe cp;
+  cp.posZ = float4(0.0, 0.0, 0.0, 65000.0);
+  cp.normSky = float4(0.0, 1.0, 0.0, -1.0);
+  cp.sh01 = uint4(0u, 0u, 0u, 0u);
+  cp.sh2 = uint2(0u, 0u);
+  if (probeIdx != kRtgiInvalidProbe) {
+    uint gOff = probeIdx * kRtgiGeomStrideBytes;
+    uint4 gw0 = g_RtgiProbeGeom_curr.Load4(gOff + 0u);
+    uint nFlags = g_RtgiProbeGeom_curr.Load(gOff + 16u);
+    uint sOff = probeIdx * kRtgiShStrideBytes;
+    uint4 sw0 = g_RtgiProbeShHist_curr.Load4(sOff + 0u);
+    uint3 sw1 = g_RtgiProbeShHist_curr.Load3(sOff + 16u);
+    cp.posZ = asfloat(gw0);
+    cp.normSky = float4(GiUnpackOctNormal16(nFlags & 0xFFFFu), saturate(f16tof32(sw1.z & 0xFFFFu)));
+    cp.sh01 = sw0;
+    cp.sh2 = sw1.xy;
+  }
+  gs_probes[slot] = cp;
+}
+
+float3 ReconstructGeoNormalFromLds(uint2 localPx, int2 depthPx, uint2 depthSize, float linC,
+                                   float invFx, float invFy, float3 row0, float3 row1, float3 row2,
+                                   float2 jitPx) {
+  float2 invSize = 1.0 / max(float2(1.0, 1.0), float2(depthSize));
+  uint lx = localPx.x + 1u;
+  uint ly = localPx.y + 1u;
+  float zL = gs_linZ[ly * 10u + (lx - 1u)];
+  float zR = gs_linZ[ly * 10u + (lx + 1u)];
+  float zU = gs_linZ[(ly - 1u) * 10u + lx];
+  float zD = gs_linZ[(ly + 1u) * 10u + lx];
+
+  float2 uvC = (float2(depthPx) + 0.5 - jitPx) * invSize;
+  float3 pC = GiViewPosFromUvLinZ(uvC, linC, invFx, invFy);
+  float3 pL = GiViewPosFromUvLinZ(uvC + float2(-invSize.x, 0.0), zL, invFx, invFy);
+  float3 pR = GiViewPosFromUvLinZ(uvC + float2(invSize.x, 0.0), zR, invFx, invFy);
+  float3 pU = GiViewPosFromUvLinZ(uvC + float2(0.0, -invSize.y), zU, invFx, invFy);
+  float3 pD = GiViewPosFromUvLinZ(uvC + float2(0.0, invSize.y), zD, invFx, invFy);
+
+  float3 dPdx = (abs(zR - linC) < abs(linC - zL)) ? (pR - pC) : (pC - pL);
+  float3 dPdy = (abs(zD - linC) < abs(linC - zU)) ? (pD - pC) : (pC - pU);
+  float3 nV = cross(dPdy, dPdx);
+  float l2 = dot(nV, nV);
+  nV = (l2 > 1e-12) ? (nV * rsqrt(l2)) : float3(0.0, 0.0, -1.0);
+  if (dot(nV, -pC) < 0.0) {
+    nV = -nV;
+  }
+  return GiViewToWorldDir(nV, row0, row1, row2);
+}
+
+void AccumulatePackedProbe(float4 posZ, float4 normSky, uint4 sh01, uint2 sh2,
+                           float bW, float3 nGeo, float3 worldPos, float linZ,
+                           float invPlaneTol, float invZDenom,
+                           inout float4 accR, inout float4 accG, inout float4 accB,
+                           inout float accSky, inout float accW,
+                           inout float bestFbScore, inout uint4 fbSh01, inout uint2 fbSh2,
+                           inout float fbSky) {
+  if (normSky.w >= 0.0) {
+    float ndp = dot(nGeo, normSky.xyz);
+    float pDist = abs(dot(nGeo, posZ.xyz - worldPos));
+    float zRel = abs(posZ.w - linZ) * invZDenom;
+
+    float fbScore = ndp * 2.0 - zRel - (pDist * invPlaneTol) * 0.5;
+    if (fbScore > bestFbScore) {
+      bestFbScore = fbScore;
+      fbSh01 = sh01;
+      fbSh2 = sh2;
+      fbSky = normSky.w;
+    }
+
+    if (ndp > 0.25 && zRel < 2.5) {
+      float pd = pDist * invPlaneTol;
+      float wPlane = rcp(1.0 + pd * pd * 2.5);
+      float wDepth = rcp(1.0 + zRel * zRel * 1.8);
+      float nd = saturate(ndp);
+      float wNorm = nd * nd * nd;
+      float w = max(bW, 0.02) * wPlane * wDepth * wNorm;
+      if (w > 1e-4) {
+        accR += RtgiUnpackHalf4(sh01.xy) * w;
+        accG += RtgiUnpackHalf4(sh01.zw) * w;
+        accB += RtgiUnpackHalf4(sh2) * w;
+        accSky += normSky.w * w;
+        accW += w;
+      }
+    }
+  }
+}
+    }
+
+    raw_hlsl {
+  const bool isHalfRes = (flags & kRtgiFlagHalfResGather) != 0u;
+  const bool sameResDepth = (!isHalfRes && output_size.x == depth_size.x && output_size.y == depth_size.y);
+  int2 centerTile = isHalfRes ? int2(group_id.xy * 2u) : int2(group_id.xy);
+  uint flat = group_thread_id.y * 8u + group_thread_id.x;
+
+  // Cooperatively preload 3x3 neighbor probe tiles (<= 18 probes) into zero-latency LDS.
+  if (!isHalfRes && flat < 18u) {
+    uint tFlat = flat >> 1u;
+    uint sub = flat & 1u;
+    int tx = int(tFlat % 3u) - 1;
+    int ty = int(tFlat / 3u) - 1;
+    int2 tc = centerTile + int2(tx, ty);
+    uint pIdx = kRtgiInvalidProbe;
+    if (tc.x >= 0 && tc.y >= 0 && tc.x < (int)tile_size.x && tc.y < (int)tile_size.y) {
+      uint2 hdr = g_RtgiTileHeader_curr.Load2((uint(tc.y) * tile_size.x + uint(tc.x)) * kRtgiTileHdrStrideBytes);
+      pIdx = (sub == 0u) ? hdr.x : hdr.y;
+    }
+    LoadTileProbeIntoLds(flat, pIdx);
+  }
+  // Cooperatively preload 10x10 LinearZ halo when 1:1 with depth buffer (64 + 36 = 100 taps).
+  if (sameResDepth) {
+    int2 tileBasePx = int2(group_id.xy * 8u) - int2(1, 1);
+    uint idx0 = flat;
+    int2 c0 = RtgiClampPx(tileBasePx + int2(int(idx0 % 10u), int(idx0 / 10u)), depth_size);
+    gs_linZ[idx0] = g_LinearZ.Load(int3(c0, 0));
+    if (flat < 36u) {
+      uint idx1 = flat + 64u;
+      int2 c1 = RtgiClampPx(tileBasePx + int2(int(idx1 % 10u), int(idx1 / 10u)), depth_size);
+      gs_linZ[idx1] = g_LinearZ.Load(int3(c1, 0));
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (dispatch_id.x >= output_size.x || dispatch_id.y >= output_size.y) {
+    return;
+  }
+
+  const bool isRev = (flags & kRtgiFlagIsReversedZ) != 0u;
+  const bool hasGbuf = (flags & kRtgiFlagHasGbufNormal) != 0u;
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
+  float2 invDepth = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvOut = (float2(dispatch_id.xy) + 0.5) * invOut;
+  int2 dpx = sameResDepth ? int2(dispatch_id.xy)
+                          : (isHalfRes ? RtgiClampPx(int2(dispatch_id.xy * 2u), depth_size)
+                                       : RtgiClampPx(int2(uvOut * float2(depth_size)), depth_size));
+  float linZ = sameResDepth ? gs_linZ[(group_thread_id.y + 1u) * 10u + (group_thread_id.x + 1u)]
+                            : g_LinearZ.Load(int3(dpx, 0));
+
+  if (linZ >= 64000.0) {
+    g_RtgiOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
+  float3 nGeo = sameResDepth
+                    ? ReconstructGeoNormalFromLds(group_thread_id.xy, dpx, depth_size, linZ,
+                                                  inv_fx, inv_fy, view_row0.xyz, view_row1.xyz,
+                                                  view_row2.xyz, cur_jitter_px)
+                    : RtgiReconstructSafeGeoNormal(g_LinearZ, dpx, depth_size, linZ, inv_fx, inv_fy,
+                                                   view_row0.xyz, view_row1.xyz, view_row2.xyz, cur_jitter_px);
+  float3 nShade = nGeo;
+  if (hasGbuf) {
+    uint nw = 0u, nh = 0u;
+    g_GbufNormal.GetDimensions(nw, nh);
+    if (nw > 0u && nh > 0u) {
+      int2 gpx = (!isHalfRes && nw == output_size.x && nh == output_size.y)
+                     ? int2(dispatch_id.xy)
+                     : RtgiClampPx(int2(uvOut * float2(nw, nh)), uint2(nw, nh));
+      float4 gn = g_GbufNormal.Load(int3(gpx, 0));
+      // Explicit water isolation: zero diffuse GI on water (prevents shoreline bleed).
+      if (gn.a > 0.15 && gn.a < 0.55) {
+        g_RtgiOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+      }
+      if (gn.a > 0.55) {
+        float3 cand = gn.xyz * 2.0 - 1.0;
+        float l2 = dot(cand, cand);
+        if (l2 > 1e-4) {
+          cand *= rsqrt(l2);
+          if (dot(cand, nGeo) < -0.35) {
+            cand = -cand;
+          }
+          float3 b = lerp(nGeo, cand, saturate(normal_blend));
+          float bl2 = dot(b, b);
+          if (bl2 > 1e-4) {
+            nShade = b * rsqrt(bl2);
+          }
+          // Match RtgiProbePlace distance-stabilized plane normal so far trusses never fail planeTol!
+          float farBlend = smoothstep(40.0, 180.0, linZ) * 0.90;
+          if (farBlend > 0.01) {
+            float3 bn = lerp(nGeo, cand, farBlend);
+            float bnl2 = dot(bn, bn);
+            if (bnl2 > 1e-4) {
+              nGeo = bn * rsqrt(bnl2);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  float2 dUv = (float2(dpx) + 0.5) * invDepth;
+  float3 worldPos = RtgiWorldPosFromLinZ(dUv, linZ, depth_near, depth_far, isRev, trace_inv_vp);
+
+  float planeTol = clamp(linZ * 0.030, 0.20, 28.0);
+  float invPlaneTol = rcp(max(planeTol, 0.1));
+  float invZDenom = rcp(max(linZ * 0.08, 0.35));
+
+  float4 accR = float4(0.0, 0.0, 0.0, 0.0);
+  float4 accG = float4(0.0, 0.0, 0.0, 0.0);
+  float4 accB = float4(0.0, 0.0, 0.0, 0.0);
+  float accSky = 0.0;
+  float accW = 0.0;
+
+  float bestFallbackScore = -1e30;
+  uint4 fbSh01 = uint4(0u, 0u, 0u, 0u);
+  uint2 fbSh2 = uint2(0u, 0u);
+  float fbSky = 1.0;
+
+  if (!isHalfRes) {
+    // Full-res 8x8 tile path: pixel-exact 2x2 tiles are GUARANTEED inside gs_probes[18] (0 global probe loads!).
+    float2 tileF = (float2(dispatch_id.xy) + 0.5) * 0.125 - 0.5;
+    int2 baseT = int2(floor(tileF));
+    float2 fW = saturate(tileF - float2(baseT));
+
+    [unroll]
+    for (int oy = 0; oy <= 1; ++oy) {
+      [unroll]
+      for (int ox = 0; ox <= 1; ++ox) {
+        int2 tc = baseT + int2(ox, oy);
+        int2 rel = tc - centerTile;
+        if (tc.x < 0 || tc.y < 0 || tc.x >= (int)tile_size.x || tc.y >= (int)tile_size.y ||
+            rel.x < -1 || rel.x > 1 || rel.y < -1 || rel.y > 1) {
+          continue;
+        }
+        float bW = ((ox == 0) ? (1.0 - fW.x) : fW.x) * ((oy == 0) ? (1.0 - fW.y) : fW.y);
+        uint ldsTileBase = uint((rel.y + 1) * 3 + (rel.x + 1)) * 2u;
+
+        PackedLdsProbe p0 = gs_probes[ldsTileBase + 0u];
+        AccumulatePackedProbe(p0.posZ, p0.normSky, p0.sh01, p0.sh2, bW, nGeo, worldPos, linZ,
+                              invPlaneTol, invZDenom, accR, accG, accB, accSky, accW,
+                              bestFallbackScore, fbSh01, fbSh2, fbSky);
+        PackedLdsProbe p1 = gs_probes[ldsTileBase + 1u];
+        AccumulatePackedProbe(p1.posZ, p1.normSky, p1.sh01, p1.sh2, bW, nGeo, worldPos, linZ,
+                              invPlaneTol, invZDenom, accR, accG, accB, accSky, accW,
+                              bestFallbackScore, fbSh01, fbSh2, fbSky);
+      }
+    }
+  } else {
+    // Half-res Performance gather path (4x fewer pixels -> direct L2 probe fetch).
+    float2 tileF = uvOut * float2(tile_size) - 0.5;
+    int2 baseT = int2(floor(tileF));
+    float2 fW = saturate(tileF - float2(baseT));
+
+    [unroll]
+    for (int oy = 0; oy <= 1; ++oy) {
+      [unroll]
+      for (int ox = 0; ox <= 1; ++ox) {
+        int2 tc = baseT + int2(ox, oy);
+        if (tc.x < 0 || tc.y < 0 || tc.x >= (int)tile_size.x || tc.y >= (int)tile_size.y) {
+          continue;
+        }
+        float bW = ((ox == 0) ? (1.0 - fW.x) : fW.x) * ((oy == 0) ? (1.0 - fW.y) : fW.y);
+        uint2 hdr = g_RtgiTileHeader_curr.Load2((uint(tc.y) * tile_size.x + uint(tc.x)) * kRtgiTileHdrStrideBytes);
+        [unroll]
+        for (uint sub = 0u; sub < 2u; ++sub) {
+          uint pid = (sub == 0u) ? hdr.x : hdr.y;
+          if (pid != kRtgiInvalidProbe) {
+            uint gOff = pid * kRtgiGeomStrideBytes;
+            float4 posZ = asfloat(g_RtgiProbeGeom_curr.Load4(gOff + 0u));
+            uint nFlags = g_RtgiProbeGeom_curr.Load(gOff + 16u);
+            uint sOff = pid * kRtgiShStrideBytes;
+            uint4 sw0 = g_RtgiProbeShHist_curr.Load4(sOff + 0u);
+            uint3 sw1 = g_RtgiProbeShHist_curr.Load3(sOff + 16u);
+            float4 normSky = float4(GiUnpackOctNormal16(nFlags & 0xFFFFu),
+                                    saturate(f16tof32(sw1.z & 0xFFFFu)));
+            AccumulatePackedProbe(posZ, normSky, sw0, sw1.xy, bW, nGeo, worldPos, linZ,
+                                  invPlaneTol, invZDenom, accR, accG, accB, accSky, accW,
+                                  bestFallbackScore, fbSh01, fbSh2, fbSky);
+          }
+        }
+      }
+    }
+  }
+
+  float4 finR = (accW > 1e-4) ? (accR / accW) : RtgiUnpackHalf4(fbSh01.xy);
+  float4 finG = (accW > 1e-4) ? (accG / accW) : RtgiUnpackHalf4(fbSh01.zw);
+  float4 finB = (accW > 1e-4) ? (accB / accW) : RtgiUnpackHalf4(fbSh2);
+  float finSky = (accW > 1e-4) ? saturate(accSky / accW) : fbSky;
+
+  float3 irrOverPi = RtgiEvalShRgb(finR, finG, finB, nShade);
+  irrOverPi = GiSanitizeRgb(irrOverPi, 12.0);
+
+  // Attenuate distant GI smoothly by fog transmittance so 2-5 km fogged terrain never glows through haze.
+  float fogT = 1.0 - smoothstep(max(fog_fade_start, 100.0), max(fog_fade_end, fog_fade_start + 100.0), linZ) * 0.85;
+  irrOverPi *= fogT;
+
+  g_RtgiOut[dispatch_id.xy] = float4(irrOverPi, finSky);
+    }
+}
+
+schedule Main {
+    run RtgiSkyCapture;
+    run RtgiSkyResolve;
+    run RtgiProbePlace;
+    run RtgiFinalizeArgs;
+    run RtgiTrace;
+    run RtgiProbeFilter;
+    run RtgiGather;
+}

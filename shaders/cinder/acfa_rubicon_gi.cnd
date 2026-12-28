@@ -179,39 +179,7 @@ pass GiInject : compute(8, 8, 1) {
 
     preamble_hlsl {
 void InjectCell(float3 worldPos, uint lvl, float3 rad, float3 nWorld, uint weight, uint frameIdx) {
-  float cellSize = GiCellSize(lvl);
-  int3 cell = int3(floor(worldPos / cellSize));
-  uint primary = 0u;
-  uint checksum = 0u;
-  GiHashKey(cell, lvl, primary, checksum);
-
-  uint baseOff = primary * kGiHashStrideBytes;
-  uint existing = 0u;
-  g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
-  if (existing == 0u || existing == checksum) {
-    uint rQ = (uint)round(rad.r * kGiFixedScale * float(weight));
-    uint gQ = (uint)round(rad.g * kGiFixedScale * float(weight));
-    uint bQ = (uint)round(rad.b * kGiFixedScale * float(weight));
-    g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
-    g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
-    g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
-    g_HashBuf.InterlockedAdd(baseOff + 16u, weight);
-    if (existing == 0u) {
-      // Lock cell normal on creation so multi-wall 20m/64m cells never race-flip normals each frame!
-      g_HashBuf.Store(baseOff + 28u, GiPackMeta(nWorld, frameIdx));
-    } else {
-      // Preserve locked normal bits (low 16 bits); refresh frame timestamp (high 16 bits) only.
-      uint oldMeta = g_HashBuf.Load(baseOff + 28u);
-      uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frameIdx & 0xFFFFu) << 16u);
-      g_HashBuf.Store(baseOff + 28u, refreshedMeta);
-    }
-  } else {
-    uint meta = g_HashBuf.Load(baseOff + 28u);
-    if (GiFrameAge(frameIdx, meta) > kGiHashStaleFrames) {
-      g_HashBuf.Store(baseOff + 0u, checksum);
-      g_HashBuf.Store(baseOff + 28u, GiPackMeta(nWorld, frameIdx));
-    }
-  }
+  GiHashInsertFace(g_HashBuf, worldPos, lvl, rad, nWorld, weight, frameIdx);
 }
     }
 
@@ -409,37 +377,11 @@ float3 UnprojectCsm(uint c, float2 atlasUv, float rawDepth, out bool ok) {
   float3 seedRad = GiSanitizeRgb(sun_color_rgb.rgb * ground_tint_rgb.rgb * (ndl * seed_strength), 3.0);
 
   uint lvl = GiCascadeLevel(dist);
-  uint rQ = (uint)round(seedRad.r * kGiFixedScale);
-  uint gQ = (uint)round(seedRad.g * kGiFixedScale);
-  uint bQ = (uint)round(seedRad.b * kGiFixedScale);
-  uint packedMeta = GiPackMeta(nWorld, frame_index);
-
   [unroll]
   for (uint o = 0u; o < 2u; ++o) {
     uint targetLvl = min(lvl + o, 3u);
     if (o == 0u || lvl < 3u) {
-      float cellSize = GiCellSize(targetLvl);
-      int3 cell = int3(floor(pC / cellSize));
-      uint primary = 0u;
-      uint checksum = 0u;
-      GiHashKey(cell, targetLvl, primary, checksum);
-
-      uint baseOff = primary * kGiHashStrideBytes;
-      uint existing = 0u;
-      g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
-      if (existing == 0u || existing == checksum) {
-        g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
-        g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
-        g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
-        g_HashBuf.InterlockedAdd(baseOff + 16u, 1u);
-        if (existing == 0u) {
-          g_HashBuf.Store(baseOff + 28u, packedMeta);
-        } else {
-          uint oldMeta = g_HashBuf.Load(baseOff + 28u);
-          uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frame_index & 0xFFFFu) << 16u);
-          g_HashBuf.Store(baseOff + 28u, refreshedMeta);
-        }
-      }
+      GiHashInsertFace(g_HashBuf, pC, targetLvl, seedRad, nWorld, 1u, frame_index);
     }
   }
     }
@@ -517,18 +459,31 @@ pass GiHashResolve : compute(64, 1, 1) {
 
   float3 outRad = prevRad;
   float outConf = prevConf * 0.998;
+  uint newFrames = prevOcc;
   if (!(prevConf >= 0.90 && newConf < 0.90)) {
-    float blend = (prevConf <= 1e-4) ? 1.0 : clamp(ema_alpha, 0.02, 1.0);
-    if (prevConf < 0.70 && newConf >= 0.99) {
-      blend = max(blend, 0.35);
+    // SHaRC sample-count-capped accumulation (instant 1-3 frame warmup + ratio anti-firefly).
+    uint nextFrames = min(prevOcc + 1u, kGiHashAccumMaxFrames);
+    float3 clampedNew = newRad;
+    if (prevConf > 0.50 && prevOcc >= 4u) {
+      float prevLuma = dot(prevRad, float3(0.2126, 0.7152, 0.0722));
+      float newLuma = dot(newRad, float3(0.2126, 0.7152, 0.0722));
+      float maxLuma = max(prevLuma * 4.0 + 0.45, 2.5);
+      if (newLuma > maxLuma) {
+        clampedNew *= (maxLuma / max(newLuma, 1e-4));
+      }
     }
-    outRad = lerp(prevRad, newRad, blend);
+    float sharcAlpha = 1.0 / float(max(nextFrames, 1u));
+    float blend = (prevConf <= 1e-4) ? 1.0 : max(sharcAlpha, clamp(ema_alpha, 0.02, 1.0));
+    if (prevConf < 0.70 && newConf >= 0.99) {
+      blend = max(blend, 0.45);
+    }
+    outRad = lerp(prevRad, clampedNew, blend);
     outConf = max(prevConf * 0.995, newConf);
+    newFrames = nextFrames;
   }
 
-  uint newOcc = min(prevOcc + min(w, 16u), 65535u);
   g_HashBuf.Store(baseOff + 20u, GiPackRgb9e5(outRad));
-  g_HashBuf.Store(baseOff + 24u, GiPackConfOcc(outConf, newOcc));
+  g_HashBuf.Store(baseOff + 24u, GiPackConfOcc(outConf, newFrames));
     }
 }
 
@@ -556,12 +511,9 @@ bool QueryHashCell(float3 pos, float3 originPos, float3 originN, float3 rayDir, 
   int3 selfCell = int3(floor(originPos / cellSize));
   bool found = false;
   if (cell.x != selfCell.x || cell.y != selfCell.y || cell.z != selfCell.z) {
-    uint primary = 0u;
-    uint checksum = 0u;
-    GiHashKey(cell, lvl, primary, checksum);
-    uint baseOff = primary * kGiHashStrideBytes;
-    uint storedCs = g_HashBuf.Load(baseOff + 0u);
-    if (storedCs == checksum) {
+    uint face = GiNormalFace6(-rayDir);
+    uint baseOff = 0u;
+    if (GiHashLookupFace(g_HashBuf, cell, lvl, face, baseOff)) {
       uint2 rgbc = g_HashBuf.Load2(baseOff + 20u);
       uint meta = g_HashBuf.Load(baseOff + 28u);
       float3 cellN = GiUnpackOctNormal16(meta);
@@ -1153,21 +1105,30 @@ bool SampleHashBucket(float3 pos, uint lvl, out float3 radOut, out float3 nOut, 
   confOut = 0.0;
   float cellSize = GiCellSize(lvl);
   int3 cell = int3(floor(pos / cellSize));
-  uint primary = 0u;
-  uint checksum = 0u;
-  GiHashKey(cell, lvl, primary, checksum);
-  uint baseOff = primary * kGiHashStrideBytes;
-  bool ok = false;
-  if (g_HashBuf.Load(baseOff + 0u) == checksum) {
-    uint2 packed = g_HashBuf.Load2(baseOff + 20u);
-    float conf = 0.0;
-    float3 rad = GiUnpackResolvedRgb(packed.x, packed.y, conf);
-    if (conf > 0.05) {
-      radOut = rad;
-      nOut = GiUnpackOctNormal16(g_HashBuf.Load(baseOff + 28u));
-      confOut = conf;
-      ok = true;
+  float3 rSum = float3(0.0, 0.0, 0.0);
+  float3 nSum = float3(0.0, 0.0, 0.0);
+  float cSum = 0.0;
+  [loop]
+  for (uint f = 0u; f < 6u; ++f) {
+    uint baseOff = 0u;
+    if (GiHashLookupFace(g_HashBuf, cell, lvl, f, baseOff)) {
+      uint2 packed = g_HashBuf.Load2(baseOff + 20u);
+      float conf = 0.0;
+      float3 rad = GiUnpackResolvedRgb(packed.x, packed.y, conf);
+      if (conf > 0.05) {
+        rSum += rad * conf;
+        nSum += GiUnpackOctNormal16(g_HashBuf.Load(baseOff + 28u)) * conf;
+        cSum += conf;
+      }
     }
+  }
+  bool ok = (cSum > 0.05);
+  if (ok) {
+    float invC = 1.0 / cSum;
+    radOut = rSum * invC;
+    float nl2 = dot(nSum, nSum);
+    nOut = (nl2 > 1e-6) ? (nSum * rsqrt(nl2)) : float3(0.0, 1.0, 0.0);
+    confOut = min(cSum, 1.0);
   }
   return ok;
 }

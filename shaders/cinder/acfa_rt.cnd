@@ -1318,37 +1318,11 @@ void BuildBasis(float3 n, out float3 t, out float3 b) {
   float3 seedRad = GiSanitizeRgb(sun_color_rgb.rgb * ground_tint_rgb.rgb * (0.65 * seed_strength), 3.0);
 
   uint lvl = GiCascadeLevel(dist);
-  uint rQ = (uint)round(seedRad.r * kGiFixedScale);
-  uint gQ = (uint)round(seedRad.g * kGiFixedScale);
-  uint bQ = (uint)round(seedRad.b * kGiFixedScale);
-  uint packedMeta = GiPackMeta(nWorld, frame_index);
-
   [unroll]
   for (uint o = 0u; o < 2u; ++o) {
     uint targetLvl = min(lvl + o, 3u);
     if (o == 0u || lvl < 3u) {
-      float cellSize = GiCellSize(targetLvl);
-      int3 cell = int3(floor(pHit / cellSize));
-      uint primary = 0u;
-      uint checksum = 0u;
-      GiHashKey(cell, targetLvl, primary, checksum);
-
-      uint baseOff = primary * kGiHashStrideBytes;
-      uint existing = 0u;
-      g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
-      if (existing == 0u || existing == checksum) {
-        g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
-        g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
-        g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
-        g_HashBuf.InterlockedAdd(baseOff + 16u, 1u);
-        if (existing == 0u) {
-          g_HashBuf.Store(baseOff + 28u, packedMeta);
-        } else {
-          uint oldMeta = g_HashBuf.Load(baseOff + 28u);
-          uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frame_index & 0xFFFFu) << 16u);
-          g_HashBuf.Store(baseOff + 28u, refreshedMeta);
-        }
-      }
+      GiHashInsertFace(g_HashBuf, pHit, targetLvl, seedRad, nWorld, 1u, frame_index);
     }
   }
     }
@@ -1393,38 +1367,43 @@ float3 SanitizeRtaoBounce(float3 c) {
   return p;
 }
 
-bool LookupGiWorldHashRtao(float3 hitW, out float3 outRad, out float outConf) {
+bool LookupGiWorldHashRtao(float3 hitW, float3 rayDir, out float3 outRad, out float outConf) {
   outRad = float3(0.0, 0.0, 0.0);
   outConf = 0.0;
   float dist = length(hitW - cam_pos_world.xyz);
   uint baseLvl = GiCascadeLevel(dist);
+  uint f0 = 0u, f1 = 0u;
+  bool hasSecond = false;
+  GiTop2Faces(-rayDir, f0, f1, hasSecond);
+  uint faces[2] = { f0, f1 };
   [unroll]
   for (uint attempt = 0u; attempt < 2u; ++attempt) {
     uint lvl = min(baseLvl + attempt, 3u);
     float csz = GiCellSize(lvl);
     int3 cell = int3(floor(hitW / csz));
-    uint primary = 0u;
-    uint checksum = 0u;
-    GiHashKey(cell, lvl, primary, checksum);
-    uint baseOff = primary * kGiHashStrideBytes;
-    uint storedCk = g_GiHashSrv.Load(baseOff + 0u);
-    if (storedCk == checksum) {
-      uint rgb9e5 = g_GiHashSrv.Load(baseOff + 20u);
-      uint confOcc = g_GiHashSrv.Load(baseOff + 24u);
-      float c = 0.0;
-      float3 rad = GiUnpackResolvedRgb(rgb9e5, confOcc, c);
-      if (c > 0.08 && all(isfinite(rad))) {
-        outRad = SanitizeRtaoBounce(rad);
-        outConf = c;
-        return true;
+    [unroll]
+    for (uint fi = 0u; fi < 2u; ++fi) {
+      if (fi == 0u || hasSecond) {
+        uint baseOff = 0u;
+        if (GiHashLookupFace(g_GiHashSrv, cell, lvl, faces[fi], baseOff)) {
+          uint rgb9e5 = g_GiHashSrv.Load(baseOff + 20u);
+          uint confOcc = g_GiHashSrv.Load(baseOff + 24u);
+          float c = 0.0;
+          float3 rad = GiUnpackResolvedRgb(rgb9e5, confOcc, c);
+          if (c > 0.08 && all(isfinite(rad))) {
+            outRad = SanitizeRtaoBounce(rad);
+            outConf = c;
+            return true;
+          }
+        }
       }
     }
   }
   return false;
 }
 
-float3 EvaluateRtaoHitRadiance(float3 hitW, bool hasSceneColor, bool hasGiHash, uint2 colorSize,
-                               out float outConf) {
+float3 EvaluateRtaoHitRadiance(float3 hitW, float3 rayDir, bool hasSceneColor, bool hasGiHash,
+                               uint2 colorSize, out float outConf) {
   outConf = 0.0;
   float3 onScreenCol = float3(0.0, 0.0, 0.0);
   float onScreenW = 0.0;
@@ -1461,7 +1440,7 @@ float3 EvaluateRtaoHitRadiance(float3 hitW, bool hasSceneColor, bool hasGiHash, 
   if (hasGiHash) {
     float3 giRad = float3(0.0, 0.0, 0.0);
     float giConf = 0.0;
-    if (LookupGiWorldHashRtao(hitW, giRad, giConf)) {
+    if (LookupGiWorldHashRtao(hitW, rayDir, giRad, giConf)) {
       offConf = smoothstep(0.08, 0.35, giConf);
       offCol = giRad * offConf;
     }
@@ -1724,7 +1703,7 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
       if (wantGiOut && (hasSceneColor || hasGiHash)) {
         float3 hitW = rayOrigin + rayDir * tHit;
         float hitConf = 0.0;
-        float3 hitRad = EvaluateRtaoHitRadiance(hitW, hasSceneColor, hasGiHash, colorSize, hitConf);
+        float3 hitRad = EvaluateRtaoHitRadiance(hitW, rayDir, hasSceneColor, hasGiHash, colorSize, hitConf);
         if (hitConf > 1e-3) {
           float fade = isNear ? (1.0 - smoothstep(0.45, 1.0, normD))
                               : (1.0 - smoothstep(0.35, 1.0, normD));
@@ -2202,7 +2181,14 @@ static const uint kRtrFlagHasEnvOct      = (1u << 6);
 static const uint kRtrFlagHasGiHash      = (1u << 7);
 static const uint kRtrFlagHasLighting    = (1u << 8);
 static const uint kRtrFlagPlanarDisabled = (1u << 9);
-static const uint kRtrFlagHasSkyOct      = (1u << 10);
+static const uint kRtrFlagHasSkyOct        = (1u << 10);
+static const uint kRtrFlagHasMatTable      = (1u << 11);
+static const uint kRtrFlagGlobalRtr        = (1u << 12);
+static const uint kRtrFlagPreserveExisting = (1u << 13);
+
+cbuffer AcfaMatReflTable : register(b1) {
+  float4 g_MatRefl[333];
+};
 
 static const float kRtrTwoPi = 6.28318530718;
 
@@ -2338,30 +2324,35 @@ float3 SampleSkyDomeRtr(float3 dirW, float fineMip, float rough, bool hasSkyOct)
   return accRgb;
 }
 
-bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
+bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out float outConf) {
   outRad = float3(0.0, 0.0, 0.0);
   outConf = 0.0;
   float dist = length(worldPos - cam_pos_world.xyz);
   uint baseLvl = GiCascadeLevel(dist);
+  uint f0 = 0u, f1 = 0u;
+  bool hasSecond = false;
+  GiTop2Faces(-rayDir, f0, f1, hasSecond);
+  uint faces[2] = { f0, f1 };
   [unroll]
   for (uint attempt = 0u; attempt < 2u; ++attempt) {
     uint lvl = min(baseLvl + attempt, 3u);
     float csz = GiCellSize(lvl);
     int3 cell = int3(floor(worldPos / csz));
-    uint primary = 0u;
-    uint checksum = 0u;
-    GiHashKey(cell, lvl, primary, checksum);
-    uint baseOff = primary * kGiHashStrideBytes;
-    uint storedCk = g_GiHashSrv.Load(baseOff + 0u);
-    if (storedCk == checksum) {
-      uint rgb9e5 = g_GiHashSrv.Load(baseOff + 20u);
-      uint confOcc = g_GiHashSrv.Load(baseOff + 24u);
-      float c = 0.0;
-      float3 rad = GiUnpackResolvedRgb(rgb9e5, confOcc, c);
-      if (c > 0.08) {
-        outRad = rad;
-        outConf = c;
-        return true;
+    [unroll]
+    for (uint fi = 0u; fi < 2u; ++fi) {
+      if (fi == 0u || hasSecond) {
+        uint baseOff = 0u;
+        if (GiHashLookupFace(g_GiHashSrv, cell, lvl, faces[fi], baseOff)) {
+          uint rgb9e5 = g_GiHashSrv.Load(baseOff + 20u);
+          uint confOcc = g_GiHashSrv.Load(baseOff + 24u);
+          float c = 0.0;
+          float3 rad = GiUnpackResolvedRgb(rgb9e5, confOcc, c);
+          if (c > 0.08) {
+            outRad = rad;
+            outConf = c;
+            return true;
+          }
+        }
       }
     }
   }
@@ -2382,10 +2373,15 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
   const bool hasEnvOct = (flags & kRtrFlagHasEnvOct) != 0u;
   const bool hasGiHash = (flags & kRtrFlagHasGiHash) != 0u;
   const bool hasSkyOct = (flags & kRtrFlagHasSkyOct) != 0u;
+  const bool hasMatTable = (flags & kRtrFlagHasMatTable) != 0u;
+  const bool globalRtr = (flags & kRtrFlagGlobalRtr) != 0u;
+  const bool preserveExisting = (flags & kRtrFlagPreserveExisting) != 0u;
 
   if (depth_size.x == 0u || depth_size.y == 0u) {
-    g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-    g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
+    if (!preserveExisting) {
+      g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+      g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
+    }
     return;
   }
 
@@ -2396,8 +2392,10 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
                            : ClampPxRtr(int2(uvOut * float2(depth_size)), depth_size);
   float z = g_LinearZ.Load(int3(depthPx, 0));
   if (z >= 64000.0) {
-    g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-    g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
+    if (!preserveExisting) {
+      g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+      g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
+    }
     return;
   }
 
@@ -2420,10 +2418,31 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
     }
   }
 
-  // Water surfaces use AC:FA's native half-res planar reflections (640x360 guest), never DXR RTR.
-  // Early-out cleanly with RG16F sentinel 2.0 so ReflTemporal/SpatialH/SpatialV early-out in 1 load!
+  // Per-material Reflection Studio override decode from GbufMat.a (slots 0..110 => a8 in 144..254)
+  uint matA8 = (uint)round(saturate(matMask) * 255.0);
+  bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
+  uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
+  float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+  float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+  uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
+  bool wantRtrPx = (matMode == 3u) || (matMode == 0u && globalRtr);
+
+  // In Hybrid SSR+RTR mode, non-RTR pixels return immediately so Pass 1 SSR results stay intact!
   bool isWater = (gn.a > 0.15 && gn.a < 0.55) || (matMask > 0.15 && matMask < 0.55);
-  if (isWater || (roughness > max_roughness && reflBoost < 0.05)) {
+  if (!wantRtrPx || isWater) {
+    if (!preserveExisting) {
+      g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+      g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
+    }
+    return;
+  }
+
+  roughness = clamp(roughness + mr1.x, 0.02, 0.99);
+  float effMaxRough = (mr0.y > 0.001) ? mr0.y : max_roughness;
+  float effMaxDist = (mr0.z > 1.0) ? mr0.z : max_dist;
+  float effNormFlatten = saturate(mr0.w);
+
+  if (roughness > effMaxRough && reflBoost < 0.05) {
     g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
     g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
     return;
@@ -2471,7 +2490,8 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
       }
       float flatness = 1.0 - saturate((planeErr - 0.12) / 0.85);
       float smoothGate = 1.0 - saturate((roughness - 0.08) / 0.30);
-      float stabWeight = flatness * smoothGate * 0.55;
+      float effGate = lerp(smoothGate, 1.0, saturate((effNormFlatten - 0.55) / 0.45));
+      float stabWeight = flatness * effGate * effNormFlatten;
       float3 nStab = lerp(cand, Ngw, stabWeight);
       float ndv = dot(nStab, Vw);
       if (ndv < 0.04) {
@@ -2522,7 +2542,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
     ray.Origin = worldPos + Ngw * originBias + Rw * (originBias * 0.35);
     ray.Direction = Rw;
     ray.TMin = 0.05;
-    ray.TMax = max_dist;
+    ray.TMax = effMaxDist;
 
     // Omit RAY_FLAG_CULL_BACK_FACING so single-sided hangar walls & ceilings never leak sky!
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
@@ -2530,7 +2550,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
     q.Proceed();
 
     float3 rayCol = float3(0.0, 0.0, 0.0);
-    float rayDist = max_dist;
+    float rayDist = effMaxDist;
     float rayConf = 1.0;
 
     bool treatAsSkyMiss = (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT);
@@ -2614,7 +2634,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
           if (hasGiHash) {
             float3 giRad = float3(0.0, 0.0, 0.0);
             float giConf = 0.0;
-            if (LookupGiWorldHash(hitW, giRad, giConf)) {
+            if (LookupGiWorldHash(hitW, Rw, giRad, giConf)) {
               offCol += giRad * (giConf * 1.15);
               offW += giConf;
             }
@@ -2652,7 +2672,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
             shRay.Origin = hitW - Rw * max(0.08, hitT * 0.002);
             shRay.Direction = sun_dir_world.xyz;
             shRay.TMin = 0.15;
-            shRay.TMax = min(max_dist, 4000.0);
+            shRay.TMax = min(effMaxDist, 4000.0);
             RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
             sq.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, shRay);
             sq.Proceed();
@@ -2674,7 +2694,7 @@ bool LookupGiWorldHash(float3 worldPos, out float3 outRad, out float outConf) {
       // zero building bleed, zero binary mip-popping flicker!
       float fineMip = clamp(roughness * 4.5, 0.0, 5.0);
       rayCol = SampleSkyDomeRtr(Rw, fineMip, roughness, hasSkyOct);
-      rayDist = max_dist;
+      rayDist = effMaxDist;
     }
 
     float3 cleanCol = SanitizeRtr(rayCol);

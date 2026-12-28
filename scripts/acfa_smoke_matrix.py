@@ -45,6 +45,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
             "refl_backend_mode": 1,
             "refl_half_res": False,
             "gi_enabled": True,
+            "gi_backend_mode": 0,
             "upscaler_backend": 2,
             "debug_view": 0,
         },
@@ -59,6 +60,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
             "rtao_half_res": False,
             "refl_backend_mode": 1,
             "gi_enabled": True,
+            "gi_backend_mode": 0,
             "upscaler_backend": 2,
             "debug_view": 0,
         },
@@ -75,6 +77,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
             "refl_backend_mode": 2,
             "refl_half_res": False,
             "gi_enabled": True,
+            "gi_backend_mode": 0,
             "upscaler_backend": 2,
             "debug_view": 0,
         },
@@ -89,6 +92,58 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
         ],
     ),
     (
+        "DXR RT Shadows + RTAO + RTR + RTGI + DLSS",
+        {
+            "shadow_backend_mode": 2,
+            "rt_shadow_denoise_enabled": True,
+            "ao_backend_mode": 1,
+            "gtao_enabled": True,
+            "rtao_half_res": False,
+            "refl_backend_mode": 2,
+            "refl_half_res": False,
+            "gi_enabled": True,
+            "gi_backend_mode": 1,
+            "rtgi_quality": 1,
+            "rtgi_debug_mode": 0,
+            "rtgi_reference_mode": False,
+            "upscaler_backend": 2,
+            "debug_view": 0,
+        },
+        [
+            "RT AS Build (BLAS+TLAS)",
+            "RT Shadow Trace (DXR 1.1)",
+            "RTAO Trace (DXR 1.1)",
+            "Reflections Trace (SSR/RTR)",
+            "RTGI Sky + Probe Place",
+            "RTGI Trace (DXR 1.1)",
+            "RTGI Probe Filter",
+            "RTGI Gather (L1-SH)",
+        ],
+    ),
+    (
+        "CSM + RTGI Only (No AO) + DLSS",
+        {
+            "shadow_backend_mode": 0,
+            "gtao_enabled": False,
+            "refl_backend_mode": 0,
+            "gi_enabled": True,
+            "gi_backend_mode": 1,
+            "rtgi_quality": 1,
+            "rtgi_debug_mode": 0,
+            "rtgi_reference_mode": False,
+            "upscaler_backend": 2,
+            "debug_view": 0,
+        },
+        [
+            "RT AS Build (BLAS+TLAS)",
+            "RTGI Sky + Probe Place",
+            "RTGI Trace (DXR 1.1)",
+            "RTGI Probe Filter",
+            "RTGI Gather (L1-SH)",
+            "Unified Composite",
+        ],
+    ),
+    (
         "DXR RT Shadows + RTAO + RTR (No Upscaler)",
         {
             "shadow_backend_mode": 2,
@@ -99,6 +154,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
             "refl_backend_mode": 2,
             "refl_half_res": False,
             "gi_enabled": True,
+            "gi_backend_mode": 0,
             "upscaler_backend": 0,
             "debug_view": 0,
         },
@@ -119,6 +175,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
             "refl_backend_mode": 2,
             "refl_half_res": True,
             "gi_enabled": True,
+            "gi_backend_mode": 0,
             "upscaler_backend": 2,
             "debug_view": 0,
         },
@@ -132,7 +189,7 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
     ),
 ]
 
-QUICK_MATRIX_INDICES = [0, 1, 2, 3]
+QUICK_MATRIX_INDICES = [0, 2, 3, 4]
 
 
 def _list_crashes() -> set[str]:

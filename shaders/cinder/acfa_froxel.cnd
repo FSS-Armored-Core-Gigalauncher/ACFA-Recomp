@@ -562,21 +562,18 @@ float EvalCsmSunVis(float3 p, float2 inset, float bias, out bool covered) {
 
 bool HasHashOccluder(float3 p) {
   bool occ = false;
-  [unroll]
+  uint sunFace = GiNormalFace6(sun_dir_world.xyz);
+  [loop]
   for (uint l = 1u; l <= 2u; ++l) {
-    if (!occ) {
-      float cs = GiCellSize(l);
-      int3 cell = int3(floor(p / cs));
-      uint primary = 0u;
-      uint checksum = 0u;
-      GiHashKey(cell, l, primary, checksum);
-      uint baseOff = primary * kGiHashStrideBytes;
-      if (g_HashBuf.Load(baseOff + 0u) == checksum) {
-        uint confOcc = g_HashBuf.Load(baseOff + 24u);
-        float conf = saturate(f16tof32(confOcc & 0xFFFFu));
-        if (conf > 0.55) {
-          occ = true;
-        }
+    float cs = GiCellSize(l);
+    int3 cell = int3(floor(p / cs));
+    uint baseOff = 0u;
+    if (GiHashLookupFace(g_HashBuf, cell, l, sunFace, baseOff)) {
+      uint confOcc = g_HashBuf.Load(baseOff + 24u);
+      float conf = saturate(f16tof32(confOcc & 0xFFFFu));
+      if (conf > 0.55) {
+        occ = true;
+        break;
       }
     }
   }

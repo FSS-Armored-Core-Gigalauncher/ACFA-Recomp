@@ -1220,7 +1220,15 @@ static const uint kFlagHasGbufNormal = (1u << 8);
 static const uint kFlagSwapRbTarget = (1u << 9);
 static const uint kFlagReflActive = (1u << 10);
 static const uint kFlagHasGbufMat = (1u << 11);
+static const uint kFlagHasMatReflTable = (1u << 12);
+static const uint kFlagGlobalReflOn = (1u << 13);
+static const uint kFlagRtgiActive = (1u << 14);
+static const uint kFlagRtgiReplaceAmbient = (1u << 15);
 groupshared float2 gs_col[8][24];
+
+cbuffer AcfaMatReflTable : register(b1) {
+  float4 g_MatRefl[333];
+};
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
   return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
@@ -1467,37 +1475,44 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   }
 
   if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
-    float2 gPos = uv * float2(gi_half_size) - 0.5;
-    int2 basePx = int2(floor(gPos));
-    float2 fPos = gPos - float2(basePx);
-    float invDenom = 1.0 / max(linZ * 0.04, 0.12);
-    float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
-    float sumW = 0.0;
-    float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
-    float bestDiff = 1e30;
-    [unroll]
-    for (int dy = 0; dy <= 1; ++dy) {
+    bool rtgiActive = (flags & kFlagRtgiActive) != 0u;
+    bool rtgiReplaceAmb = (flags & kFlagRtgiReplaceAmbient) != 0u;
+    float4 gi = float4(0.0, 0.0, 0.0, 1.0);
+    if (gi_half_size.x == size.x && gi_half_size.y == size.y) {
+      gi = g_GiFinal.Load(int3(px, 0));
+    } else {
+      float2 gPos = uv * float2(gi_half_size) - 0.5;
+      int2 basePx = int2(floor(gPos));
+      float2 fPos = gPos - float2(basePx);
+      float invDenom = 1.0 / max(linZ * 0.04, 0.12);
+      float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
+      float sumW = 0.0;
+      float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
+      float bestDiff = 1e30;
       [unroll]
-      for (int dx = 0; dx <= 1; ++dx) {
-        int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
-        float tz = g_GiHalfDepth.Load(int3(tp, 0));
-        float4 giTap = g_GiFinal.Load(int3(tp, 0));
-        float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
-                   ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
-        float diff = abs(abs(tz) - linZ);
-        if (tz > 0.0 && diff < bestDiff) {
-          bestDiff = diff;
-          fallbackGi = giTap;
-        }
-        if (tz > 0.0) {
-          float d = diff * invDenom;
-          float w = wB * exp2(-d * d * 2.5);
-          sumGi += giTap * w;
-          sumW += w;
+      for (int dy = 0; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx) {
+          int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
+          float tz = g_GiHalfDepth.Load(int3(tp, 0));
+          float4 giTap = g_GiFinal.Load(int3(tp, 0));
+          float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                     ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+          float diff = abs(abs(tz) - linZ);
+          if (tz > 0.0 && diff < bestDiff) {
+            bestDiff = diff;
+            fallbackGi = giTap;
+          }
+          if (tz > 0.0) {
+            float d = diff * invDenom;
+            float w = wB * exp2(-d * d * 2.5);
+            sumGi += giTap * w;
+            sumW += w;
+          }
         }
       }
+      gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
     }
-    float4 gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
     float3 giIrr = max(gi.rgb, float3(0.0, 0.0, 0.0));
     float vSky = saturate(gi.a);
 
@@ -1506,6 +1521,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
     float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
     float3 estDirect = float3(0.22, 0.22, 0.24);
+    float3 nativeHemiAmb = float3(0.0, 0.0, 0.0);
+    bool haveNativeHemi = false;
     float litRatio = saturate(srcLuma * 2.0);
     if (sky_ambient_rgb.w > 0.5) {
       if (!hasCachedNw) {
@@ -1513,13 +1530,14 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         hasCachedNw = true;
       }
       float3 Nw = cachedNw;
-      float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      nativeHemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      haveNativeHemi = true;
       float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
       float ndlSun = saturate(dot(Nw, sun_dir_world.xyz));
       float3 sunLight = sun_color_rgb.rgb * ndlSun;
-      float3 baseLight = max(hemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
+      float3 baseLight = max(nativeHemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
                              float3(0.06, 0.06, 0.06));
-      float3 fullLight = max(hemiAmb + fillLight + sunLight, baseLight + 0.08);
+      float3 fullLight = max(nativeHemiAmb + fillLight + sunLight, baseLight + 0.08);
       float baseLuma = dot(baseLight, float3(0.2126, 0.7152, 0.0722));
       float fullLuma = dot(fullLight, float3(0.2126, 0.7152, 0.0722));
       litRatio = saturate((srcLuma - baseLuma * 0.35) / max(fullLuma * 0.45 - baseLuma * 0.35, 0.08));
@@ -1527,27 +1545,52 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
     float3 estAlbedo = float3(0.28, 0.28, 0.28);
     if (hasValidTrueAlbedo) {
-      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.04, 0.04, 0.04), float3(0.95, 0.95, 0.95));
+      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.0, 0.0, 0.0), float3(0.95, 0.95, 0.95));
+      if (!rtgiActive) {
+        estAlbedo = max(estAlbedo, float3(0.04, 0.04, 0.04));
+      }
     } else {
       float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
                                float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
       estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
     }
-    float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
-
-    float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
-    float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
-    float maxGi = max(gi_max_brightness, 0.05);
-    float giPeak = max(indirect.r, max(indirect.g, indirect.b));
-    if (giPeak > 1e-5) {
-      float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
-      indirect *= (compPeak / giPeak);
-    }
 
     float lumaOut = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
     float protectGi = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaOut);
-    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
-             indirect * (1.0 - protectGi * 0.85);
+
+    if (rtgiActive) {
+      // Dedicated RTGI composite path (no skyReb crushing sun/specular, no litRatio distortion!):
+      //   Mode 0 (Replace Ambient): out = src + albedo * (E_rt/pi * gain - nativeHemiAmb * reb)
+      //   Mode 1 (Additive Bounce): out = src + albedo * (E_rt/pi * gain)
+      float3 rtIrrScaled = giIrr * max(gi_intensity, 0.0);
+      float maxGi = max(gi_max_brightness, 0.05);
+      float3 rtAdd = rtIrrScaled * estAlbedo;
+      float giPeak = max(rtAdd.r, max(rtAdd.g, rtAdd.b));
+      if (giPeak > 1e-5) {
+        float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+        rtAdd *= (compPeak / giPeak);
+      }
+      if (rtgiReplaceAmb && haveNativeHemi) {
+        float3 subAmb = nativeHemiAmb * estAlbedo * saturate(gi_sky_rebalance);
+        float3 floorRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * 0.20;
+        float3 replaced = max(outRgb - subAmb * (1.0 - protectGi), floorRgb) + rtAdd * (1.0 - protectGi * 0.85);
+        outRgb = replaced;
+      } else {
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) + rtAdd * (1.0 - protectGi * 0.85);
+      }
+    } else {
+      float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
+      float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
+      float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
+      float maxGi = max(gi_max_brightness, 0.05);
+      float giPeak = max(indirect.r, max(indirect.g, indirect.b));
+      if (giPeak > 1e-5) {
+        float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+        indirect *= (compPeak / giPeak);
+      }
+      outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
+               indirect * (1.0 - protectGi * 0.85);
+    }
     if (isUnorm) {
       outRgb = float3(SoftKneeChannel(outRgb.r),
                       SoftKneeChannel(outRgb.g),
@@ -1571,7 +1614,25 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float specF0 = (matSample.a > 0.15) ? saturate(matSample.g) : 0.04;
     float reflBoost = (matSample.a > 0.15) ? saturate(matSample.b) : 0.0;
 
-    if (rough <= refl_max_roughness || reflBoost > 0.05) {
+    bool hasMatTable = (flags & kFlagHasMatReflTable) != 0u;
+    bool globalReflOn = (flags & kFlagGlobalReflOn) != 0u;
+    uint matA8 = (uint)round(saturate(matSample.a) * 255.0);
+    bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
+    uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
+    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
+    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
+    bool allowReflPx = (matMode == 2u) || (matMode == 3u) || (matMode == 0u && globalReflOn);
+    rough = clamp(rough + mr1.x, 0.02, 0.99);
+    float effMaxRough = (mr0.y > 0.001) ? mr0.y : refl_max_roughness;
+    float effIntensity = max(mr1.z, 0.0);
+    float effFresnelScale = max(mr1.w, 0.0);
+    float effMaxBright = (mr2.x > 0.001) ? mr2.x : refl_max_brightness;
+    float effAlbedoDarken = saturate(mr2.y);
+    float effTintOv = mr2.z;
+
+    if (allowReflPx && effIntensity > 1e-4 && (rough <= effMaxRough || reflBoost > 0.05)) {
       float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
       if (refl_size.x == size.x && refl_size.y == size.y) {
         reflTap = g_ReflFinal.Load(int3(px, 0));
@@ -1604,7 +1665,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
         // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
         // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
-        float maxRefl = max(refl_max_brightness, 0.25);
+        float maxRefl = max(effMaxBright, 0.25);
         float knee = maxRefl * 0.55;
         float rPeak = max(reflCol.r, max(reflCol.g, reflCol.b));
         if (rPeak > knee) {
@@ -1629,19 +1690,19 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
 
         float3 metalTint = hasValidTrueAlbedo ? max(trueAlbedoSample.rgb, float3(0.18, 0.18, 0.18)) : float3(0.55, 0.55, 0.55);
-        float metalness = saturate((specF0 - 0.18) * 3.0);
+        float metalness = (effTintOv >= 0.0) ? saturate(effTintOv) : saturate((specF0 - 0.18) * 3.0);
         float3 F0 = lerp(max(specF0, 0.04).xxx, metalTint, metalness);
         float3 F = F0 + (max((1.0 - rough).xxx, F0) - F0) * fresnel5;
-        F *= max(refl_fresnel_boost, 0.1);
+        F *= max(refl_fresnel_boost * effFresnelScale, 0.0);
         if (reflBoost > 0.001) {
           float fGlass = saturate(0.18 + 0.82 * (oneMinusNdv * oneMinusNdv * oneMinusNdv));
           F = lerp(F, max(F, fGlass.xxx), reflBoost);
         }
 
         float roughFade = (reflBoost > 0.05) ? 1.0
-            : (1.0 - smoothstep(max(refl_max_roughness * 0.72, 0.05), max(refl_max_roughness, 0.08), rough));
-        float3 reflWeight = saturate(F * max(refl_strength, 0.0) * conf * roughFade);
-        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * 0.45) + reflCol * reflWeight;
+            : (1.0 - smoothstep(max(effMaxRough * 0.72, 0.05), max(effMaxRough, 0.08), rough));
+        float3 reflWeight = saturate(F * max(refl_strength * effIntensity, 0.0) * conf * roughFade);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * effAlbedoDarken) + reflCol * reflWeight;
         if (isUnorm) {
           outRgb = SoftKneeRgb(outRgb);
         }
@@ -1754,7 +1815,15 @@ static const uint kFlagHasGbufNormal = (1u << 8);
 static const uint kFlagSwapRbTarget = (1u << 9);
 static const uint kFlagReflActive = (1u << 10);
 static const uint kFlagHasGbufMat = (1u << 11);
+static const uint kFlagHasMatReflTable = (1u << 12);
+static const uint kFlagGlobalReflOn = (1u << 13);
+static const uint kFlagRtgiActive = (1u << 14);
+static const uint kFlagRtgiReplaceAmbient = (1u << 15);
 groupshared float2 gs_col[8][24];
+
+cbuffer AcfaMatReflTable : register(b1) {
+  float4 g_MatRefl[333];
+};
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
   return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
@@ -2000,37 +2069,44 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   }
 
   if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
-    float2 gPos = uv * float2(gi_half_size) - 0.5;
-    int2 basePx = int2(floor(gPos));
-    float2 fPos = gPos - float2(basePx);
-    float invDenom = 1.0 / max(linZ * 0.04, 0.12);
-    float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
-    float sumW = 0.0;
-    float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
-    float bestDiff = 1e30;
-    [unroll]
-    for (int dy = 0; dy <= 1; ++dy) {
+    bool rtgiActive = (flags & kFlagRtgiActive) != 0u;
+    bool rtgiReplaceAmb = (flags & kFlagRtgiReplaceAmbient) != 0u;
+    float4 gi = float4(0.0, 0.0, 0.0, 1.0);
+    if (gi_half_size.x == size.x && gi_half_size.y == size.y) {
+      gi = g_GiFinal.Load(int3(px, 0));
+    } else {
+      float2 gPos = uv * float2(gi_half_size) - 0.5;
+      int2 basePx = int2(floor(gPos));
+      float2 fPos = gPos - float2(basePx);
+      float invDenom = 1.0 / max(linZ * 0.04, 0.12);
+      float4 sumGi = float4(0.0, 0.0, 0.0, 0.0);
+      float sumW = 0.0;
+      float4 fallbackGi = float4(0.0, 0.0, 0.0, 1.0);
+      float bestDiff = 1e30;
       [unroll]
-      for (int dx = 0; dx <= 1; ++dx) {
-        int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
-        float tz = g_GiHalfDepth.Load(int3(tp, 0));
-        float4 giTap = g_GiFinal.Load(int3(tp, 0));
-        float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
-                   ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
-        float diff = abs(abs(tz) - linZ);
-        if (tz > 0.0 && diff < bestDiff) {
-          bestDiff = diff;
-          fallbackGi = giTap;
-        }
-        if (tz > 0.0) {
-          float d = diff * invDenom;
-          float w = wB * exp2(-d * d * 2.5);
-          sumGi += giTap * w;
-          sumW += w;
+      for (int dy = 0; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx) {
+          int2 tp = ClampTexCoord(basePx + int2(dx, dy), gi_half_size);
+          float tz = g_GiHalfDepth.Load(int3(tp, 0));
+          float4 giTap = g_GiFinal.Load(int3(tp, 0));
+          float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                     ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+          float diff = abs(abs(tz) - linZ);
+          if (tz > 0.0 && diff < bestDiff) {
+            bestDiff = diff;
+            fallbackGi = giTap;
+          }
+          if (tz > 0.0) {
+            float d = diff * invDenom;
+            float w = wB * exp2(-d * d * 2.5);
+            sumGi += giTap * w;
+            sumW += w;
+          }
         }
       }
+      gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
     }
-    float4 gi = (sumW > 1e-4) ? (sumGi / sumW) : fallbackGi;
     float3 giIrr = max(gi.rgb, float3(0.0, 0.0, 0.0));
     float vSky = saturate(gi.a);
 
@@ -2039,6 +2115,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
     float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
     float3 estDirect = float3(0.22, 0.22, 0.24);
+    float3 nativeHemiAmb = float3(0.0, 0.0, 0.0);
+    bool haveNativeHemi = false;
     float litRatio = saturate(srcLuma * 2.0);
     if (sky_ambient_rgb.w > 0.5) {
       if (!hasCachedNw) {
@@ -2046,13 +2124,14 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         hasCachedNw = true;
       }
       float3 Nw = cachedNw;
-      float3 hemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      nativeHemiAmb = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(Nw.y * 0.5 + 0.5));
+      haveNativeHemi = true;
       float3 fillLight = fill_color_rgb.rgb * saturate(dot(Nw, fill_dir_world.xyz));
       float ndlSun = saturate(dot(Nw, sun_dir_world.xyz));
       float3 sunLight = sun_color_rgb.rgb * ndlSun;
-      float3 baseLight = max(hemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
+      float3 baseLight = max(nativeHemiAmb + fillLight + sunLight * (1.0 - shadow_darkness_rgb.rgb),
                              float3(0.06, 0.06, 0.06));
-      float3 fullLight = max(hemiAmb + fillLight + sunLight, baseLight + 0.08);
+      float3 fullLight = max(nativeHemiAmb + fillLight + sunLight, baseLight + 0.08);
       float baseLuma = dot(baseLight, float3(0.2126, 0.7152, 0.0722));
       float fullLuma = dot(fullLight, float3(0.2126, 0.7152, 0.0722));
       litRatio = saturate((srcLuma - baseLuma * 0.35) / max(fullLuma * 0.45 - baseLuma * 0.35, 0.08));
@@ -2060,27 +2139,52 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
     float3 estAlbedo = float3(0.28, 0.28, 0.28);
     if (hasValidTrueAlbedo) {
-      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.04, 0.04, 0.04), float3(0.95, 0.95, 0.95));
+      estAlbedo = clamp(trueAlbedoSample.rgb, float3(0.0, 0.0, 0.0), float3(0.95, 0.95, 0.95));
+      if (!rtgiActive) {
+        estAlbedo = max(estAlbedo, float3(0.04, 0.04, 0.04));
+      }
     } else {
       float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
                                float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
       estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
     }
-    float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
-
-    float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
-    float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
-    float maxGi = max(gi_max_brightness, 0.05);
-    float giPeak = max(indirect.r, max(indirect.g, indirect.b));
-    if (giPeak > 1e-5) {
-      float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
-      indirect *= (compPeak / giPeak);
-    }
 
     float lumaOut = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
     float protectGi = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaOut);
-    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
-             indirect * (1.0 - protectGi * 0.85);
+
+    if (rtgiActive) {
+      // Dedicated RTGI composite path (no skyReb crushing sun/specular, no litRatio distortion!):
+      //   Mode 0 (Replace Ambient): out = src + albedo * (E_rt/pi * gain - nativeHemiAmb * reb)
+      //   Mode 1 (Additive Bounce): out = src + albedo * (E_rt/pi * gain)
+      float3 rtIrrScaled = giIrr * max(gi_intensity, 0.0);
+      float maxGi = max(gi_max_brightness, 0.05);
+      float3 rtAdd = rtIrrScaled * estAlbedo;
+      float giPeak = max(rtAdd.r, max(rtAdd.g, rtAdd.b));
+      if (giPeak > 1e-5) {
+        float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+        rtAdd *= (compPeak / giPeak);
+      }
+      if (rtgiReplaceAmb && haveNativeHemi) {
+        float3 subAmb = nativeHemiAmb * estAlbedo * saturate(gi_sky_rebalance);
+        float3 floorRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * 0.20;
+        float3 replaced = max(outRgb - subAmb * (1.0 - protectGi), floorRgb) + rtAdd * (1.0 - protectGi * 0.85);
+        outRgb = replaced;
+      } else {
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) + rtAdd * (1.0 - protectGi * 0.85);
+      }
+    } else {
+      float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
+      float skyReb = lerp(1.0, lerp(0.65, 1.0, vSky), saturate(gi_sky_rebalance) * (1.0 - litRatio * 0.75));
+      float3 indirect = giIrr * estAlbedo * (max(gi_intensity, 0.0) * shadowWeight);
+      float maxGi = max(gi_max_brightness, 0.05);
+      float giPeak = max(indirect.r, max(indirect.g, indirect.b));
+      if (giPeak > 1e-5) {
+        float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
+        indirect *= (compPeak / giPeak);
+      }
+      outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(skyReb, 1.0, protectGi) +
+               indirect * (1.0 - protectGi * 0.85);
+    }
     if (isUnorm) {
       outRgb = float3(SoftKneeChannel(outRgb.r),
                       SoftKneeChannel(outRgb.g),
@@ -2104,7 +2208,25 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float specF0 = (matSample.a > 0.15) ? saturate(matSample.g) : 0.04;
     float reflBoost = (matSample.a > 0.15) ? saturate(matSample.b) : 0.0;
 
-    if (rough <= refl_max_roughness || reflBoost > 0.05) {
+    bool hasMatTable = (flags & kFlagHasMatReflTable) != 0u;
+    bool globalReflOn = (flags & kFlagGlobalReflOn) != 0u;
+    uint matA8 = (uint)round(saturate(matSample.a) * 255.0);
+    bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
+    uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
+    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
+    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
+    bool allowReflPx = (matMode == 2u) || (matMode == 3u) || (matMode == 0u && globalReflOn);
+    rough = clamp(rough + mr1.x, 0.02, 0.99);
+    float effMaxRough = (mr0.y > 0.001) ? mr0.y : refl_max_roughness;
+    float effIntensity = max(mr1.z, 0.0);
+    float effFresnelScale = max(mr1.w, 0.0);
+    float effMaxBright = (mr2.x > 0.001) ? mr2.x : refl_max_brightness;
+    float effAlbedoDarken = saturate(mr2.y);
+    float effTintOv = mr2.z;
+
+    if (allowReflPx && effIntensity > 1e-4 && (rough <= effMaxRough || reflBoost > 0.05)) {
       float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
       if (refl_size.x == size.x && refl_size.y == size.y) {
         reflTap = g_ReflFinal.Load(int3(px, 0));
@@ -2137,7 +2259,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
         // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
         // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
-        float maxRefl = max(refl_max_brightness, 0.25);
+        float maxRefl = max(effMaxBright, 0.25);
         float knee = maxRefl * 0.55;
         float rPeak = max(reflCol.r, max(reflCol.g, reflCol.b));
         if (rPeak > knee) {
@@ -2162,19 +2284,19 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
 
         float3 metalTint = hasValidTrueAlbedo ? max(trueAlbedoSample.rgb, float3(0.18, 0.18, 0.18)) : float3(0.55, 0.55, 0.55);
-        float metalness = saturate((specF0 - 0.18) * 3.0);
+        float metalness = (effTintOv >= 0.0) ? saturate(effTintOv) : saturate((specF0 - 0.18) * 3.0);
         float3 F0 = lerp(max(specF0, 0.04).xxx, metalTint, metalness);
         float3 F = F0 + (max((1.0 - rough).xxx, F0) - F0) * fresnel5;
-        F *= max(refl_fresnel_boost, 0.1);
+        F *= max(refl_fresnel_boost * effFresnelScale, 0.0);
         if (reflBoost > 0.001) {
           float fGlass = saturate(0.18 + 0.82 * (oneMinusNdv * oneMinusNdv * oneMinusNdv));
           F = lerp(F, max(F, fGlass.xxx), reflBoost);
         }
 
         float roughFade = (reflBoost > 0.05) ? 1.0
-            : (1.0 - smoothstep(max(refl_max_roughness * 0.72, 0.05), max(refl_max_roughness, 0.08), rough));
-        float3 reflWeight = saturate(F * max(refl_strength, 0.0) * conf * roughFade);
-        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * 0.45) + reflCol * reflWeight;
+            : (1.0 - smoothstep(max(effMaxRough * 0.72, 0.05), max(effMaxRough, 0.08), rough));
+        float3 reflWeight = saturate(F * max(refl_strength * effIntensity, 0.0) * conf * roughFade);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * effAlbedoDarken) + reflCol * reflWeight;
         if (isUnorm) {
           outRgb = SoftKneeRgb(outRgb);
         }

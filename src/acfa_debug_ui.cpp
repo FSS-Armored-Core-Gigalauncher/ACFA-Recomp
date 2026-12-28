@@ -438,6 +438,54 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   out << "bloom_saturation=" << bridge.bloom_saturation.load(std::memory_order_relaxed) << '\n';
   out << "bloom_use_mission_tint=" << bridge.bloom_use_mission_tint.load(std::memory_order_relaxed)
       << '\n';
+  out << "og_bloom_quality=" << bridge.og_bloom_quality.load(std::memory_order_relaxed) << '\n';
+  out << "og_bloom_karis=" << bridge.og_bloom_karis.load(std::memory_order_relaxed) << '\n';
+  out << "og_bloom_radius=" << bridge.og_bloom_radius.load(std::memory_order_relaxed) << '\n';
+  out << "og_bloom_intensity=" << bridge.og_bloom_intensity.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[auto_exposure]\n";
+  out << "auto_exp_mode=" << bridge.auto_exp_mode.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_ev_comp=" << bridge.auto_exp_ev_comp.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_key_value=" << bridge.auto_exp_key_value.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_use_mission_key="
+      << bridge.auto_exp_use_mission_key.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_min_ev=" << bridge.auto_exp_min_ev.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_max_ev=" << bridge.auto_exp_max_ev.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_speed_up=" << bridge.auto_exp_speed_up.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_speed_down=" << bridge.auto_exp_speed_down.load(std::memory_order_relaxed)
+      << '\n';
+  out << "auto_exp_low_pct=" << bridge.auto_exp_low_pct.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_high_pct=" << bridge.auto_exp_high_pct.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_center_weight=" << bridge.auto_exp_center_weight.load(std::memory_order_relaxed)
+      << '\n';
+  out << "auto_exp_sky_weight=" << bridge.auto_exp_sky_weight.load(std::memory_order_relaxed)
+      << '\n';
+  out << "auto_exp_ggx_spec_reject="
+      << bridge.auto_exp_ggx_spec_reject.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_highlight_rolloff="
+      << bridge.auto_exp_highlight_rolloff.load(std::memory_order_relaxed) << '\n';
+  out << "auto_exp_shoulder_start="
+      << bridge.auto_exp_shoulder_start.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[dof]\n";
+  out << "dof_mode=" << bridge.dof_mode.load(std::memory_order_relaxed) << '\n';
+  out << "dof_quality=" << bridge.dof_quality.load(std::memory_order_relaxed) << '\n';
+  out << "dof_intensity_scale=" << bridge.dof_intensity_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "dof_near_scale=" << bridge.dof_near_scale.load(std::memory_order_relaxed) << '\n';
+  out << "dof_far_scale=" << bridge.dof_far_scale.load(std::memory_order_relaxed) << '\n';
+  out << "dof_focus_dist_scale=" << bridge.dof_focus_dist_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "dof_focus_range_scale=" << bridge.dof_focus_range_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "dof_max_radius_px=" << bridge.dof_max_radius_px.load(std::memory_order_relaxed) << '\n';
+  out << "dof_bokeh_highlight=" << bridge.dof_bokeh_highlight.load(std::memory_order_relaxed)
+      << '\n';
+  out << "og_dof_quality=" << bridge.og_dof_quality.load(std::memory_order_relaxed) << '\n';
+  out << "og_dof_radius=" << bridge.og_dof_radius.load(std::memory_order_relaxed) << '\n';
+  out << "og_dof_edge_protect=" << bridge.og_dof_edge_protect.load(std::memory_order_relaxed)
+      << '\n';
+  out << "og_dof_karis=" << bridge.og_dof_karis.load(std::memory_order_relaxed) << '\n';
 
   if (!visual_only) {
     out << "\n[ssaa]\n";
@@ -567,6 +615,16 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
 
   out << "\n[gi]\n";
   out << "gi_enabled=" << bridge.gi_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "gi_backend_mode=" << bridge.gi_backend_mode.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_quality=" << bridge.rtgi_quality.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_composite_mode=" << bridge.rtgi_composite_mode.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_max_dist=" << bridge.rtgi_max_dist.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_bias_normal=" << bridge.rtgi_bias_normal.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_bias_dist_scale=" << bridge.rtgi_bias_dist_scale.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_temporal_blend=" << bridge.rtgi_temporal_blend.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_normal_blend=" << bridge.rtgi_normal_blend.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_fog_fade_start=" << bridge.rtgi_fog_fade_start.load(std::memory_order_relaxed) << '\n';
+  out << "rtgi_fog_fade_end=" << bridge.rtgi_fog_fade_end.load(std::memory_order_relaxed) << '\n';
   out << "gi_intensity=" << bridge.gi_intensity.load(std::memory_order_relaxed) << '\n';
   out << "gi_near_bounce=" << bridge.gi_near_bounce.load(std::memory_order_relaxed) << '\n';
   out << "gi_world_bounce=" << bridge.gi_world_bounce.load(std::memory_order_relaxed) << '\n';
@@ -1115,11 +1173,11 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
     }
     // [bloom]
     else if (key == "bloom_mode") {
-      ParseAndStoreUint(val, 0u, 1u, bridge.bloom_mode);
+      ParseAndStoreUint(val, 0u, 2u, bridge.bloom_mode);
     } else if (key == "bloom_intensity") {
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.bloom_intensity);
     } else if (key == "bloom_threshold") {
-      ParseAndStoreFloat(val, 0.10f, 4.00f, bridge.bloom_threshold);
+      ParseAndStoreFloat(val, 0.05f, 3.00f, bridge.bloom_threshold);
     } else if (key == "bloom_knee") {
       ParseAndStoreFloat(val, 0.05f, 1.00f, bridge.bloom_knee);
     } else if (key == "bloom_scatter") {
@@ -1130,6 +1188,74 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.00f, 2.00f, bridge.bloom_saturation);
     } else if (key == "bloom_use_mission_tint") {
       ParseAndStoreUint(val, 0u, 1u, bridge.bloom_use_mission_tint);
+    } else if (key == "og_bloom_quality") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.og_bloom_quality);
+    } else if (key == "og_bloom_karis") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.og_bloom_karis);
+    } else if (key == "og_bloom_radius") {
+      ParseAndStoreFloat(val, 0.50f, 1.50f, bridge.og_bloom_radius);
+    } else if (key == "og_bloom_intensity") {
+      ParseAndStoreFloat(val, 0.50f, 1.50f, bridge.og_bloom_intensity);
+    }
+    // [auto_exposure]
+    else if (key == "auto_exp_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.auto_exp_mode);
+    } else if (key == "auto_exp_ev_comp") {
+      ParseAndStoreFloat(val, -3.0f, 3.0f, bridge.auto_exp_ev_comp);
+    } else if (key == "auto_exp_key_value") {
+      ParseAndStoreFloat(val, 0.05f, 0.60f, bridge.auto_exp_key_value);
+    } else if (key == "auto_exp_use_mission_key") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.auto_exp_use_mission_key);
+    } else if (key == "auto_exp_min_ev") {
+      ParseAndStoreFloat(val, -6.0f, 0.0f, bridge.auto_exp_min_ev);
+    } else if (key == "auto_exp_max_ev") {
+      ParseAndStoreFloat(val, 0.0f, 6.0f, bridge.auto_exp_max_ev);
+    } else if (key == "auto_exp_speed_up") {
+      ParseAndStoreFloat(val, 0.2f, 12.0f, bridge.auto_exp_speed_up);
+    } else if (key == "auto_exp_speed_down") {
+      ParseAndStoreFloat(val, 0.2f, 12.0f, bridge.auto_exp_speed_down);
+    } else if (key == "auto_exp_low_pct") {
+      ParseAndStoreFloat(val, 0.0f, 0.80f, bridge.auto_exp_low_pct);
+    } else if (key == "auto_exp_high_pct") {
+      ParseAndStoreFloat(val, 0.50f, 0.99f, bridge.auto_exp_high_pct);
+    } else if (key == "auto_exp_center_weight") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.auto_exp_center_weight);
+    } else if (key == "auto_exp_sky_weight") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.auto_exp_sky_weight);
+    } else if (key == "auto_exp_ggx_spec_reject") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.auto_exp_ggx_spec_reject);
+    } else if (key == "auto_exp_highlight_rolloff") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.auto_exp_highlight_rolloff);
+    } else if (key == "auto_exp_shoulder_start") {
+      ParseAndStoreFloat(val, 0.50f, 1.40f, bridge.auto_exp_shoulder_start);
+    }
+    // [dof]
+    else if (key == "dof_mode") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.dof_mode);
+    } else if (key == "dof_quality") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.dof_quality);
+    } else if (key == "dof_intensity_scale") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.dof_intensity_scale);
+    } else if (key == "dof_near_scale") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.dof_near_scale);
+    } else if (key == "dof_far_scale") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.dof_far_scale);
+    } else if (key == "dof_focus_dist_scale") {
+      ParseAndStoreFloat(val, 0.25f, 3.0f, bridge.dof_focus_dist_scale);
+    } else if (key == "dof_focus_range_scale") {
+      ParseAndStoreFloat(val, 0.25f, 3.0f, bridge.dof_focus_range_scale);
+    } else if (key == "dof_max_radius_px") {
+      ParseAndStoreFloat(val, 4.0f, 32.0f, bridge.dof_max_radius_px);
+    } else if (key == "dof_bokeh_highlight") {
+      ParseAndStoreFloat(val, 0.0f, 2.5f, bridge.dof_bokeh_highlight);
+    } else if (key == "og_dof_quality") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.og_dof_quality);
+    } else if (key == "og_dof_radius") {
+      ParseAndStoreFloat(val, 0.35f, 2.50f, bridge.og_dof_radius);
+    } else if (key == "og_dof_edge_protect") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.og_dof_edge_protect);
+    } else if (key == "og_dof_karis") {
+      ParseAndStoreFloat(val, 0.00f, 1.00f, bridge.og_dof_karis);
     }
     // [smaa]
     else if (key == "smaa_enabled") {
@@ -1300,6 +1426,26 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
     // [gi]
     else if (key == "gi_enabled") {
       ParseAndStoreUint(val, 0u, 1u, bridge.gi_enabled);
+    } else if (key == "gi_backend_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.gi_backend_mode);
+    } else if (key == "rtgi_quality") {
+      ParseAndStoreUint(val, 0u, 2u, bridge.rtgi_quality);
+    } else if (key == "rtgi_composite_mode") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.rtgi_composite_mode);
+    } else if (key == "rtgi_max_dist") {
+      ParseAndStoreFloat(val, 100.0f, 5000.0f, bridge.rtgi_max_dist);
+    } else if (key == "rtgi_bias_normal") {
+      ParseAndStoreFloat(val, 0.02f, 0.40f, bridge.rtgi_bias_normal);
+    } else if (key == "rtgi_bias_dist_scale") {
+      ParseAndStoreFloat(val, 0.0f, 0.01f, bridge.rtgi_bias_dist_scale);
+    } else if (key == "rtgi_temporal_blend") {
+      ParseAndStoreFloat(val, 0.0f, 0.96f, bridge.rtgi_temporal_blend);
+    } else if (key == "rtgi_normal_blend") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.rtgi_normal_blend);
+    } else if (key == "rtgi_fog_fade_start") {
+      ParseAndStoreFloat(val, 100.0f, 4000.0f, bridge.rtgi_fog_fade_start);
+    } else if (key == "rtgi_fog_fade_end") {
+      ParseAndStoreFloat(val, 500.0f, 8000.0f, bridge.rtgi_fog_fade_end);
     } else if (key == "gi_intensity") {
       ParseAndStoreFloat(val, 0.0f, 3.0f, bridge.gi_intensity);
     } else if (key == "gi_near_bounce") {
@@ -1526,7 +1672,8 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       bridge.rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) {
     bridge.upscaler_backend.store(1u, std::memory_order_relaxed);
   }
-  if (bridge.gtao_enabled.load(std::memory_order_relaxed) == 0u) {
+  if (bridge.gtao_enabled.load(std::memory_order_relaxed) == 0u &&
+      bridge.gi_backend_mode.load(std::memory_order_relaxed) == 0u) {
     bridge.gi_enabled.store(0u, std::memory_order_relaxed);
   }
   return true;
@@ -1817,6 +1964,73 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                 std::memory_order_relaxed);
   bridge.bloom_use_mission_tint.store(
       defaults.bloom_use_mission_tint.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.og_bloom_quality.store(defaults.og_bloom_quality.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.og_bloom_karis.store(defaults.og_bloom_karis.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.og_bloom_radius.store(defaults.og_bloom_radius.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.og_bloom_intensity.store(defaults.og_bloom_intensity.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  // [auto_exposure]
+  bridge.auto_exp_mode.store(defaults.auto_exp_mode.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.auto_exp_ev_comp.store(defaults.auto_exp_ev_comp.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.auto_exp_key_value.store(defaults.auto_exp_key_value.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.auto_exp_use_mission_key.store(
+      defaults.auto_exp_use_mission_key.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.auto_exp_min_ev.store(defaults.auto_exp_min_ev.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.auto_exp_max_ev.store(defaults.auto_exp_max_ev.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.auto_exp_speed_up.store(defaults.auto_exp_speed_up.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.auto_exp_speed_down.store(defaults.auto_exp_speed_down.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.auto_exp_low_pct.store(defaults.auto_exp_low_pct.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.auto_exp_high_pct.store(defaults.auto_exp_high_pct.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.auto_exp_center_weight.store(
+      defaults.auto_exp_center_weight.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.auto_exp_sky_weight.store(defaults.auto_exp_sky_weight.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.auto_exp_ggx_spec_reject.store(
+      defaults.auto_exp_ggx_spec_reject.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.auto_exp_highlight_rolloff.store(
+      defaults.auto_exp_highlight_rolloff.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.auto_exp_shoulder_start.store(
+      defaults.auto_exp_shoulder_start.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  // [dof]
+  bridge.dof_mode.store(defaults.dof_mode.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+  bridge.dof_quality.store(defaults.dof_quality.load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
+  bridge.dof_intensity_scale.store(defaults.dof_intensity_scale.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.dof_near_scale.store(defaults.dof_near_scale.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.dof_far_scale.store(defaults.dof_far_scale.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.dof_focus_dist_scale.store(defaults.dof_focus_dist_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.dof_focus_range_scale.store(
+      defaults.dof_focus_range_scale.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.dof_max_radius_px.store(defaults.dof_max_radius_px.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.dof_bokeh_highlight.store(defaults.dof_bokeh_highlight.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.og_dof_quality.store(defaults.og_dof_quality.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.og_dof_radius.store(defaults.og_dof_radius.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.og_dof_edge_protect.store(defaults.og_dof_edge_protect.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.og_dof_karis.store(defaults.og_dof_karis.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
   // [ssaa] (keep launcher ssaa_mode/ssaa_base_res/calibration intact)
   bridge.ssaa_filter.store(defaults.ssaa_filter.load(std::memory_order_relaxed),
                            std::memory_order_relaxed);
@@ -1937,6 +2151,30 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
   // [gi]
   bridge.gi_enabled.store(defaults.gi_enabled.load(std::memory_order_relaxed),
                           std::memory_order_relaxed);
+  bridge.gi_backend_mode.store(defaults.gi_backend_mode.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.rtgi_quality.store(defaults.rtgi_quality.load(std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+  bridge.rtgi_composite_mode.store(defaults.rtgi_composite_mode.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.rtgi_max_dist.store(defaults.rtgi_max_dist.load(std::memory_order_relaxed),
+                             std::memory_order_relaxed);
+  bridge.rtgi_bias_normal.store(defaults.rtgi_bias_normal.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.rtgi_bias_dist_scale.store(defaults.rtgi_bias_dist_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.rtgi_temporal_blend.store(defaults.rtgi_temporal_blend.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.rtgi_normal_blend.store(defaults.rtgi_normal_blend.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.rtgi_fog_fade_start.store(defaults.rtgi_fog_fade_start.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.rtgi_fog_fade_end.store(defaults.rtgi_fog_fade_end.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.rtgi_debug_mode.store(defaults.rtgi_debug_mode.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
+  bridge.rtgi_reference_mode.store(defaults.rtgi_reference_mode.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
   bridge.gi_intensity.store(defaults.gi_intensity.load(std::memory_order_relaxed),
                             std::memory_order_relaxed);
   bridge.gi_near_bounce.store(defaults.gi_near_bounce.load(std::memory_order_relaxed),
@@ -2964,87 +3202,173 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         }
 
         ImGui::Spacing();
-        if (ImGui::CollapsingHeader("Bloom (Original / Upgraded HDR)",
+        if (ImGui::CollapsingHeader("OG+ Bloom (High-Res Faithful Upgrade)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
-          ImGui::PushID("bloom");
-          static const char* const kBloomModes[] = {
-              "Original (Vanilla)",
-              "Upgraded (HDR Multi-Octave)",
-          };
-          int bl_mode = static_cast<int>(bridge->bloom_mode.load(std::memory_order_relaxed));
-          bl_mode = std::clamp(bl_mode, 0, 1);
-          if (ImGui::Combo("Mode", &bl_mode, kBloomModes, 2)) {
-            bridge->bloom_mode.store(static_cast<uint32_t>(bl_mode), std::memory_order_relaxed);
+          ImGui::PushID("og_plus_bloom");
+          const uint32_t cur_bl_mode = bridge->bloom_mode.load(std::memory_order_relaxed);
+          bool og_bl_en = (cur_bl_mode == 2u);
+          if (ImGui::Checkbox("Enable OG+ Bloom", &og_bl_en)) {
+            bridge->bloom_mode.store(og_bl_en ? 2u : 0u, std::memory_order_relaxed);
           }
           if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(
-                "Original (Default): Bit-exact vanilla AC:FA bloom with zero extra GPU passes.\n"
-                "Upgraded: Replaces AC:FA's blocky 160x90 bloom with a 6-mip Karis-weighted\n"
-                "13-tap Downsample + 9-tap Tent Upsample HDR bloom before tonemapping (zero HUD bleed).");
+                "Upgrades AC:FA's original 160x90 bloom pipeline to Quarter/Half resolution\n"
+                "using 13-tap Karis anti-flicker extraction and smooth multi-octave tent blur.\n"
+                "Preserves AC:FA's exact native bright-pass (c112/c113), mission tint (c110),\n"
+                "and tonemapper by feeding directly into the game's native tf1 bloom slot.");
           }
-          if (bl_mode == 1) {
-            SliderFloatWithRevert("Intensity", bridge->bloom_intensity,
-                                  defs.bloom_intensity.load(std::memory_order_relaxed), 0.00f,
-                                  2.00f, "%.2f", 0, "Linear HDR bloom additive strength");
-            SliderFloatWithRevert("Threshold", bridge->bloom_threshold,
-                                  defs.bloom_threshold.load(std::memory_order_relaxed), 0.10f,
-                                  4.00f, "%.2f", 0, "Linear HDR luminance threshold for bloom");
-            SliderFloatWithRevert("Soft Knee", bridge->bloom_knee,
-                                  defs.bloom_knee.load(std::memory_order_relaxed), 0.05f, 1.00f,
-                                  "%.2f", 0, "Soft transition curve around threshold");
-            SliderFloatWithRevert("Octave Scatter", bridge->bloom_scatter,
-                                  defs.bloom_scatter.load(std::memory_order_relaxed), 0.25f, 0.92f,
-                                  "%.2f", 0,
-                                  "Energy spread from tight core glow to wide atmospheric halo");
-            SliderFloatWithRevert("Filter Radius", bridge->bloom_radius,
-                                  defs.bloom_radius.load(std::memory_order_relaxed), 0.50f, 2.00f,
-                                  "%.2f", 0, "3x3 tent upsample kernel radius");
-            SliderFloatWithRevert("Saturation", bridge->bloom_saturation,
-                                  defs.bloom_saturation.load(std::memory_order_relaxed), 0.00f,
-                                  2.00f, "%.2f", 0, "Bloom chroma richness (1.0 = neutral)");
-            bool use_tint =
-                bridge->bloom_use_mission_tint.load(std::memory_order_relaxed) != 0u;
-            if (ImGui::Checkbox("Use Mission Bloom Tint (PS c110)", &use_tint)) {
-              bridge->bloom_use_mission_tint.store(use_tint ? 1u : 0u, std::memory_order_relaxed);
+          if (cur_bl_mode == 1u) {
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+                               "Experimental Upgraded HDR Bloom is currently active (see Experimental tab)");
+          }
+          if (og_bl_en) {
+            static const char* const kOgBloomQualities[] = {
+                "High (Quarter-Res, 16x Vanilla Pixels)",
+                "Ultra (Half-Res, 64x Vanilla Pixels)",
+            };
+            int q = static_cast<int>(bridge->og_bloom_quality.load(std::memory_order_relaxed));
+            q = std::clamp(q, 0, 1);
+            if (ImGui::Combo("Resolution Quality", &q, kOgBloomQualities, 2)) {
+              bridge->og_bloom_quality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
             }
-            if (ImGui::IsItemHovered()) {
-              ImGui::SetTooltip(
-                  "Preserves each mission's vanilla bloom color tint (PS c110.rgb)\n"
-                  "and automatically gates bloom off during fades/menus.");
-            }
-            if (ImGui::SmallButton("Reset Bloom Sliders")) {
-              bridge->bloom_intensity.store(defs.bloom_intensity.load(std::memory_order_relaxed),
-                                            std::memory_order_relaxed);
-              bridge->bloom_threshold.store(defs.bloom_threshold.load(std::memory_order_relaxed),
-                                            std::memory_order_relaxed);
-              bridge->bloom_knee.store(defs.bloom_knee.load(std::memory_order_relaxed),
-                                       std::memory_order_relaxed);
-              bridge->bloom_scatter.store(defs.bloom_scatter.load(std::memory_order_relaxed),
-                                          std::memory_order_relaxed);
-              bridge->bloom_radius.store(defs.bloom_radius.load(std::memory_order_relaxed),
-                                         std::memory_order_relaxed);
-              bridge->bloom_saturation.store(defs.bloom_saturation.load(std::memory_order_relaxed),
+            SliderFloatWithRevert("Anti-Flicker (Karis)", bridge->og_bloom_karis,
+                                  defs.og_bloom_karis.load(std::memory_order_relaxed), 0.00f,
+                                  1.00f, "%.2f", 0,
+                                  "Suppresses specular firefly shimmer on thin highlights");
+            SliderFloatWithRevert("Halo Smoothness (Radius)", bridge->og_bloom_radius,
+                                  defs.og_bloom_radius.load(std::memory_order_relaxed), 0.50f,
+                                  1.50f, "%.2fx", 0,
+                                  "3x3 tent filter spread (1.0x matches vanilla 160x90 Gaussian)");
+            SliderFloatWithRevert("Intensity Scale", bridge->og_bloom_intensity,
+                                  defs.og_bloom_intensity.load(std::memory_order_relaxed), 0.50f,
+                                  1.50f, "%.2fx", 0,
+                                  "Faithful bloom brightness multiplier (1.0x = exact vanilla)");
+            if (ImGui::SmallButton("Reset OG+ Bloom")) {
+              bridge->og_bloom_quality.store(defs.og_bloom_quality.load(std::memory_order_relaxed),
                                              std::memory_order_relaxed);
-              bridge->bloom_use_mission_tint.store(
-                  defs.bloom_use_mission_tint.load(std::memory_order_relaxed),
+              bridge->og_bloom_karis.store(defs.og_bloom_karis.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+              bridge->og_bloom_radius.store(defs.og_bloom_radius.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->og_bloom_intensity.store(
+                  defs.og_bloom_intensity.load(std::memory_order_relaxed),
                   std::memory_order_relaxed);
             }
           }
-          const bool bl_applied =
-              bridge->bloom_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const bool og_bl_applied =
+              bridge->og_bloom_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const float bp_c112 = bridge->og_bloom_c112.load(std::memory_order_relaxed);
+          const float bp_c113 = bridge->og_bloom_c113.load(std::memory_order_relaxed);
+          const bool bp_ae = bridge->og_bloom_uses_ae.load(std::memory_order_relaxed) != 0u;
           const float c110_r = bridge->bloom_vanilla_c110_r.load(std::memory_order_relaxed);
           const float c110_g = bridge->bloom_vanilla_c110_g.load(std::memory_order_relaxed);
           const float c110_b = bridge->bloom_vanilla_c110_b.load(std::memory_order_relaxed);
-          if (bl_mode == 0) {
-            ImGui::TextDisabled("Bloom: Original (Vanilla)  |  Mission c110=(%.2f, %.2f, %.2f)",
+          if (!og_bl_en) {
+            ImGui::TextDisabled("OG+ Bloom: Off (%s)  |  c110=(%.2f,%.2f,%.2f)",
+                                cur_bl_mode == 1u ? "Experimental Active" : "Original 160x90",
                                 c110_r, c110_g, c110_b);
-          } else if (bl_applied) {
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
-                               "Bloom: Upgraded HDR Active  |  Mission c110=(%.2f, %.2f, %.2f)",
-                               c110_r, c110_g, c110_b);
+          } else if (og_bl_applied) {
+            ImGui::TextColored(
+                ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                "OG+ Bloom: Active (%s)  |  c112=%.2f c113=%.2f  c110=(%.2f,%.2f,%.2f)",
+                bp_ae ? "AE-Aware" : "Direct", bp_c112, bp_c113, c110_r, c110_g, c110_b);
           } else {
-            ImGui::TextDisabled("Bloom: Upgraded Standby  |  Mission c110=(%.2f, %.2f, %.2f)",
-                                c110_r, c110_g, c110_b);
+            ImGui::TextDisabled("OG+ Bloom: Standby  |  c112=%.2f c113=%.2f", bp_c112, bp_c113);
+          }
+          ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("OG+ DoF (High-Res Filtered Upgrade)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("og_plus_dof");
+          const uint32_t cur_dof_mode = bridge->dof_mode.load(std::memory_order_relaxed);
+          bool og_dof_en = (cur_dof_mode == 2u);
+          if (ImGui::Checkbox("Enable OG+ DoF", &og_dof_en)) {
+            bridge->dof_mode.store(og_dof_en ? 2u : 0u, std::memory_order_relaxed);
+            if (og_dof_en) {
+              bridge->disable_dof.store(0u, std::memory_order_relaxed);
+            }
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Upgrades AC:FA's original blocky 320x180 5-tap DoF buffer (tf4) to Half/Full\n"
+                "resolution using a 2-pass separable bilateral Gaussian blur (625-1369 effective\n"
+                "2D taps) with depth-aware silhouette protection and energy-preserving firefly\n"
+                "limiting. Keeps 100%% of the game's original focus distance, intensity, and CoC.");
+          }
+          if (cur_dof_mode == 1u) {
+            ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.30f, 1.0f),
+                               "Experimental Upgraded Bokeh DoF is currently active (see Experimental tab)");
+          }
+          const bool dof_disabled =
+              bridge->disable_dof.load(std::memory_order_relaxed) != 0u;
+          if (og_dof_en && dof_disabled) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                               "Suppressed by Misc Effects -> Disable Depth of Field");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Re-enable DoF")) {
+              bridge->disable_dof.store(0u, std::memory_order_relaxed);
+            }
+          }
+          if (og_dof_en) {
+            static const char* const kOgDofQualities[] = {
+                "High (Half-Res, 25x25 Gaussian)",
+                "Ultra (Half-Res, 37x37 Gaussian)",
+                "Native Full-Res (33x33 Gaussian)",
+            };
+            int q = static_cast<int>(bridge->og_dof_quality.load(std::memory_order_relaxed));
+            q = std::clamp(q, 0, 2);
+            if (ImGui::Combo("Filter Quality", &q, kOgDofQualities, 3)) {
+              bridge->og_dof_quality.store(static_cast<uint32_t>(q), std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Blur Radius Scale", bridge->og_dof_radius,
+                                  defs.og_dof_radius.load(std::memory_order_relaxed), 0.35f, 2.50f,
+                                  "%.2fx", 0,
+                                  "Gaussian blur spread (1.0x matches vanilla softness at 16x-64x resolution)");
+            SliderFloatWithRevert("Edge Bleeding Protection", bridge->og_dof_edge_protect,
+                                  defs.og_dof_edge_protect.load(std::memory_order_relaxed), 0.00f,
+                                  1.00f, "%.2f", 0,
+                                  "Prevents sharp foreground mech silhouettes from bleeding into distant blur");
+            SliderFloatWithRevert("Highlight Anti-Shimmer", bridge->og_dof_karis,
+                                  defs.og_dof_karis.load(std::memory_order_relaxed), 0.00f, 1.00f,
+                                  "%.2f", 0,
+                                  "Softly tames extreme HDR specular spikes without darkening bright sky");
+            if (ImGui::SmallButton("Reset OG+ DoF")) {
+              bridge->og_dof_quality.store(defs.og_dof_quality.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+              bridge->og_dof_radius.store(defs.og_dof_radius.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+              bridge->og_dof_edge_protect.store(
+                  defs.og_dof_edge_protect.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->og_dof_karis.store(defs.og_dof_karis.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+            }
+          }
+          const bool og_dof_applied =
+              bridge->og_dof_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const float dof_near_d =
+              bridge->dof_vanilla_near_dist.load(std::memory_order_relaxed);
+          const float dof_far_d =
+              bridge->dof_vanilla_far_dist.load(std::memory_order_relaxed);
+          const float dof_near_b =
+              bridge->dof_vanilla_near_blend.load(std::memory_order_relaxed);
+          const float dof_far_b =
+              bridge->dof_vanilla_far_blend.load(std::memory_order_relaxed);
+          if (!og_dof_en) {
+            ImGui::TextDisabled("OG+ DoF: Off (%s)  |  c31=%.1f c32=%.1f  Blend=(%.2f,%.2f)",
+                                cur_dof_mode == 1u ? "Experimental Active" : "Original 320x180 5-Tap",
+                                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
+          } else if (og_dof_applied) {
+            ImGui::TextColored(
+                ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                "OG+ DoF: Active  |  Focus=(%.1f, %.1f)  Game Blend=(%.2f, %.2f)",
+                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
+          } else {
+            ImGui::TextDisabled(
+                "OG+ DoF: Standby (c35=0 or Off)  |  Focus=(%.1f, %.1f)  Blend=(%.2f, %.2f)",
+                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
           }
           ImGui::PopID();
         }
@@ -3947,7 +4271,7 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           bool gtao_enabled = bridge->gtao_enabled.load(std::memory_order_relaxed) != 0;
           if (ImGui::Checkbox("Enable Ambient Occlusion", &gtao_enabled)) {
             bridge->gtao_enabled.store(gtao_enabled ? 1u : 0u, std::memory_order_relaxed);
-            if (!gtao_enabled) {
+            if (!gtao_enabled && bridge->gi_backend_mode.load(std::memory_order_relaxed) == 0u) {
               bridge->gi_enabled.store(0u, std::memory_order_relaxed);
             }
           }
@@ -4512,17 +4836,39 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::PopID();
         }
 
-        if (ImGui::CollapsingHeader("Global Illumination (RUBICON-GI)",
+        if (ImGui::CollapsingHeader("Global Illumination (RUBICON-GI / DXR 1.1 RTGI)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("rubicon_gi");
+          const bool dxr_ok_gi = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+          int gi_backend = static_cast<int>(
+              std::min(bridge->gi_backend_mode.load(std::memory_order_relaxed), 1u));
           bool gi_en = bridge->gi_enabled.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("Enable RUBICON-GI", &gi_en)) {
+          if (ImGui::Checkbox("Enable Global Illumination", &gi_en)) {
             bridge->gi_enabled.store(gi_en ? 1u : 0u, std::memory_order_relaxed);
-            if (gi_en) {
+            if (gi_en && gi_backend == 0) {
               bridge->gtao_enabled.store(1u, std::memory_order_relaxed);
             }
           }
-          ImGui::TextDisabled("Note: Requires Bitmask GTAO (disabling GTAO also turns off RUBICON-GI).");
+          const char* gi_backend_items[] = {
+              "RUBICON-GI (World Hash-Grid + Sweep)",
+              "DXR 1.1 RTGI (Screen-Probe L1-SH)",
+          };
+          if (ImGui::Combo("GI Backend", &gi_backend, gi_backend_items, 2)) {
+            bridge->gi_backend_mode.store(static_cast<uint32_t>(gi_backend),
+                                          std::memory_order_relaxed);
+            if (gi_backend == 0 && gi_en) {
+              bridge->gtao_enabled.store(1u, std::memory_order_relaxed);
+            }
+          }
+          if (gi_backend == 1 && !dxr_ok_gi) {
+            ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.25f, 1.0f),
+                               "DXR 1.1 unsupported on this GPU — falling back to RUBICON-GI.");
+          }
+          if (gi_backend == 0) {
+            ImGui::TextDisabled("Note: RUBICON-GI shares Bitmask GTAO's trace pass (disabling AO turns off RUBICON-GI).");
+          } else {
+            ImGui::TextDisabled("DXR 1.1 RTGI runs independently of AO and shares the frame TLAS + 4 MiB hash-grid.");
+          }
           ImGui::SameLine();
           if (ImGui::SmallButton("Split Wipe")) {
             bridge->debug_view.store(21u, std::memory_order_relaxed);
@@ -4561,41 +4907,117 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             bridge->gi_reset_hash.store(1u, std::memory_order_relaxed);
           }
           ImGui::SameLine();
-          ImGui::TextDisabled(
-              "GI: %s (%ux%u) | CSM Seed: %s | Resets: %u",
-              bridge->gi_applied_this_frame.load(std::memory_order_relaxed) ? "Active" : "Idle",
-              bridge->gi_width.load(std::memory_order_relaxed),
-              bridge->gi_height.load(std::memory_order_relaxed),
-              bridge->gi_csm_seeded_this_frame.load(std::memory_order_relaxed) ? "On" : "Off",
-              bridge->gi_hash_reset_count.load(std::memory_order_relaxed));
+          if (gi_backend == 1 && dxr_ok_gi) {
+            ImGui::TextDisabled(
+                "RTGI: %s (%ux%u) | TLAS: %s | Hash Seed: %s",
+                bridge->rtgi_active_this_frame.load(std::memory_order_relaxed) ? "Active" : "Idle",
+                bridge->rtgi_width.load(std::memory_order_relaxed),
+                bridge->rtgi_height.load(std::memory_order_relaxed),
+                bridge->rtgi_tlas_shared_this_frame.load(std::memory_order_relaxed) ? "Shared" : "Own",
+                bridge->gi_csm_seeded_this_frame.load(std::memory_order_relaxed) ? "On" : "Off");
+          } else {
+            ImGui::TextDisabled(
+                "GI: %s (%ux%u) | CSM Seed: %s | Resets: %u",
+                bridge->gi_applied_this_frame.load(std::memory_order_relaxed) ? "Active" : "Idle",
+                bridge->gi_width.load(std::memory_order_relaxed),
+                bridge->gi_height.load(std::memory_order_relaxed),
+                bridge->gi_csm_seeded_this_frame.load(std::memory_order_relaxed) ? "On" : "Off",
+                bridge->gi_hash_reset_count.load(std::memory_order_relaxed));
+          }
 
           SliderFloatWithRevert("Intensity", bridge->gi_intensity,
                                 defs.gi_intensity.load(std::memory_order_relaxed), 0.0f, 3.0f);
-          SliderFloatWithRevert("Near Horizon Bounce", bridge->gi_near_bounce,
-                                defs.gi_near_bounce.load(std::memory_order_relaxed), 0.0f, 3.0f);
-          SliderFloatWithRevert("World Hash Bounce", bridge->gi_world_bounce,
-                                defs.gi_world_bounce.load(std::memory_order_relaxed), 0.0f, 3.0f);
-          SliderFloatWithRevert("Shadow Lift", bridge->gi_shadow_lift,
-                                defs.gi_shadow_lift.load(std::memory_order_relaxed), 0.0f, 1.0f);
+          if (gi_backend == 0 || !dxr_ok_gi) {
+            SliderFloatWithRevert("Near Horizon Bounce", bridge->gi_near_bounce,
+                                  defs.gi_near_bounce.load(std::memory_order_relaxed), 0.0f, 3.0f);
+            SliderFloatWithRevert("World Hash Bounce", bridge->gi_world_bounce,
+                                  defs.gi_world_bounce.load(std::memory_order_relaxed), 0.0f, 3.0f);
+            SliderFloatWithRevert("Shadow Lift", bridge->gi_shadow_lift,
+                                  defs.gi_shadow_lift.load(std::memory_order_relaxed), 0.0f, 1.0f);
+          } else {
+            int rtgi_q = static_cast<int>(
+                std::min(bridge->rtgi_quality.load(std::memory_order_relaxed), 2u));
+            const char* rtgi_q_items[] = {
+                "Performance (Half-Res Gather, 16 rays)",
+                "Balanced (Full-Res Gather, 16 rays)",
+                "High (Full-Res Gather, 32 rays)",
+            };
+            if (ImGui::Combo("RTGI Quality", &rtgi_q, rtgi_q_items, 3)) {
+              bridge->rtgi_quality.store(static_cast<uint32_t>(rtgi_q), std::memory_order_relaxed);
+            }
+            int rtgi_comp = static_cast<int>(
+                std::min(bridge->rtgi_composite_mode.load(std::memory_order_relaxed), 1u));
+            const char* rtgi_comp_items[] = {
+                "Replace Native Ambient (Recommended)",
+                "Additive Bounce Only",
+            };
+            if (ImGui::Combo("RTGI Composite Mode", &rtgi_comp, rtgi_comp_items, 2)) {
+              bridge->rtgi_composite_mode.store(static_cast<uint32_t>(rtgi_comp),
+                                                std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Max Ray Distance (m)", bridge->rtgi_max_dist,
+                                  defs.rtgi_max_dist.load(std::memory_order_relaxed), 100.0f,
+                                  5000.0f, "%.0f");
+            SliderFloatWithRevert("Detail Normal Blend", bridge->rtgi_normal_blend,
+                                  defs.rtgi_normal_blend.load(std::memory_order_relaxed), 0.0f,
+                                  1.0f);
+            SliderFloatWithRevert("Probe Temporal Blend", bridge->rtgi_temporal_blend,
+                                  defs.rtgi_temporal_blend.load(std::memory_order_relaxed), 0.0f,
+                                  0.96f);
+            SliderFloatWithRevert("Origin Bias (Normal)", bridge->rtgi_bias_normal,
+                                  defs.rtgi_bias_normal.load(std::memory_order_relaxed), 0.02f,
+                                  0.40f, "%.3f");
+            SliderFloatWithRevert("Origin Bias (Dist Scale)", bridge->rtgi_bias_dist_scale,
+                                  defs.rtgi_bias_dist_scale.load(std::memory_order_relaxed), 0.0f,
+                                  0.01f, "%.4f");
+            SliderFloatWithRevert("Fog Fade Start (m)", bridge->rtgi_fog_fade_start,
+                                  defs.rtgi_fog_fade_start.load(std::memory_order_relaxed), 100.0f,
+                                  4000.0f, "%.0f");
+            SliderFloatWithRevert("Fog Fade End (m)", bridge->rtgi_fog_fade_end,
+                                  defs.rtgi_fog_fade_end.load(std::memory_order_relaxed), 500.0f,
+                                  8000.0f, "%.0f");
+          }
           SliderFloatWithRevert("Sky Ambient Rebalance", bridge->gi_sky_rebalance,
                                 defs.gi_sky_rebalance.load(std::memory_order_relaxed), 0.0f, 1.0f);
           SliderFloatWithRevert("Bounce Saturation", bridge->gi_saturation,
                                 defs.gi_saturation.load(std::memory_order_relaxed), 0.0f, 2.0f);
-          SliderFloatWithRevert("Temporal Stability", bridge->gi_temporal_blend,
-                                defs.gi_temporal_blend.load(std::memory_order_relaxed), 0.0f,
-                                0.96f);
+          if (gi_backend == 0 || !dxr_ok_gi) {
+            SliderFloatWithRevert("Temporal Stability", bridge->gi_temporal_blend,
+                                  defs.gi_temporal_blend.load(std::memory_order_relaxed), 0.0f,
+                                  0.96f);
+          }
           SliderFloatWithRevert("Max GI Brightness", bridge->gi_max_brightness,
                                 defs.gi_max_brightness.load(std::memory_order_relaxed), 0.08f,
                                 2.0f);
 
-          ImGui::Separator();
-          bool csm_seed = bridge->gi_csm_seed_enabled.load(std::memory_order_relaxed) != 0;
-          if (ImGui::Checkbox("360° CSM Shadow Seeding (Milestone 2)", &csm_seed)) {
-            bridge->gi_csm_seed_enabled.store(csm_seed ? 1u : 0u, std::memory_order_relaxed);
+          if (gi_backend == 1 && dxr_ok_gi) {
+            ImGui::Separator();
+            int rtgi_dbg = static_cast<int>(
+                std::min(bridge->rtgi_debug_mode.load(std::memory_order_relaxed), 3u));
+            const char* rtgi_dbg_items[] = {
+                "Normal Radiance",
+                "Hit-Tier Overlay (G=Screen, B=Hash, R=Sky, Y=Ghost)",
+                "White-Sky Furnace Test",
+                "Geometric Sky Visibility",
+            };
+            if (ImGui::Combo("RTGI Diagnostic Mode", &rtgi_dbg, rtgi_dbg_items, 4)) {
+              bridge->rtgi_debug_mode.store(static_cast<uint32_t>(rtgi_dbg),
+                                            std::memory_order_relaxed);
+            }
+            bool rtgi_ref = bridge->rtgi_reference_mode.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("1024-Ray Ground-Truth Reference (Slow!)", &rtgi_ref)) {
+              bridge->rtgi_reference_mode.store(rtgi_ref ? 1u : 0u, std::memory_order_relaxed);
+            }
+          } else {
+            ImGui::Separator();
+            bool csm_seed = bridge->gi_csm_seed_enabled.load(std::memory_order_relaxed) != 0;
+            if (ImGui::Checkbox("360° CSM Shadow Seeding (Milestone 2)", &csm_seed)) {
+              bridge->gi_csm_seed_enabled.store(csm_seed ? 1u : 0u, std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("CSM Seed Strength", bridge->gi_csm_seed_strength,
+                                  defs.gi_csm_seed_strength.load(std::memory_order_relaxed), 0.0f,
+                                  2.0f);
           }
-          SliderFloatWithRevert("CSM Seed Strength", bridge->gi_csm_seed_strength,
-                                defs.gi_csm_seed_strength.load(std::memory_order_relaxed), 0.0f,
-                                2.0f);
           ImGui::PopID();
         }
 
@@ -5505,20 +5927,22 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             disable_mb = disable_zb = disable_sb = disable_all_mb;
           }
           ImGui::Indent();
-          const bool display_upscaling_mb =
-              bridge->rubicon_sr_upscale_active.load(std::memory_order_relaxed) != 0u;
+          const bool temporal_aa_mb =
+              (bridge->upscaler_backend.load(std::memory_order_relaxed) != 0u) ||
+              (bridge->rubicon_aa_enabled.load(std::memory_order_relaxed) != 0u) ||
+              (bridge->rubicon_sr_upscale_active.load(std::memory_order_relaxed) != 0u);
           if (ImGui::Checkbox("Camera Motion Blur (CameraBlur)", &disable_mb)) {
             bridge->disable_motion_blur.store(disable_mb ? 1u : 0u, std::memory_order_relaxed);
           }
-          if (display_upscaling_mb && !disable_mb) {
+          if (temporal_aa_mb && !disable_mb) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f),
-                               "(Auto-disabled by Display Upscaling)");
+                               "(Auto-disabled by Temporal AA / Upscaler)");
             if (ImGui::IsItemHovered()) {
               ImGui::SetTooltip(
-                  "CameraBlur runs before post-tonemap Display Upscaling (XeSS / FSR / DLSS / "
-                  "RUBICON-SR), which causes recursive temporal smear. It is automatically "
-                  "suppressed in upscaled modes (still available in Native AA / Off).");
+                  "CameraBlur smears discrete multi-tap copies into scene color before DLSS/DLAA, "
+                  "FSR, XeSS, and RUBICON-SR/AA, causing compounded stepped ghosting trails. It is "
+                  "automatically suppressed whenever any temporal AA or upscaler is active.");
             }
           }
           if (ImGui::Checkbox("Boost Radial Blur (ZoomBlur)", &disable_zb)) {
@@ -6029,6 +6453,325 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                                 1.5f);
           if (!detail_en) {
             ImGui::EndDisabled();
+          }
+          ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Upgraded HDR Multi-Octave Bloom (Experimental)")) {
+          ImGui::PushID("exp_bloom");
+          const uint32_t cur_bl_mode = bridge->bloom_mode.load(std::memory_order_relaxed);
+          bool exp_bl_en = (cur_bl_mode == 1u);
+          if (ImGui::Checkbox("Enable Upgraded HDR Bloom", &exp_bl_en)) {
+            bridge->bloom_mode.store(exp_bl_en ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Replaces AC:FA's bloom with a custom 6-mip Karis-weighted 13-tap Downsample +\n"
+                "9-tap Tent Upsample HDR bloom injected before tonemapping (overrides OG+ Bloom).");
+          }
+          if (exp_bl_en) {
+            SliderFloatWithRevert("Intensity", bridge->bloom_intensity,
+                                  defs.bloom_intensity.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2f", 0, "Linear HDR bloom additive strength");
+            SliderFloatWithRevert("Threshold", bridge->bloom_threshold,
+                                  defs.bloom_threshold.load(std::memory_order_relaxed), 0.05f,
+                                  3.00f, "%.2f", 0, "Linear HDR luminance threshold for bloom");
+            SliderFloatWithRevert("Soft Knee", bridge->bloom_knee,
+                                  defs.bloom_knee.load(std::memory_order_relaxed), 0.05f, 1.00f,
+                                  "%.2f", 0, "Soft transition curve around threshold");
+            SliderFloatWithRevert("Octave Scatter", bridge->bloom_scatter,
+                                  defs.bloom_scatter.load(std::memory_order_relaxed), 0.25f, 0.92f,
+                                  "%.2f", 0,
+                                  "Energy spread from tight core glow to wide atmospheric halo");
+            SliderFloatWithRevert("Filter Radius", bridge->bloom_radius,
+                                  defs.bloom_radius.load(std::memory_order_relaxed), 0.50f, 2.00f,
+                                  "%.2f", 0, "3x3 tent upsample kernel radius");
+            SliderFloatWithRevert("Saturation", bridge->bloom_saturation,
+                                  defs.bloom_saturation.load(std::memory_order_relaxed), 0.00f,
+                                  2.00f, "%.2f", 0, "Bloom chroma richness (1.0 = neutral)");
+            bool use_tint =
+                bridge->bloom_use_mission_tint.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Use Mission Bloom Tint (PS c110)", &use_tint)) {
+              bridge->bloom_use_mission_tint.store(use_tint ? 1u : 0u, std::memory_order_relaxed);
+            }
+            if (ImGui::SmallButton("Reset Bloom Sliders")) {
+              bridge->bloom_intensity.store(defs.bloom_intensity.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->bloom_threshold.store(defs.bloom_threshold.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->bloom_knee.store(defs.bloom_knee.load(std::memory_order_relaxed),
+                                       std::memory_order_relaxed);
+              bridge->bloom_scatter.store(defs.bloom_scatter.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+              bridge->bloom_radius.store(defs.bloom_radius.load(std::memory_order_relaxed),
+                                         std::memory_order_relaxed);
+              bridge->bloom_saturation.store(defs.bloom_saturation.load(std::memory_order_relaxed),
+                                             std::memory_order_relaxed);
+              bridge->bloom_use_mission_tint.store(
+                  defs.bloom_use_mission_tint.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+            }
+          }
+          const bool bl_applied =
+              bridge->bloom_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const float c110_r = bridge->bloom_vanilla_c110_r.load(std::memory_order_relaxed);
+          const float c110_g = bridge->bloom_vanilla_c110_g.load(std::memory_order_relaxed);
+          const float c110_b = bridge->bloom_vanilla_c110_b.load(std::memory_order_relaxed);
+          if (!exp_bl_en) {
+            ImGui::TextDisabled("Upgraded Bloom: Off  |  Mission c110=(%.2f, %.2f, %.2f)",
+                                c110_r, c110_g, c110_b);
+          } else if (bl_applied) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                               "Upgraded Bloom: Active  |  Mission c110=(%.2f, %.2f, %.2f)",
+                               c110_r, c110_g, c110_b);
+          } else {
+            ImGui::TextDisabled("Upgraded Bloom: Standby  |  Mission c110=(%.2f, %.2f, %.2f)",
+                                c110_r, c110_g, c110_b);
+          }
+          ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("GGX Histogram Auto Exposure (Experimental)")) {
+          ImGui::PushID("exp_auto_exposure");
+          bool ae_en = bridge->auto_exp_mode.load(std::memory_order_relaxed) == 1u;
+          if (ImGui::Checkbox("Enable GGX Histogram Auto Exposure", &ae_en)) {
+            bridge->auto_exp_mode.store(ae_en ? 1u : 0u, std::memory_order_relaxed);
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "256-bin log2 EV100 histogram with G-Buffer GGX specular glint rejection,\n"
+                "depth-aware sky weighting, percentile trimming, and wall-clock adaptation.");
+          }
+          if (ae_en) {
+            SliderFloatWithRevert("Exposure Comp (EV)", bridge->auto_exp_ev_comp,
+                                  defs.auto_exp_ev_comp.load(std::memory_order_relaxed), -3.00f,
+                                  3.00f, "%+.2f EV", 0, "Manual exposure bias in photographic stops");
+            bool use_mkey =
+                bridge->auto_exp_use_mission_key.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Use Mission Middle-Grey Key (PS c105)", &use_mkey)) {
+              bridge->auto_exp_use_mission_key.store(use_mkey ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+            }
+            if (!use_mkey || bridge->auto_exp_using_tf5_path.load(std::memory_order_relaxed) == 0u) {
+              SliderFloatWithRevert("Middle-Grey Key", bridge->auto_exp_key_value,
+                                    defs.auto_exp_key_value.load(std::memory_order_relaxed), 0.05f,
+                                    0.60f, "%.2f", 0, "Photographic middle grey (0.18 = 18% grey)");
+            }
+            SliderFloatWithRevert("GGX Specular Reject", bridge->auto_exp_ggx_spec_reject,
+                                  defs.auto_exp_ggx_spec_reject.load(std::memory_order_relaxed),
+                                  0.00f, 1.00f, "%.2f", 0,
+                                  "Down-weights glossy/metallic GGX glints in metering");
+            SliderFloatWithRevert("Sky Metering Weight", bridge->auto_exp_sky_weight,
+                                  defs.auto_exp_sky_weight.load(std::memory_order_relaxed), 0.00f,
+                                  1.00f, "%.2f", 0, "Reduces sky dome influence in metering");
+            SliderFloatWithRevert("Center Metering", bridge->auto_exp_center_weight,
+                                  defs.auto_exp_center_weight.load(std::memory_order_relaxed),
+                                  0.00f, 1.00f, "%.2f", 0, "Radial center-weighted metering");
+            SliderFloatWithRevert("Histogram Low %", bridge->auto_exp_low_pct,
+                                  defs.auto_exp_low_pct.load(std::memory_order_relaxed), 0.00f,
+                                  0.80f, "%.2f", 0, "Discards darkest shadow fraction");
+            SliderFloatWithRevert("Histogram High %", bridge->auto_exp_high_pct,
+                                  defs.auto_exp_high_pct.load(std::memory_order_relaxed), 0.50f,
+                                  0.99f, "%.2f", 0, "Discards top bright specular fraction");
+            SliderFloatWithRevert("Min EV Clamp", bridge->auto_exp_min_ev,
+                                  defs.auto_exp_min_ev.load(std::memory_order_relaxed), -6.00f,
+                                  0.00f, "%+.2f EV", 0, "Darkest allowed exposure adjustment");
+            SliderFloatWithRevert("Max EV Clamp", bridge->auto_exp_max_ev,
+                                  defs.auto_exp_max_ev.load(std::memory_order_relaxed), 0.00f,
+                                  6.00f, "%+.2f EV", 0, "Brightest allowed exposure adjustment");
+            SliderFloatWithRevert("Bright Adapt Speed", bridge->auto_exp_speed_up,
+                                  defs.auto_exp_speed_up.load(std::memory_order_relaxed), 0.20f,
+                                  12.00f, "%.2f /s", 0, "Wall-clock bright adaptation speed");
+            SliderFloatWithRevert("Dark Adapt Speed", bridge->auto_exp_speed_down,
+                                  defs.auto_exp_speed_down.load(std::memory_order_relaxed), 0.20f,
+                                  12.00f, "%.2f /s", 0, "Wall-clock dark adaptation speed");
+            if (bridge->auto_exp_using_tf5_path.load(std::memory_order_relaxed) == 0u) {
+              bool roll =
+                  bridge->auto_exp_highlight_rolloff.load(std::memory_order_relaxed) != 0u;
+              if (ImGui::Checkbox("GGX Highlight Shoulder Roll-Off", &roll)) {
+                bridge->auto_exp_highlight_rolloff.store(roll ? 1u : 0u, std::memory_order_relaxed);
+              }
+              if (roll) {
+                SliderFloatWithRevert("Shoulder Start", bridge->auto_exp_shoulder_start,
+                                      defs.auto_exp_shoulder_start.load(std::memory_order_relaxed),
+                                      0.50f, 1.40f, "%.2f", 0,
+                                      "Hue-preserving highlight compression knee");
+              }
+            }
+            if (ImGui::SmallButton("Reset Auto Exposure Sliders")) {
+              bridge->auto_exp_ev_comp.store(defs.auto_exp_ev_comp.load(std::memory_order_relaxed),
+                                             std::memory_order_relaxed);
+              bridge->auto_exp_key_value.store(
+                  defs.auto_exp_key_value.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_use_mission_key.store(
+                  defs.auto_exp_use_mission_key.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_min_ev.store(defs.auto_exp_min_ev.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->auto_exp_max_ev.store(defs.auto_exp_max_ev.load(std::memory_order_relaxed),
+                                            std::memory_order_relaxed);
+              bridge->auto_exp_speed_up.store(
+                  defs.auto_exp_speed_up.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_speed_down.store(
+                  defs.auto_exp_speed_down.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_low_pct.store(defs.auto_exp_low_pct.load(std::memory_order_relaxed),
+                                             std::memory_order_relaxed);
+              bridge->auto_exp_high_pct.store(
+                  defs.auto_exp_high_pct.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_center_weight.store(
+                  defs.auto_exp_center_weight.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_sky_weight.store(
+                  defs.auto_exp_sky_weight.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_ggx_spec_reject.store(
+                  defs.auto_exp_ggx_spec_reject.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_highlight_rolloff.store(
+                  defs.auto_exp_highlight_rolloff.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->auto_exp_shoulder_start.store(
+                  defs.auto_exp_shoulder_start.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+            }
+          }
+          const bool ae_applied =
+              bridge->auto_exp_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const bool ae_tf5 =
+              bridge->auto_exp_using_tf5_path.load(std::memory_order_relaxed) != 0u;
+          const float ae_exp = bridge->auto_exp_cur_exposure.load(std::memory_order_relaxed);
+          const float ae_ev = bridge->auto_exp_cur_ev.load(std::memory_order_relaxed);
+          const float ae_tev = bridge->auto_exp_target_ev.load(std::memory_order_relaxed);
+          const float ae_lum = bridge->auto_exp_avg_luma.load(std::memory_order_relaxed);
+          const float ae_c105 = bridge->auto_exp_mission_c105.load(std::memory_order_relaxed);
+          if (!ae_en) {
+            ImGui::TextDisabled("Auto Exposure: Original (Vanilla)  |  Mission c105=%.3f", ae_c105);
+          } else if (ae_applied) {
+            ImGui::TextColored(
+                ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                "Auto Exposure: GGX Active (%s)  |  Exp=%.2fx  EV=%+.2f (Tgt %+.2f)  Lum=%.3f  c105=%.3f",
+                ae_tf5 ? "Native tf5" : "Linear HDR", ae_exp, ae_ev, ae_tev, ae_lum, ae_c105);
+          } else {
+            ImGui::TextDisabled("Auto Exposure: GGX Standby  |  Mission c105=%.3f", ae_c105);
+          }
+          ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Upgraded High-Res Bokeh DoF (Experimental)")) {
+          ImGui::PushID("exp_upgraded_dof");
+          const uint32_t cur_dof_mode = bridge->dof_mode.load(std::memory_order_relaxed);
+          bool exp_dof_en = (cur_dof_mode == 1u);
+          if (ImGui::Checkbox("Enable Upgraded Bokeh DoF", &exp_dof_en)) {
+            bridge->dof_mode.store(exp_dof_en ? 1u : 0u, std::memory_order_relaxed);
+            if (exp_dof_en) {
+              bridge->disable_dof.store(0u, std::memory_order_relaxed);
+            }
+          }
+          if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Replaces AC:FA's DoF with a separated Near/Far concentric disc bokeh pipeline\n"
+                "(8x8 tile dilation + flood-fill + full-res composite; overrides OG+ DoF).");
+          }
+          const bool dof_disabled =
+              bridge->disable_dof.load(std::memory_order_relaxed) != 0u;
+          if (exp_dof_en && dof_disabled) {
+            ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                               "Suppressed by Misc Effects -> Disable Depth of Field");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Re-enable DoF")) {
+              bridge->disable_dof.store(0u, std::memory_order_relaxed);
+            }
+          }
+          if (exp_dof_en) {
+            static const char* const kDofQualities[] = {
+                "Fast (25-tap Disc)",
+                "High (37-tap Disc + Fill)",
+                "Ultra (61-tap Disc + Fill)",
+            };
+            int dof_q = static_cast<int>(bridge->dof_quality.load(std::memory_order_relaxed));
+            dof_q = std::clamp(dof_q, 0, 2);
+            if (ImGui::Combo("Quality", &dof_q, kDofQualities, 3)) {
+              bridge->dof_quality.store(static_cast<uint32_t>(dof_q), std::memory_order_relaxed);
+            }
+            SliderFloatWithRevert("Intensity Scale", bridge->dof_intensity_scale,
+                                  defs.dof_intensity_scale.load(std::memory_order_relaxed), 0.00f,
+                                  2.50f, "%.2fx", 0,
+                                  "Overall multiplier on AC:FA's authored DoF blend (PS c35)");
+            SliderFloatWithRevert("Near Blur Scale", bridge->dof_near_scale,
+                                  defs.dof_near_scale.load(std::memory_order_relaxed), 0.00f, 2.50f,
+                                  "%.2fx", 0, "Foreground (near-field) DoF intensity multiplier");
+            SliderFloatWithRevert("Far Blur Scale", bridge->dof_far_scale,
+                                  defs.dof_far_scale.load(std::memory_order_relaxed), 0.00f, 2.50f,
+                                  "%.2fx", 0, "Background (far-field) DoF intensity multiplier");
+            SliderFloatWithRevert("Focus Distance Scale", bridge->dof_focus_dist_scale,
+                                  defs.dof_focus_dist_scale.load(std::memory_order_relaxed), 0.25f,
+                                  3.00f, "%.2fx", 0,
+                                  "Scales AC:FA's authored near/far focus planes (PS c31/c32)");
+            SliderFloatWithRevert("Focus Range Scale", bridge->dof_focus_range_scale,
+                                  defs.dof_focus_range_scale.load(std::memory_order_relaxed), 0.25f,
+                                  3.00f, "%.2fx", 0,
+                                  "Scales AC:FA's authored CoC transition softness (PS c34)");
+            SliderFloatWithRevert("Max Bokeh Radius", bridge->dof_max_radius_px,
+                                  defs.dof_max_radius_px.load(std::memory_order_relaxed), 4.0f,
+                                  32.0f, "%.1f px", 0,
+                                  "Max disc radius in 1080p-equivalent px (scales cleanly to 1440p/4K)");
+            SliderFloatWithRevert("Bokeh Highlight Boost", bridge->dof_bokeh_highlight,
+                                  defs.dof_bokeh_highlight.load(std::memory_order_relaxed), 0.00f,
+                                  2.50f, "%.2f", 0,
+                                  "HDR circular bokeh highlight emphasis (Karis-stabilized)");
+            if (ImGui::SmallButton("Reset DoF Sliders")) {
+              bridge->dof_quality.store(defs.dof_quality.load(std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+              bridge->dof_intensity_scale.store(
+                  defs.dof_intensity_scale.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->dof_near_scale.store(defs.dof_near_scale.load(std::memory_order_relaxed),
+                                           std::memory_order_relaxed);
+              bridge->dof_far_scale.store(defs.dof_far_scale.load(std::memory_order_relaxed),
+                                          std::memory_order_relaxed);
+              bridge->dof_focus_dist_scale.store(
+                  defs.dof_focus_dist_scale.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->dof_focus_range_scale.store(
+                  defs.dof_focus_range_scale.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->dof_max_radius_px.store(
+                  defs.dof_max_radius_px.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+              bridge->dof_bokeh_highlight.store(
+                  defs.dof_bokeh_highlight.load(std::memory_order_relaxed),
+                  std::memory_order_relaxed);
+            }
+          }
+          const bool dof_applied =
+              bridge->dof_applied_this_frame.load(std::memory_order_relaxed) != 0u;
+          const float dof_near_d =
+              bridge->dof_vanilla_near_dist.load(std::memory_order_relaxed);
+          const float dof_far_d =
+              bridge->dof_vanilla_far_dist.load(std::memory_order_relaxed);
+          const float dof_near_b =
+              bridge->dof_vanilla_near_blend.load(std::memory_order_relaxed);
+          const float dof_far_b =
+              bridge->dof_vanilla_far_blend.load(std::memory_order_relaxed);
+          if (!exp_dof_en) {
+            ImGui::TextDisabled("Upgraded DoF: Off  |  Game c31=%.1f c32=%.1f  Blend=(%.2f, %.2f)",
+                                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
+          } else if (dof_applied) {
+            ImGui::TextColored(
+                ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                "Upgraded DoF: Active  |  Focus=(%.1f, %.1f)  Game Blend=(%.2f, %.2f)",
+                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
+          } else {
+            ImGui::TextDisabled(
+                "Upgraded DoF: Standby (c35=0 or Off)  |  Focus=(%.1f, %.1f)  Blend=(%.2f, %.2f)",
+                dof_near_d, dof_far_d, dof_near_b, dof_far_b);
           }
           ImGui::PopID();
         }
@@ -7114,10 +7857,18 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.spec_f0_gain = 1.35f;
           e.glass_refl_boost = 0.88f;
           e.normal_intensity = 0.15f;
+          e.refl_mode = 3u;  // RTR ON
+          e.refl_intensity = 1.25f;
+          e.refl_fresnel_scale = 1.15f;
+          e.refl_roughness_bias = -0.10f;
+          e.refl_max_roughness = 0.65f;
+          e.refl_albedo_darken = 0.35f;
+          e.refl_tint_override = 0.0f;
+          e.refl_normal_flatten = 0.95f;
           changed = true;
         }
         ImGui::SetItemTooltip(
-            "Turns matte/non-glass panels (like B7 glass windows) into crisp SSR/RT reflective glass.");
+            "Turns matte/non-glass panels (like B7 glass windows) into crisp flat RT reflective glass.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Chrome / Mirror")) {
           e.enabled = 1u;
@@ -7127,6 +7878,14 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.metallic = 0.96f;
           e.spec_f0_gain = 1.40f;
           e.glass_refl_boost = 0.65f;
+          e.refl_mode = 3u;  // RTR ON
+          e.refl_intensity = 1.45f;
+          e.refl_fresnel_scale = 1.20f;
+          e.refl_roughness_bias = -0.12f;
+          e.refl_max_roughness = 0.50f;
+          e.refl_albedo_darken = 0.92f;
+          e.refl_tint_override = 0.95f;
+          e.refl_normal_flatten = 0.90f;
           changed = true;
         }
         ImGui::SameLine();
@@ -7138,6 +7897,14 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.metallic = 0.78f;
           e.spec_f0_gain = 1.15f;
           e.glass_refl_boost = 0.15f;
+          e.refl_mode = 0u;  // Inherit Global
+          e.refl_intensity = 1.00f;
+          e.refl_fresnel_scale = 1.00f;
+          e.refl_roughness_bias = 0.00f;
+          e.refl_max_roughness = 0.55f;
+          e.refl_albedo_darken = 0.50f;
+          e.refl_tint_override = -1.0f;
+          e.refl_normal_flatten = 0.45f;
           changed = true;
         }
         if (ImGui::SmallButton("Glossy Armor")) {
@@ -7148,6 +7915,14 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.metallic = 0.55f;
           e.spec_f0_gain = 1.10f;
           e.glass_refl_boost = 0.12f;
+          e.refl_mode = 0u;  // Inherit Global
+          e.refl_intensity = 1.00f;
+          e.refl_fresnel_scale = 1.00f;
+          e.refl_roughness_bias = 0.00f;
+          e.refl_max_roughness = 0.50f;
+          e.refl_albedo_darken = 0.45f;
+          e.refl_tint_override = -1.0f;
+          e.refl_normal_flatten = 0.50f;
           changed = true;
         }
         ImGui::SameLine();
@@ -7158,6 +7933,7 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.rough_bias = 0.20f;
           e.spec_f0_gain = 0.65f;
           e.glass_refl_boost = 0.0f;
+          e.refl_mode = 1u;  // Reflection OFF
           changed = true;
         }
         ImGui::SameLine();
@@ -7179,8 +7955,165 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           e.tf0_base_hash = keep_h;
         }
 
-        // ==================== SPECULAR / GLOSS / METALLIC / GLASS ====================
-        if (ImGui::CollapsingHeader("Specular, Metallic & Glass Reflections (Live)",
+        // ==================== PER-MATERIAL REFLECTION CONFIGURATION ====================
+        if (ImGui::CollapsingHeader("Reflection Configuration (Live)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          const uint32_t global_refl =
+              bridge->refl_backend_mode.load(std::memory_order_relaxed);
+          const bool dxr_ok = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+          // Effective mode for this material: 1=OFF, 2=SSR, 3=RTR
+          const uint32_t eff_mode =
+              (e.refl_mode != 0u) ? static_cast<uint32_t>(e.refl_mode) : (global_refl + 1u);
+
+          auto mode_btn = [&](const char* label, uint8_t target_mode, const ImVec4& act_col,
+                              const char* tip) {
+            const bool is_explicit = (e.refl_mode == target_mode);
+            const bool is_effective = (eff_mode == static_cast<uint32_t>(target_mode));
+            if (is_explicit) {
+              ImGui::PushStyleColor(ImGuiCol_Button, act_col);
+              ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                    ImVec4(std::min(1.0f, act_col.x * 1.15f),
+                                           std::min(1.0f, act_col.y * 1.15f),
+                                           std::min(1.0f, act_col.z * 1.15f), 1.0f));
+            } else if (is_effective) {
+              ImGui::PushStyleColor(
+                  ImGuiCol_Button,
+                  ImVec4(act_col.x * 0.42f, act_col.y * 0.42f, act_col.z * 0.42f, 0.90f));
+              ImGui::PushStyleColor(
+                  ImGuiCol_ButtonHovered,
+                  ImVec4(act_col.x * 0.65f, act_col.y * 0.65f, act_col.z * 0.65f, 1.0f));
+            }
+            if (ImGui::Button(label)) {
+              const uint8_t prev = e.refl_mode;
+              e.refl_mode = target_mode;
+              if ((target_mode == 2u || target_mode == 3u) && prev <= 1u &&
+                  e.refl_max_roughness <= 0.001f && e.glass_refl_boost < 0.05f) {
+                // Raise per-material roughness cutoff from Global (often 0.15) so turning SSR/RTR
+                // ON for a surface immediately reveals reflections while staying slider-tunable.
+                e.refl_max_roughness = 0.65f;
+              }
+              changed = true;
+            }
+            if (is_explicit || is_effective) {
+              ImGui::PopStyleColor(2);
+            }
+            if (tip) ImGui::SetItemTooltip("%s", tip);
+          };
+
+          mode_btn("Reflection OFF", 1u, ImVec4(0.68f, 0.22f, 0.22f, 1.0f),
+                   "Disable all reflections (both SSR & RTR) for this surface.");
+          ImGui::SameLine();
+          mode_btn("SSR ON", 2u, ImVec4(0.14f, 0.52f, 0.68f, 1.0f),
+                   "Screen-Space Reflections ONLY for this surface (can mix with RTR on other surfaces).");
+          ImGui::SameLine();
+          mode_btn("RTR ON", 3u, ImVec4(0.16f, 0.62f, 0.34f, 1.0f),
+                   "DXR 1.1 Ray-Traced Reflections ONLY for this surface (360 EnvOct + GI; falls back to SSR if DXR unavailable).");
+          if (e.refl_mode != 0u) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Global")) {
+              e.refl_mode = 0u;
+              changed = true;
+            }
+            ImGui::SetItemTooltip("Revert this surface to inherit the global F6 Reflection Backend.");
+          }
+
+          const char* mode_desc = (e.refl_mode == 0u)
+                                      ? (global_refl == 2u
+                                             ? "Inheriting Global (DXR RTR)"
+                                             : (global_refl == 1u ? "Inheriting Global (SSR)"
+                                                                  : "Inheriting Global (OFF)"))
+                                      : (e.refl_mode == 1u
+                                             ? "Per-Material: Reflection OFF"
+                                             : (e.refl_mode == 2u
+                                                    ? "Per-Material: Screen-Space (SSR Only)"
+                                                    : (dxr_ok
+                                                           ? "Per-Material: DXR Ray-Traced (RTR Only)"
+                                                           : "Per-Material: RTR (DXR unavailable -> SSR fallback)")));
+          ImGui::TextDisabled("%s", mode_desc);
+
+          if (eff_mode != 1u) {
+            changed |= ImGui::SliderFloat("Reflection Intensity", &e.refl_intensity, 0.00f, 2.50f,
+                                          "%.2fx");
+            ImGui::SetItemTooltip("Per-material reflection brightness / blend weight multiplier.");
+            changed |= ImGui::SliderFloat("Glass / Mirror Floor", &e.glass_refl_boost, 0.00f, 1.00f,
+                                          "%.2f");
+            ImGui::SetItemTooltip(
+                "Boosts head-on (0 deg) reflectivity via G-Buffer o3.b so glass & mirrors reflect "
+                "strongly even when viewed straight-on.");
+            changed |= ImGui::SliderFloat("Reflection Blur / Gloss", &e.refl_roughness_bias, -0.50f,
+                                          0.50f, "%+.2f");
+            ImGui::SetItemTooltip(
+                "Reflection-only roughness offset (- = sharper mirror, + = frosted/blurry) "
+                "without altering direct sun specular.");
+            changed |= ImGui::SliderFloat("Fresnel Strength", &e.refl_fresnel_scale, 0.00f, 3.00f,
+                                          "%.2fx");
+            ImGui::SetItemTooltip("Scales Schlick Fresnel grazing-angle reflectivity for this surface.");
+            changed |= ImGui::SliderFloat("Mirror Base Darkening", &e.refl_albedo_darken, 0.00f,
+                                          1.00f, "%.2f");
+            ImGui::SetItemTooltip(
+                "Energy conservation: 0.00 = pure additive glass sheen, 0.45 = balanced PBR, "
+                "1.00 = pure chrome/mirror replacing underlying diffuse color.");
+            changed |= ImGui::SliderFloat("Normal Flatness (Plane Lock)", &e.refl_normal_flatten,
+                                          0.00f, 1.00f, "%.2f");
+            ImGui::SetItemTooltip(
+                "0.00 = full bumped normals (wavy hammered metal), 0.55 = default stabilized, "
+                "1.00 = razor-flat architectural glass/mirror plane.");
+
+            bool use_tint_ov = (e.refl_tint_override >= 0.0f);
+            if (ImGui::Checkbox("Override Reflection Tint", &use_tint_ov)) {
+              e.refl_tint_override = use_tint_ov ? 0.0f : -1.0f;
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Default auto-derives reflection tint from Metallic/F0. Enable to force clean white "
+                "dielectric glass (0.0) or colored metallic reflection (1.0).");
+            if (use_tint_ov) {
+              changed |= ImGui::SliderFloat("Albedo Tint Blend", &e.refl_tint_override, 0.00f,
+                                            1.00f, "%.2f");
+            }
+
+            if (ImGui::TreeNode("Range, Cutoff & Ray Controls")) {
+              changed |= ImGui::SliderFloat(
+                  "Max Roughness Cutoff", &e.refl_max_roughness, 0.00f, 1.00f,
+                  (e.refl_max_roughness <= 0.001f) ? "Global" : "%.2f");
+              ImGui::SetItemTooltip(
+                  "0 = use Global F6 Max Roughness. Raise to let a rougher surface reflect without "
+                  "tracing matte walls elsewhere.");
+              changed |= ImGui::SliderFloat(
+                  "Max Ray Distance (m)", &e.refl_max_dist, 0.0f, 5000.0f,
+                  (e.refl_max_dist <= 1.0f) ? "Global" : "%.0f m");
+              ImGui::SetItemTooltip("0 = use Global F6 Max Distance. Shorter distances are faster & cleaner on floors.");
+              changed |= ImGui::SliderFloat(
+                  "HDR Firefly Cap", &e.refl_max_brightness, 0.00f, 12.00f,
+                  (e.refl_max_brightness <= 0.001f) ? "Global" : "%.2f");
+              ImGui::SetItemTooltip("0 = use Global F6 HDR Firefly Cap. Per-material specular peak knee.");
+              if (eff_mode == 2u) {
+                changed |= ImGui::SliderFloat(
+                    "SSR Slab Thickness (m)", &e.refl_ssr_thickness, 0.00f, 3.00f,
+                    (e.refl_ssr_thickness <= 0.001f) ? "Global" : "%.2f m");
+                ImGui::SetItemTooltip("0 = use Global F6 SSR Thickness. Controls screen-space hit depth tolerance.");
+              }
+              if (ImGui::SmallButton("Reset Reflection Sliders")) {
+                e.refl_intensity = 1.0f;
+                e.refl_fresnel_scale = 1.0f;
+                e.refl_roughness_bias = 0.0f;
+                e.refl_max_roughness = 0.0f;
+                e.refl_max_dist = 0.0f;
+                e.refl_max_brightness = 0.0f;
+                e.refl_albedo_darken = 0.45f;
+                e.refl_tint_override = -1.0f;
+                e.refl_normal_flatten = 0.55f;
+                e.refl_ssr_thickness = 0.0f;
+                e.glass_refl_boost = 0.0f;
+                changed = true;
+              }
+              ImGui::TreePop();
+            }
+          }
+        }
+
+        // ==================== SPECULAR / GLOSS / METALLIC ====================
+        if (ImGui::CollapsingHeader("Specular, Roughness & Metallic (Live)",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
           changed |= ImGui::SliderFloat("Roughness Scale", &e.rough_scale, 0.05f, 2.50f, "%.2f");
           ImGui::SetItemTooltip("Lower = glossier / sharper reflections; Higher = rougher / matte.");
@@ -7201,11 +8134,6 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           }
 
           changed |= ImGui::SliderFloat("Specular F0 Gain", &e.spec_f0_gain, 0.05f, 3.00f, "%.2f");
-          changed |= ImGui::SliderFloat("Glass / Mirror Reflection Boost", &e.glass_refl_boost,
-                                        0.00f, 1.00f, "%.2f");
-          ImGui::SetItemTooltip(
-              "Writes directly to Material G-Buffer o3.b to give non-glass surfaces strong Fresnel "
-              "RT/SSR reflections.");
 
           bool bypass_spec =
               (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagBypassSynthSpec) != 0u;
@@ -7347,11 +8275,17 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
             const bool is_sel =
                 has_selection_ && active_.entry.tf0_base_hash == m.entry.tf0_base_hash &&
                 active_.entry.ps_hash_filter == m.entry.ps_hash_filter;
-            char row_lbl[160];
-            std::snprintf(row_lbl, sizeof(row_lbl), "%s [0x%08llX] (r=%.2f g=%.2f n=%.2f)##mat%zu",
-                          m.label.c_str(),
+            const char* rm_tag = (m.entry.refl_mode == 1u)
+                                     ? "OFF"
+                                     : (m.entry.refl_mode == 2u
+                                            ? "SSR"
+                                            : (m.entry.refl_mode == 3u ? "RTR" : "GLB"));
+            char row_lbl[192];
+            std::snprintf(row_lbl, sizeof(row_lbl),
+                          "%s [%s] [0x%08llX] (r=%.2f g=%.2f i=%.2f)##mat%zu", m.label.c_str(),
+                          rm_tag,
                           static_cast<unsigned long long>(m.entry.tf0_base_hash & 0xFFFFFFFFull),
-                          m.entry.rough_scale, m.entry.glass_refl_boost, m.entry.normal_intensity,
+                          m.entry.rough_scale, m.entry.glass_refl_boost, m.entry.refl_intensity,
                           i);
             if (ImGui::Selectable(row_lbl, is_sel)) {
               active_ = m;

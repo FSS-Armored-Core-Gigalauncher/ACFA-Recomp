@@ -1588,37 +1588,11 @@ int2 GetClipOrigin(uint clip) {
 
   float3 seedRad = GiSanitizeRgb(sun_color_rgb.rgb * ground_tint_rgb.rgb * (0.65 * seed_strength), 3.0);
   uint lvl = GiCascadeLevel(dist);
-  uint rQ = (uint)round(seedRad.r * kGiFixedScale);
-  uint gQ = (uint)round(seedRad.g * kGiFixedScale);
-  uint bQ = (uint)round(seedRad.b * kGiFixedScale);
-  uint packedMeta = GiPackMeta(sunDir, frame_index);
-
   [unroll]
   for (uint o = 0u; o < 2u; ++o) {
     uint targetLvl = min(lvl + o, 3u);
     if (o == 0u || lvl < 3u) {
-      float cellSize = GiCellSize(targetLvl);
-      int3 cell = int3(floor(pHit / cellSize));
-      uint primary = 0u;
-      uint checksum = 0u;
-      GiHashKey(cell, targetLvl, primary, checksum);
-
-      uint baseOff = primary * kGiHashStrideBytes;
-      uint existing = 0u;
-      g_HashBuf.InterlockedCompareExchange(baseOff + 0u, 0u, checksum, existing);
-      if (existing == 0u || existing == checksum) {
-        g_HashBuf.InterlockedAdd(baseOff + 4u, rQ);
-        g_HashBuf.InterlockedAdd(baseOff + 8u, gQ);
-        g_HashBuf.InterlockedAdd(baseOff + 12u, bQ);
-        g_HashBuf.InterlockedAdd(baseOff + 16u, 1u);
-        if (existing == 0u) {
-          g_HashBuf.Store(baseOff + 28u, packedMeta);
-        } else {
-          uint oldMeta = g_HashBuf.Load(baseOff + 28u);
-          uint refreshedMeta = (oldMeta & 0xFFFFu) | ((frame_index & 0xFFFFu) << 16u);
-          g_HashBuf.Store(baseOff + 28u, refreshedMeta);
-        }
-      }
+      GiHashInsertFace(g_HashBuf, pHit, targetLvl, seedRad, sunDir, 1u, frame_index);
     }
   }
     }

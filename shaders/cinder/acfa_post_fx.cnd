@@ -106,12 +106,97 @@ cbuffer AcfaBloomConstants layout(cbuffer16) {
     tint_scale : f32x4;
 }
 
+cbuffer AcfaAutoExpConstants layout(cbuffer16) {
+    src_size        : u32x2;
+    dst_size        : u32x2;
+    gbuf_size       : u32x2;
+    flags           : u32;
+    pad0            : u32;
+    min_log_lum     : f32;
+    inv_log_range   : f32;
+    log_range       : f32;
+    low_percent     : f32;
+    high_percent    : f32;
+    key_value       : f32;
+    ev_comp         : f32;
+    min_ev          : f32;
+    max_ev          : f32;
+    dt_sec          : f32;
+    speed_up        : f32;
+    speed_down      : f32;
+    center_weight   : f32;
+    sky_weight      : f32;
+    ggx_spec_reject : f32;
+    mission_c105    : f32;
+    shoulder_start  : f32;
+    pad1            : f32;
+    pad2            : f32;
+    pad3            : f32;
+}
+
+cbuffer AcfaDofConstants layout(cbuffer16) {
+    full_size  : u32x2;
+    half_size  : u32x2;
+    tile_size  : u32x2;
+    flags      : u32;
+    quality    : u32;
+    c29        : f32x4;
+    dof_planes : f32x4;
+    dof_blend  : f32x4;
+    inv_sizes  : f32x4;
+}
+
+cbuffer AcfaOgBloomConstants layout(cbuffer16) {
+    src_size        : u32x2;
+    dst_size        : u32x2;
+    inv_src_size    : f32x2;
+    inv_dst_size    : f32x2;
+    c112_thresh     : f32;
+    c113_offset     : f32;
+    c105_key        : f32;
+    c114_white      : f32;
+    karis_strength  : f32;
+    intensity_scale : f32;
+    flags           : u32;
+    pad0            : u32;
+}
+
+cbuffer AcfaOgDofConstants layout(cbuffer16) {
+    full_size     : u32x2;
+    dst_size      : u32x2;
+    inv_full_size : f32x2;
+    inv_dst_size  : f32x2;
+    c29           : f32x4;
+    dof_planes    : f32x4;
+    dof_params    : f32x4;
+    flags         : u32;
+    quality       : u32;
+    pad0          : u32;
+    pad1          : u32;
+}
+
 resources {
-    import g_Input     : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
-    import g_Output    : Tex2D<RGBA16F, Color<SRGB>>      state(UAV, restore: SRV, allow_uav);
-    import g_BloomSrc0 : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
-    import g_BloomSrc1 : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
-    import g_BloomOut  : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_Input          : Tex2D<RGBA16F, Color<SRGB>>      state(SRV, restore: SRV);
+    import g_Output         : Tex2D<RGBA16F, Color<SRGB>>      state(UAV, restore: SRV, allow_uav);
+    import g_BloomSrc0      : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_BloomSrc1      : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_BloomOut       : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_AeGbufMat      : Tex2D<RGBA8,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AeGbufAlbedo   : Tex2D<RGBA8,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AeLinearZ      : Tex2D<R32F,    Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_AeStateSrv     : Tex2D<RGBA32F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AeHistUav      : Tex2D<R32U,    Color<LinearHDR>> state(UAV, restore: UAV, allow_uav);
+    import g_AeStateUav     : Tex2D<RGBA32F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_AeTf5Out       : Tex2D<R16F,    Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_DofDepth       : Tex2D<R32F,    Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_DofHalfFarSrv  : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DofHalfNearSrv : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DofTileSrv     : Tex2D<RG16F,   Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DofCocSrv      : Tex2D<R16F,    Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DofHalfFarUav  : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_DofHalfNearUav : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_DofCocUav      : Tex2D<R16F,    Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_DofTileUav     : Tex2D<RG16F,   Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
 }
 
 // ============================================================================
@@ -493,7 +578,7 @@ pass BloomPrefilter : compute(8, 8, 1) {
     bytecode_file("acfa_bloom_prefilter_cs.h");
 
     preamble_hlsl {
-float3 SamplePrefilterTap(float2 uv, bool swapRb, float maxPeak) {
+float3 SamplePrefilterTap(float2 uv, bool swapRb, float maxPeak, float expScale) {
   float3 c = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb);
   if (swapRb) {
     c = c.bgr;
@@ -504,7 +589,7 @@ float3 SamplePrefilterTap(float2 uv, bool swapRb, float maxPeak) {
     float comp = maxPeak + (peak - maxPeak) / (1.0 + (peak - maxPeak) * 0.25);
     c *= (comp / peak);
   }
-  float br = max(c.r, max(c.g, c.b));
+  float br = max(c.r, max(c.g, c.b)) * expScale;
   float k = max(threshold * knee, 1e-4);
   float soft = clamp(br - threshold + k, 0.0, 2.0 * k);
   soft = (soft * soft) / (4.0 * k + 1e-5);
@@ -525,22 +610,23 @@ float3 SamplePrefilterTap(float2 uv, bool swapRb, float maxPeak) {
   const float dy = inv_src.y;
   const bool swapRb = (flags & 1u) != 0u;
   const bool useKaris = (flags & 2u) != 0u;
+  const float expScale = ((flags & 4u) != 0u) ? clamp(tint_scale.x, 0.10, 8.0) : 1.0;
   const float maxPeak = max(tint_scale.w, 4.0);
 
   // CoD:AW / Jimenez 13-tap overlapping filter kernel
-  float3 a = SamplePrefilterTap(uv + float2(-2.0 * dx, -2.0 * dy), swapRb, maxPeak);
-  float3 b = SamplePrefilterTap(uv + float2( 0.0,      -2.0 * dy), swapRb, maxPeak);
-  float3 c = SamplePrefilterTap(uv + float2( 2.0 * dx, -2.0 * dy), swapRb, maxPeak);
-  float3 d = SamplePrefilterTap(uv + float2(-2.0 * dx,  0.0     ), swapRb, maxPeak);
-  float3 e = SamplePrefilterTap(uv,                                swapRb, maxPeak);
-  float3 f = SamplePrefilterTap(uv + float2( 2.0 * dx,  0.0     ), swapRb, maxPeak);
-  float3 g = SamplePrefilterTap(uv + float2(-2.0 * dx,  2.0 * dy), swapRb, maxPeak);
-  float3 h = SamplePrefilterTap(uv + float2( 0.0,       2.0 * dy), swapRb, maxPeak);
-  float3 i = SamplePrefilterTap(uv + float2( 2.0 * dx,  2.0 * dy), swapRb, maxPeak);
-  float3 j = SamplePrefilterTap(uv + float2(-1.0 * dx, -1.0 * dy), swapRb, maxPeak);
-  float3 k = SamplePrefilterTap(uv + float2( 1.0 * dx, -1.0 * dy), swapRb, maxPeak);
-  float3 l = SamplePrefilterTap(uv + float2(-1.0 * dx,  1.0 * dy), swapRb, maxPeak);
-  float3 m = SamplePrefilterTap(uv + float2( 1.0 * dx,  1.0 * dy), swapRb, maxPeak);
+  float3 a = SamplePrefilterTap(uv + float2(-2.0 * dx, -2.0 * dy), swapRb, maxPeak, expScale);
+  float3 b = SamplePrefilterTap(uv + float2( 0.0,      -2.0 * dy), swapRb, maxPeak, expScale);
+  float3 c = SamplePrefilterTap(uv + float2( 2.0 * dx, -2.0 * dy), swapRb, maxPeak, expScale);
+  float3 d = SamplePrefilterTap(uv + float2(-2.0 * dx,  0.0     ), swapRb, maxPeak, expScale);
+  float3 e = SamplePrefilterTap(uv,                                swapRb, maxPeak, expScale);
+  float3 f = SamplePrefilterTap(uv + float2( 2.0 * dx,  0.0     ), swapRb, maxPeak, expScale);
+  float3 g = SamplePrefilterTap(uv + float2(-2.0 * dx,  2.0 * dy), swapRb, maxPeak, expScale);
+  float3 h = SamplePrefilterTap(uv + float2( 0.0,       2.0 * dy), swapRb, maxPeak, expScale);
+  float3 i = SamplePrefilterTap(uv + float2( 2.0 * dx,  2.0 * dy), swapRb, maxPeak, expScale);
+  float3 j = SamplePrefilterTap(uv + float2(-1.0 * dx, -1.0 * dy), swapRb, maxPeak, expScale);
+  float3 k = SamplePrefilterTap(uv + float2( 1.0 * dx, -1.0 * dy), swapRb, maxPeak, expScale);
+  float3 l = SamplePrefilterTap(uv + float2(-1.0 * dx,  1.0 * dy), swapRb, maxPeak, expScale);
+  float3 m = SamplePrefilterTap(uv + float2( 1.0 * dx,  1.0 * dy), swapRb, maxPeak, expScale);
 
   float3 g0 = (j + k + l + m) * 0.25;
   float3 g1 = (a + b + d + e) * 0.25;
@@ -711,11 +797,1006 @@ pass BloomCompositeInPlace : compute(8, 8, 1) {
     }
 }
 
+// ============================================================================
+// Pass 10: GGX-Compliant 256-Bin Log2 Luminance Histogram (2x2 Strided)
+//   t0 = 0x10CA8000 Linear HDR, t1 = gbuf_mat, t2 = gbuf_albedo, t3 = LinearZ
+//   u0 = 256x1 R32_UINT histogram buffer (fixed-point weight * 64)
+//   Rejects GGX specular glints (roughness + spec/albedo ratio) & sky pumping!
+// ============================================================================
+pass AutoExpHistogram : compute(16, 16, 1) {
+    cbuf(AcfaAutoExpConstants);
+    reads(g_BloomSrc0, g_AeGbufMat, g_AeGbufAlbedo, g_AeLinearZ);
+    writes(g_AeHistUav);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 32), 1);
+    ipc_slot("acfa_auto_exp_hist_cs");
+    bytecode_sym("kAcfaAutoExpHistCS");
+    bytecode_file("acfa_auto_exp_hist_cs.h");
+
+    preamble_hlsl {
+groupshared uint gs_aeHist[256];
+    }
+
+    raw_hlsl {
+  const uint flatIdx = group_thread_id.y * 16u + group_thread_id.x;
+  gs_aeHist[flatIdx] = 0u;
+  GroupMemoryBarrierWithGroupSync();
+
+  const uint2 px = dispatch_id.xy * 2u;
+  if (px.x < src_size.x && px.y < src_size.y) {
+    const bool swapRb = (flags & 1u) != 0u;
+    const bool hasGbuf = (flags & 2u) != 0u;
+    const bool hasLinZ = (flags & 4u) != 0u;
+    const bool scale2x = (flags & 64u) != 0u;
+
+    float3 col = SafeHdr(g_BloomSrc0.Load(int3(int2(px), 0)).rgb);
+    if (swapRb) {
+      col = col.bgr;
+    }
+    if (scale2x) {
+      col *= 2.0;
+    }
+
+    const float luma = Luma709(col);
+    if (luma > 1e-4) {
+      const float2 uv = (float2(px) + 0.5) / float2(max(src_size, uint2(1u, 1u)));
+      // Center-weighted camera metering (Gaussian radial falloff)
+      const float2 centered = uv * 2.0 - 1.0;
+      const float r2 = dot(centered, centered);
+      float w = lerp(1.0, exp(-r2 * 1.85), saturate(center_weight));
+
+      bool isSky = false;
+      const uint2 gpx = min(uint2(uv * float2(max(gbuf_size, uint2(1u, 1u)))),
+                            max(gbuf_size, uint2(1u, 1u)) - uint2(1u, 1u));
+      if (hasLinZ) {
+        const float linZ = g_AeLinearZ.Load(int3(int2(gpx), 0)).r;
+        isSky = (linZ >= 55000.0);
+        if (isSky) {
+          w *= saturate(sky_weight);
+        }
+      }
+
+      if (hasGbuf && !isSky) {
+        // GGX Specular Glint Rejection: down-weight glossy/metallic specular spikes
+        // where scene radiance greatly exceeds diffuse surface albedo.
+        const float4 mat = g_AeGbufMat.Load(int3(int2(gpx), 0));
+        const float4 alb = g_AeGbufAlbedo.Load(int3(int2(gpx), 0));
+        if (alb.a > 0.05) {
+          const float roughness = saturate(mat.r);
+          const float albLuma = max(Luma709(SafeHdr(alb.rgb)), 0.06);
+          const float specRatio = luma / (albLuma * 3.0);
+          const float glossMask = 1.0 - smoothstep(0.12, 0.45, roughness);
+          const float glint = saturate(max(smoothstep(1.0, 4.0, specRatio),
+                                           glossMask * smoothstep(0.65, 2.5, specRatio)));
+          w *= lerp(1.0, 1.0 - saturate(ggx_spec_reject), glint);
+        }
+      }
+
+      const uint wFixed = (uint)clamp(round(w * 64.0), 0.0, 64.0);
+      if (wFixed > 0u) {
+        const float logLum = log2(max(luma, 1e-5));
+        const float t = saturate((logLum - min_log_lum) * inv_log_range);
+        const uint bin = min(255u, (uint)(t * 255.0 + 0.5));
+        InterlockedAdd(gs_aeHist[bin], wFixed);
+      }
+    }
+  }
+
+  GroupMemoryBarrierWithGroupSync();
+  const uint binCount = gs_aeHist[flatIdx];
+  if (binCount > 0u) {
+    InterlockedAdd(g_AeHistUav[uint2(flatIdx, 0u)], binCount);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 11: GGX Trimmed-Percentile Histogram Reduction + Wall-Clock EV100 Adapt
+//   u0 = 256x1 R32_UINT histogram (read + cleared in-place), u1 = 1x1 RGBA32F state
+//   State: x = cur_exposure, y = cur_ev, z = target_ev, w = avg_luma
+// ============================================================================
+pass AutoExpAdapt : compute(256, 1, 1) {
+    cbuf(AcfaAutoExpConstants);
+    writes(g_AeHistUav, g_AeStateUav);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_auto_exp_adapt_cs");
+    bytecode_sym("kAcfaAutoExpAdaptCS");
+    bytecode_file("acfa_auto_exp_adapt_cs.h");
+
+    preamble_hlsl {
+groupshared uint gs_aeBins[256];
+    }
+
+    raw_hlsl {
+  const uint tid = group_thread_id.x;
+  const uint binVal = g_AeHistUav[uint2(tid, 0u)];
+  gs_aeBins[tid] = binVal;
+  // Clear histogram bin immediately for next frame (0 extra ClearUAV dispatches).
+  g_AeHistUav[uint2(tid, 0u)] = 0u;
+  GroupMemoryBarrierWithGroupSync();
+
+  if (tid == 0u) {
+    float totalW = 0.0;
+    [loop]
+    for (uint i = 0u; i < 256u; ++i) {
+      totalW += (float)gs_aeBins[i];
+    }
+
+    float4 prevState = g_AeStateUav[uint2(0u, 0u)];
+    const bool doReset = ((flags & 8u) != 0u) || !all(isfinite(prevState)) || prevState.x <= 1e-4;
+    if (doReset) {
+      prevState = float4(1.0, 0.0, 0.0, max(key_value, 0.05));
+    }
+
+    // Hold adaptation during loading screens / fade-to-black (< 64 weighted samples).
+    if (totalW < 64.0) {
+      g_AeStateUav[uint2(0u, 0u)] = prevState;
+      return;
+    }
+
+    const float loPct = clamp(low_percent, 0.0, 0.85);
+    const float hiPct = clamp(high_percent, loPct + 0.05, 0.99);
+    const float loCut = totalW * loPct;
+    const float hiCut = totalW * hiPct;
+
+    float accum = 0.0;
+    float sumLog = 0.0;
+    float sumW = 0.0;
+    [loop]
+    for (uint j = 0u; j < 256u; ++j) {
+      const float c = (float)gs_aeBins[j];
+      if (c <= 0.0) {
+        continue;
+      }
+      const float nextAccum = accum + c;
+      const float lo = max(accum, loCut);
+      const float hi = min(nextAccum, hiCut);
+      if (hi > lo) {
+        const float take = hi - lo;
+        const float binLog = min_log_lum + (((float)j + 0.5) * (1.0 / 256.0)) * log_range;
+        sumLog += binLog * take;
+        sumW += take;
+      }
+      accum = nextAccum;
+    }
+
+    const float avgLog = (sumW > 1e-3) ? (sumLog / sumW) : log2(max(key_value, 0.05));
+    const float avgLum = clamp(exp2(avgLog), 1e-4, 64.0);
+    const float rawExp = (max(key_value, 0.01) / avgLum) * exp2(ev_comp);
+    const float targetEv = clamp(log2(max(rawExp, 1e-4)), min_ev, max_ev);
+
+    float curEv = prevState.y;
+    const float deltaEv = targetEv - curEv;
+    if (doReset || abs(deltaEv) > 5.0) {
+      curEv = targetEv;
+    } else {
+      // Brightening (targetEv < curEv): fast pupil constriction (speed_up).
+      // Darkening   (targetEv > curEv): smooth dark adaptation (speed_down).
+      const float rate = (deltaEv < 0.0) ? max(speed_up, 0.05) : max(speed_down, 0.05);
+      const float alpha = 1.0 - exp(-clamp(dt_sec, 0.0005, 0.25) * rate);
+      curEv = lerp(curEv, targetEv, saturate(alpha));
+    }
+
+    const float curExp = clamp(exp2(curEv), exp2(min_ev), exp2(max_ev));
+    g_AeStateUav[uint2(0u, 0u)] = float4(curExp, curEv, targetEv, avgLum);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 12: Write GGX-Adapted Luminance into AC:FA's Native tf5 (Final2/Final3)
+//   t0 = 1x1 RGBA32F state, u0 = 16x16 R16F tf5 (or staging copy)
+//   Sets tf5 = (mission_c105 / cur_exposure) - 0.001 so Final2's Reinhard Extended
+//   computes exact L_scaled = (2.0 * Y_scene) * cur_exposure with 0 double-exposure!
+// ============================================================================
+pass AutoExpWriteTf5 : compute(8, 8, 1) {
+    cbuf(AcfaAutoExpConstants);
+    reads(g_AeStateSrv);
+    writes(g_AeTf5Out);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_auto_exp_write_tf5_cs");
+    bytecode_sym("kAcfaAutoExpWriteTf5CS");
+    bytecode_file("acfa_auto_exp_write_tf5_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+  const float tf5Val = clamp((max(mission_c105, 0.01) / curExp) - 0.001, 0.002, 64.0);
+  g_AeTf5Out[dispatch_id.xy] = tf5Val;
+    }
+}
+
+// ============================================================================
+// Pass 13: Apply GGX Auto Exposure + Hue-Preserving Highlight Shoulder (Fallback)
+//   For Final1 (non-tf5) maps when in-place UAV load is unavailable.
+//   t0 = 1x1 RGBA32F state, t1 = full-res scene, u0 = full-res staging
+// ============================================================================
+pass AutoExpApply : compute(8, 8, 1) {
+    cbuf(AcfaAutoExpConstants);
+    reads(g_AeStateSrv, g_BloomSrc1);
+    writes(g_BloomOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_auto_exp_apply_cs");
+    bytecode_sym("kAcfaAutoExpApplyCS");
+    bytecode_file("acfa_auto_exp_apply_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const bool swapRb = (flags & 1u) != 0u;
+  const bool doShoulder = (flags & 32u) != 0u;
+  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+
+  float4 src = g_BloomSrc1.Load(int3(px, 0));
+  float3 col = SafeHdr(src.rgb);
+  if (swapRb) col = col.bgr;
+  col *= curExp;
+  if (doShoulder) {
+    const float kneeStart = clamp(shoulder_start, 0.50, 1.50);
+    const float luma = Luma709(col);
+    if (luma > kneeStart) {
+      const float headroom = max(1.0 - kneeStart, 0.15);
+      const float excess = luma - kneeStart;
+      const float compressed = kneeStart + (headroom * excess) / (headroom + excess);
+      col *= (compressed / max(luma, 1e-5));
+    }
+  }
+  if (swapRb) col = col.bgr;
+  g_BloomOut[px] = float4(SafeHdr(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 14: Apply GGX Auto Exposure + Highlight Shoulder In-Place (Typed UAV RMW)
+//   For Final1 (non-tf5) maps: zero-copy in-place UAV RMW on 0x10CA8000.
+//   t0 = 1x1 RGBA32F state, u0 = 0x10CA8000 (RMW)
+// ============================================================================
+pass AutoExpApplyInPlace : compute(8, 8, 1) {
+    cbuf(AcfaAutoExpConstants);
+    reads(g_AeStateSrv);
+    writes(g_BloomOut);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_auto_exp_apply_inplace_cs");
+    bytecode_sym("kAcfaAutoExpApplyInPlaceCS");
+    bytecode_file("acfa_auto_exp_apply_inplace_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const bool swapRb = (flags & 1u) != 0u;
+  const bool doShoulder = (flags & 32u) != 0u;
+  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+
+  float4 src = g_BloomOut[px];
+  float3 col = SafeHdr(src.rgb);
+  if (swapRb) col = col.bgr;
+  col *= curExp;
+  if (doShoulder) {
+    const float kneeStart = clamp(shoulder_start, 0.50, 1.50);
+    const float luma = Luma709(col);
+    if (luma > kneeStart) {
+      const float headroom = max(1.0 - kneeStart, 0.15);
+      const float excess = luma - kneeStart;
+      const float compressed = kneeStart + (headroom * excess) / (headroom + excess);
+      col *= (compressed / max(luma, 1e-5));
+    }
+  }
+  if (swapRb) col = col.bgr;
+  g_BloomOut[px] = float4(SafeHdr(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 15: Upgraded Bokeh DoF Prefilter + Exact AC:FA CoC Extraction (Half-Res)
+//   t0 = 0x10CA8000 Linear HDR, t1 = tf3 Native Scene Depth
+//   u0 = HalfFar (RGBA16F), u1 = HalfNear (RGBA16F), u2 = FullCoc (R16F, signed)
+//   Adapts live PS c29/c31/c32/c34/c35 bit-accurately + Karis firefly suppression!
+// ============================================================================
+pass DofPrefilterCoc : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_BloomSrc0, g_DofDepth);
+    writes(g_DofHalfFarUav, g_DofHalfNearUav, g_DofCocUav);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_dof_prefilter_cs");
+    bytecode_sym("kAcfaDofPrefilterCS");
+    bytecode_file("acfa_dof_prefilter_cs.h");
+
+    preamble_hlsl {
+float ComputeAcfaSignedCoc(float rawZ) {
+  const float denom = rawZ * c29.y - c29.z;
+  const float safeDenom = (abs(denom) > 1e-7) ? denom : ((denom >= 0.0) ? 1e-7 : -1e-7);
+  const float viewZ = -c29.x / safeDenom;
+  const float maskA = (dof_planes.x > viewZ) ? 1.0 : 0.0;
+  const float maskB = (viewZ > dof_planes.y) ? 1.0 : 0.0;
+  const float cocA = saturate((dof_planes.x - viewZ) * dof_planes.z) * dof_blend.x * maskA;
+  const float cocB = saturate((dof_planes.y - viewZ) * dof_planes.w) * dof_blend.y * maskB;
+  const bool aIsNear = (flags & 2u) != 0u;
+  const float nearCoc = clamp(aIsNear ? cocA : cocB, 0.0, 1.0);
+  const float farCoc  = clamp(aIsNear ? cocB : cocA, 0.0, 1.0);
+  return farCoc - nearCoc;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+  const bool swapRb = (flags & 1u) != 0u;
+  const int2 maxPx = int2((int)max(full_size.x, 1u) - 1, (int)max(full_size.y, 1u) - 1);
+  const int2 basePx = int2(dispatch_id.xy * 2u);
+
+  float3 farSum = float3(0.0, 0.0, 0.0);
+  float farWSum = 0.0;
+  float farCocSum = 0.0;
+  float farCocMax = 0.0;
+
+  float3 nearSum = float3(0.0, 0.0, 0.0);
+  float nearWSum = 0.0;
+  float nearCocMax = 0.0;
+
+  float3 fallbackCol = float3(0.0, 0.0, 0.0);
+
+  [unroll]
+  for (uint oy = 0u; oy < 2u; ++oy) {
+    [unroll]
+    for (uint ox = 0u; ox < 2u; ++ox) {
+      const int2 p = min(basePx + int2((int)ox, (int)oy), maxPx);
+      float3 col = SafeHdr(g_BloomSrc0.Load(int3(p, 0)).rgb);
+      if (swapRb) {
+        col = col.bgr;
+      }
+      // Soft peak cap prevents single-pixel GGX speculars from boiling in bokeh blur.
+      const float peak = max(col.r, max(col.g, col.b));
+      if (peak > 12.0) {
+        const float comp = 12.0 + (peak - 12.0) / (1.0 + (peak - 12.0) * 0.25);
+        col *= (comp / peak);
+      }
+
+      const float rawZ = g_DofDepth.Load(int3(p, 0)).r;
+      const float signedCoc = ComputeAcfaSignedCoc(rawZ);
+      if ((basePx.x + (int)ox) < (int)full_size.x && (basePx.y + (int)oy) < (int)full_size.y) {
+        g_DofCocUav[uint2(basePx.x + (int)ox, basePx.y + (int)oy)] = signedCoc;
+      }
+
+      const float karisW = 1.0 / (1.0 + Luma709(col));
+      fallbackCol += col * 0.25;
+
+      const float fCoc = max(0.0, signedCoc);
+      const float nCoc = max(0.0, -signedCoc);
+
+      if (fCoc > 0.002) {
+        const float w = (fCoc + 0.02) * karisW;
+        farSum += col * w;
+        farWSum += w;
+        farCocSum += fCoc;
+        farCocMax = max(farCocMax, fCoc);
+      }
+      if (nCoc > 0.002) {
+        const float w = (nCoc + 0.05) * karisW;
+        nearSum += col * w;
+        nearWSum += w;
+        nearCocMax = max(nearCocMax, nCoc);
+      }
+    }
+  }
+
+  const float3 farCol = (farWSum > 1e-5) ? (farSum / farWSum) : fallbackCol;
+  const float farCocOut = (farWSum > 1e-5) ? (farCocSum * 0.25) : 0.0;
+  const float3 nearCol = (nearWSum > 1e-5) ? (nearSum / nearWSum) : fallbackCol;
+
+  g_DofHalfFarUav[dispatch_id.xy] = float4(SafeHdr(farCol), farCocOut);
+  g_DofHalfNearUav[dispatch_id.xy] = float4(SafeHdr(nearCol), nearCocMax);
+    }
+}
+
+// ============================================================================
+// Pass 16: DoF 8x8 Half-Res Tile Reduction (Max Near CoC, Max Far CoC)
+// ============================================================================
+pass DofTileReduce : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofHalfFarSrv, g_DofHalfNearSrv);
+    writes(g_DofTileUav);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_dof_tile_reduce_cs");
+    bytecode_sym("kAcfaDofTileReduceCS");
+    bytecode_file("acfa_dof_tile_reduce_cs.h");
+
+    preamble_hlsl {
+groupshared float2 gs_tileMax[64];
+    }
+
+    raw_hlsl {
+  const uint flat = group_thread_id.y * 8u + group_thread_id.x;
+  float2 v = float2(0.0, 0.0);
+  if (dispatch_id.x < half_size.x && dispatch_id.y < half_size.y) {
+    const float fCoc = g_DofHalfFarSrv.Load(int3(int2(dispatch_id.xy), 0)).a;
+    const float nCoc = g_DofHalfNearSrv.Load(int3(int2(dispatch_id.xy), 0)).a;
+    v = float2(nCoc, fCoc);
+  }
+  gs_tileMax[flat] = v;
+  GroupMemoryBarrierWithGroupSync();
+
+  [unroll]
+  for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+    if (flat < stride) {
+      gs_tileMax[flat] = max(gs_tileMax[flat], gs_tileMax[flat + stride]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+
+  if (flat == 0u && group_id.x < tile_size.x && group_id.y < tile_size.y) {
+    g_DofTileUav[group_id.xy] = gs_tileMax[0];
+  }
+    }
+}
+
+// ============================================================================
+// Pass 17: DoF 3x3 Neighbor Tile Dilation (Near Foreground Halo Expansion)
+// ============================================================================
+pass DofTileDilate : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofTileSrv);
+    writes(g_DofTileUav);
+    dispatch(ceil_div(Viewport.x, 128), ceil_div(Viewport.y, 128), 1);
+    ipc_slot("acfa_dof_tile_dilate_cs");
+    bytecode_sym("kAcfaDofTileDilateCS");
+    bytecode_file("acfa_dof_tile_dilate_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= tile_size.x || dispatch_id.y >= tile_size.y) {
+    return;
+  }
+  const int2 maxT = int2((int)max(tile_size.x, 1u) - 1, (int)max(tile_size.y, 1u) - 1);
+  const int2 cur = int2(dispatch_id.xy);
+  float2 m = float2(0.0, 0.0);
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      const int2 p = clamp(cur + int2(dx, dy), int2(0, 0), maxT);
+      m = max(m, g_DofTileSrv.Load(int3(p, 0)).rg);
+    }
+  }
+  g_DofTileUav[dispatch_id.xy] = m;
+    }
+}
+
+// ============================================================================
+// Pass 18: Stable Deterministic Multi-Ring Disc Bokeh Gather (Half-Res)
+//   Zero per-frame random jitter -> rock-solid temporal stability!
+//   Quality: 0=25 taps (2 rings), 1=37 taps (3 rings), 2=61 taps (4 rings)
+// ============================================================================
+pass DofBokehGather : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofHalfFarSrv, g_DofHalfNearSrv, g_DofTileSrv);
+    writes(g_DofHalfFarUav, g_DofHalfNearUav);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_dof_gather_cs");
+    bytecode_sym("kAcfaDofGatherCS");
+    bytecode_file("acfa_dof_gather_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const float4 centerFar = g_DofHalfFarSrv.Load(int3(px, 0));
+  const float4 centerNear = g_DofHalfNearSrv.Load(int3(px, 0));
+  const uint2 tCoord = min(dispatch_id.xy / 8u, max(tile_size, uint2(1u, 1u)) - uint2(1u, 1u));
+  const float2 tileMax = g_DofTileSrv.Load(int3(int2(tCoord), 0)).rg;
+
+  // Fast skip on completely in-focus tiles (0 extra texture fetches!).
+  if (tileMax.x < 0.004 && tileMax.y < 0.004) {
+    g_DofHalfFarUav[dispatch_id.xy] = float4(SafeHdr(centerFar.rgb), 0.0);
+    g_DofHalfNearUav[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_sizes.zw;
+  const float maxR = clamp(dof_blend.z, 2.0, 32.0);
+  const float highlightBoost = clamp(dof_blend.w, 0.0, 3.0);
+  const uint ringCount = (quality == 0u) ? 2u : ((quality == 1u) ? 3u : 4u);
+  const float invRings = 1.0 / (float)ringCount;
+  const float kTwoPi = 6.28318530718;
+
+  // --- Far-Field Bokeh Gather (strictly rejects sharp foreground bleeding) ---
+  float3 farAccum = SafeHdr(centerFar.rgb);
+  float farWSum = 1.0;
+  const float centerFarCoc = centerFar.a;
+  if (centerFarCoc > 0.004) {
+    const float farRadiusPx = centerFarCoc * maxR;
+    const float2 radUv = float2(farRadiusPx, farRadiusPx) * inv_sizes.zw;
+    farAccum = SafeHdr(centerFar.rgb) * (1.0 + highlightBoost * saturate(Luma709(centerFar.rgb) - 0.5));
+    farWSum = 1.0 + highlightBoost * saturate(Luma709(centerFar.rgb) - 0.5);
+
+    [loop]
+    for (uint ring = 1u; ring <= ringCount; ++ring) {
+      const float rFrac = (float)ring * invRings;
+      const uint taps = ring * 6u;
+      const float dAngle = kTwoPi / (float)taps;
+      const float angleOff = ((ring & 1u) != 0u) ? (0.5 * dAngle) : 0.0;
+      [loop]
+      for (uint k = 0u; k < taps; ++k) {
+        const float ang = (float)k * dAngle + angleOff;
+        float sAng, cAng;
+        sincos(ang, sAng, cAng);
+        const float2 sampleUv = uv + float2(cAng, sAng) * (rFrac * radUv);
+        const float4 tap = g_DofHalfFarSrv.SampleLevel(sLinearClamp, sampleUv, 0.0);
+        // Only gather pixels that are themselves in the far blur field; prevent foreground leaks.
+        const float cocMatch = smoothstep(0.002, max(centerFarCoc * 0.45, 0.03), tap.a);
+        const float tapRadiusRatio = saturate(tap.a / max(centerFarCoc, 0.01));
+        const float discCover = smoothstep(rFrac - 0.15, rFrac + 0.15, tapRadiusRatio + 0.12);
+        const float3 tapCol = SafeHdr(tap.rgb);
+        const float hBoost = 1.0 + highlightBoost * saturate(Luma709(tapCol) - 0.5);
+        const float w = cocMatch * discCover * hBoost;
+        farAccum += tapCol * w;
+        farWSum += w;
+      }
+    }
+    farAccum /= max(farWSum, 1e-4);
+  }
+
+  // --- Near-Field Foreground Bokeh Gather (feathers smoothly over sharp objects) ---
+  float3 nearAccum = float3(0.0, 0.0, 0.0);
+  float nearWSum = 0.0;
+  float nearAlphaSum = 0.0;
+  float nearTapTotal = 1.0;
+  if (tileMax.x > 0.004) {
+    const float nearRadiusPx = tileMax.x * maxR;
+    const float2 radUv = float2(nearRadiusPx, nearRadiusPx) * inv_sizes.zw;
+    if (centerNear.a > 0.004) {
+      const float3 cCol = SafeHdr(centerNear.rgb);
+      const float cw = centerNear.a * (1.0 + highlightBoost * saturate(Luma709(cCol) - 0.5));
+      nearAccum += cCol * cw;
+      nearWSum += cw;
+      nearAlphaSum += centerNear.a;
+    }
+    [loop]
+    for (uint ring = 1u; ring <= ringCount; ++ring) {
+      const float rFrac = (float)ring * invRings;
+      const uint taps = ring * 6u;
+      const float dAngle = kTwoPi / (float)taps;
+      const float angleOff = ((ring & 1u) != 0u) ? (0.5 * dAngle) : 0.0;
+      [loop]
+      for (uint k = 0u; k < taps; ++k) {
+        const float ang = (float)k * dAngle + angleOff;
+        float sAng, cAng;
+        sincos(ang, sAng, cAng);
+        const float2 sampleUv = uv + float2(cAng, sAng) * (rFrac * radUv);
+        const float4 tap = g_DofHalfNearSrv.SampleLevel(sLinearClamp, sampleUv, 0.0);
+        const float tapFrac = tap.a / max(tileMax.x, 0.004);
+        const float cover = smoothstep(rFrac - 0.20, rFrac + 0.10, tapFrac) * step(0.004, tap.a);
+        const float3 tapCol = SafeHdr(tap.rgb);
+        const float hBoost = 1.0 + highlightBoost * saturate(Luma709(tapCol) - 0.5);
+        const float w = cover * hBoost;
+        nearAccum += tapCol * w;
+        nearWSum += w;
+        nearAlphaSum += cover * tap.a;
+        nearTapTotal += 1.0;
+      }
+    }
+  }
+  const float3 nearColOut = (nearWSum > 1e-4) ? (nearAccum / nearWSum) : float3(0.0, 0.0, 0.0);
+  const float nearAlphaOut = saturate((nearAlphaSum / nearTapTotal) * 2.2);
+
+  g_DofHalfFarUav[dispatch_id.xy] = float4(SafeHdr(farAccum), centerFarCoc);
+  g_DofHalfNearUav[dispatch_id.xy] = float4(SafeHdr(nearColOut), nearAlphaOut);
+    }
+}
+
+// ============================================================================
+// Pass 19: DoF 3x3 Tent Bokeh Flood-Fill Stabilizer (Half-Res)
+//   Closes inter-ring gaps at large blur radii for buttery smooth bokeh discs.
+// ============================================================================
+pass DofFloodFill : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofHalfFarSrv, g_DofHalfNearSrv, g_DofTileSrv);
+    writes(g_DofHalfFarUav, g_DofHalfNearUav);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_dof_floodfill_cs");
+    bytecode_sym("kAcfaDofFloodFillCS");
+    bytecode_file("acfa_dof_floodfill_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= half_size.x || dispatch_id.y >= half_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const uint2 tCoord = min(dispatch_id.xy / 8u, max(tile_size, uint2(1u, 1u)) - uint2(1u, 1u));
+  const float2 tileMax = g_DofTileSrv.Load(int3(int2(tCoord), 0)).rg;
+  if (tileMax.x < 0.004 && tileMax.y < 0.004) {
+    g_DofHalfFarUav[dispatch_id.xy] = g_DofHalfFarSrv.Load(int3(px, 0));
+    g_DofHalfNearUav[dispatch_id.xy] = g_DofHalfNearSrv.Load(int3(px, 0));
+    return;
+  }
+
+  const int2 maxPx = int2((int)max(half_size.x, 1u) - 1, (int)max(half_size.y, 1u) - 1);
+  float4 farSum = float4(0.0, 0.0, 0.0, 0.0);
+  float4 nearSum = float4(0.0, 0.0, 0.0, 0.0);
+  float3 farMaxRgb = float3(0.0, 0.0, 0.0);
+  float3 nearMaxRgb = float3(0.0, 0.0, 0.0);
+  float farWSum = 0.0;
+  float nearWSum = 0.0;
+  const float centerFarCoc = g_DofHalfFarSrv.Load(int3(px, 0)).a;
+
+  [unroll]
+  for (int dy = -1; dy <= 1; ++dy) {
+    [unroll]
+    for (int dx = -1; dx <= 1; ++dx) {
+      const float kw = (dx == 0 && dy == 0) ? 4.0 : ((dx == 0 || dy == 0) ? 2.0 : 1.0);
+      const int2 p = clamp(px + int2(dx, dy), int2(0, 0), maxPx);
+      const float4 fTap = g_DofHalfFarSrv.Load(int3(p, 0));
+      const float4 nTap = g_DofHalfNearSrv.Load(int3(p, 0));
+      const float fEdgeW = kw * (1.0 / (1.0 + abs(fTap.a - centerFarCoc) * 8.0));
+      farSum += fTap * fEdgeW;
+      farWSum += fEdgeW;
+      if (fTap.a > 0.05) {
+        farMaxRgb = max(farMaxRgb, SafeHdr(fTap.rgb));
+      }
+      nearSum += nTap * kw;
+      nearWSum += kw;
+      nearMaxRgb = max(nearMaxRgb, SafeHdr(nTap.rgb));
+    }
+  }
+  const float4 farTent = farSum / max(farWSum, 1e-4);
+  const float4 nearTent = nearSum / max(nearWSum, 1e-4);
+  const float dilateAmt = saturate(dof_blend.w * 0.12) * smoothstep(0.15, 0.70, centerFarCoc);
+  const float3 farFinal = lerp(SafeHdr(farTent.rgb), farMaxRgb, dilateAmt);
+  const float3 nearFinal = lerp(SafeHdr(nearTent.rgb), nearMaxRgb, saturate(dof_blend.w * 0.10));
+
+  g_DofHalfFarUav[dispatch_id.xy] = float4(farFinal, centerFarCoc);
+  g_DofHalfNearUav[dispatch_id.xy] = float4(nearFinal, nearTent.a);
+    }
+}
+
+// ============================================================================
+// Pass 20: Full-Res Silhouette-Preserving DoF Composite (Fallback Copy)
+//   t0 = HalfFar, t1 = HalfNear, t2 = FullCoc (R16F), t3 = FullScene, u0 = Out
+// ============================================================================
+pass DofComposite : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofHalfFarSrv, g_DofHalfNearSrv, g_DofCocSrv, g_BloomSrc1);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_dof_composite_cs");
+    bytecode_sym("kAcfaDofCompositeCS");
+    bytecode_file("acfa_dof_composite_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= full_size.x || dispatch_id.y >= full_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_sizes.xy;
+  const bool swapRb = (flags & 1u) != 0u;
+
+  const float4 src = g_BloomSrc1.Load(int3(px, 0));
+  float3 sharp = SafeHdr(src.rgb);
+  if (swapRb) sharp = sharp.bgr;
+
+  const float signedCoc = g_DofCocSrv.Load(int3(px, 0)).r;
+  const float farCoc = max(0.0, signedCoc);
+  const float4 farBlur = g_DofHalfFarSrv.SampleLevel(sLinearClamp, uv, 0.0);
+  const float4 nearBlur = g_DofHalfNearSrv.SampleLevel(sLinearClamp, uv, 0.0);
+
+  // Pixel-exact full-res CoC gate keeps sharp mech silhouettes 100% crisp.
+  const float farAlpha = smoothstep(0.005, 0.22, farCoc) * saturate(farCoc * 1.35 + 0.15);
+  float3 col = lerp(sharp, SafeHdr(farBlur.rgb), saturate(farAlpha));
+  col = lerp(col, SafeHdr(nearBlur.rgb), saturate(nearBlur.a));
+
+  if (swapRb) col = col.bgr;
+  g_BloomOut[px] = float4(SafeHdr(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 21: Full-Res Silhouette-Preserving DoF Composite In-Place (Typed UAV RMW)
+//   t0 = HalfFar, t1 = HalfNear, t2 = FullCoc (R16F), u0 = 0x10CA8000 (RMW)
+// ============================================================================
+pass DofCompositeInPlace : compute(8, 8, 1) {
+    cbuf(AcfaDofConstants);
+    reads(g_DofHalfFarSrv, g_DofHalfNearSrv, g_DofCocSrv);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_dof_composite_inplace_cs");
+    bytecode_sym("kAcfaDofCompositeInPlaceCS");
+    bytecode_file("acfa_dof_composite_inplace_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= full_size.x || dispatch_id.y >= full_size.y) {
+    return;
+  }
+  const int2 px = int2(dispatch_id.xy);
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_sizes.xy;
+  const bool swapRb = (flags & 1u) != 0u;
+
+  const float4 src = g_BloomOut[px];
+  float3 sharp = SafeHdr(src.rgb);
+  if (swapRb) sharp = sharp.bgr;
+
+  const float signedCoc = g_DofCocSrv.Load(int3(px, 0)).r;
+  const float farCoc = max(0.0, signedCoc);
+  const float4 farBlur = g_DofHalfFarSrv.SampleLevel(sLinearClamp, uv, 0.0);
+  const float4 nearBlur = g_DofHalfNearSrv.SampleLevel(sLinearClamp, uv, 0.0);
+
+  const float farAlpha = smoothstep(0.005, 0.22, farCoc) * saturate(farCoc * 1.35 + 0.15);
+  float3 col = lerp(sharp, SafeHdr(farBlur.rgb), saturate(farAlpha));
+  col = lerp(col, SafeHdr(nearBlur.rgb), saturate(nearBlur.a));
+
+  if (swapRb) col = col.bgr;
+  g_BloomOut[px] = float4(SafeHdr(col), src.a);
+    }
+}
+
+// ============================================================================
+// Pass 22: OG+ Bloom High-Res Faithful Bright-Pass Extract (Jimenez 13-Tap Karis)
+//   Reproduces AC:FA's exact BrightPass1 (0xCC72F8F30B5AB444) and BrightPass2
+//   (0x6C66C735B71BE076) math from full-res 0x10CA8000 at Half-Res with zero
+//   4-tap box aliasing or specular shimmer, writing 7e3-scaled logical RGB for
+//   multi-octave blur -> direct tf1 SRV replacement on HDR_FinalScenePassMulti*.
+//   t0 = 0x10CA8000 (full-res 7e3), t1 = tf5 (optional 16x16 AE), u0 = Half-Res out
+// ============================================================================
+pass OgBloomExtract : compute(8, 8, 1) {
+    cbuf(AcfaOgBloomConstants);
+    reads(g_BloomSrc0, g_BloomSrc1);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
+    ipc_slot("acfa_og_bloom_extract_cs");
+    bytecode_sym("kAcfaOgBloomExtractCS");
+    bytecode_file("acfa_og_bloom_extract_cs.h");
+
+    preamble_hlsl {
+float3 EvalAcfaBrightPass(float2 uv, bool swapRb, bool usesAe, float aeLum) {
+  float3 raw = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb);
+  if (swapRb) {
+    raw = raw.bgr;
+  }
+  // Exact 7e3 decode (AC:FA BrightPass1/2 multiplies sampled 7e3 by 2.0).
+  float3 rgb = raw * 2.0;
+
+  if (usesAe) {
+    // Exact AC:FA BrightPass2 (0x6C66C735B71BE076) xyY exposure + Reinhard Extended:
+    //   L_scaled = Y * c105 / (tf5 + 0.001)
+    //   L_tm     = L_scaled * (1 + L_scaled / c114.w^2) / (1 + L_scaled)
+    float Y = max(dot(rgb, float3(0.2126, 0.7152, 0.0722)), 1e-5);
+    float Lscaled = Y * max(c105_key, 0.01) / max(aeLum + 0.001, 0.001);
+    float w2 = max(c114_white * c114_white, 1e-4);
+    float Ltm = Lscaled * (1.0 + Lscaled / w2) / (1.0 + Lscaled);
+    rgb *= (Ltm / Y);
+  }
+
+  // Exact AC:FA bright-pass curve:
+  //   bright  = max(rgb - c112.x, 0)
+  //   out_7e3 = 0.5 * bright / (c113.x + bright)
+  float3 bright = max(rgb - c112_thresh, float3(0.0, 0.0, 0.0));
+  float3 bp = 0.5 * bright / max(c113_offset + bright, float3(1e-4, 1e-4, 1e-4));
+  return SafeHdr(bp);
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_dst_size;
+  const float dx = inv_src_size.x;
+  const float dy = inv_src_size.y;
+  const bool swapRb = (flags & 1u) != 0u;
+  const bool usesAe = (flags & 2u) != 0u;
+  float aeLum = 0.25;
+  if (usesAe) {
+    float s = g_BloomSrc1.SampleLevel(sLinearClamp, float2(0.5, 0.5), 0.0).r;
+    if (isfinite(s) && s > 1e-5) {
+      aeLum = s;
+    }
+  }
+
+  // CoD:AW / Jimenez 13-tap overlapping filter kernel on full-res HDR scene
+  float3 a = EvalAcfaBrightPass(uv + float2(-2.0 * dx, -2.0 * dy), swapRb, usesAe, aeLum);
+  float3 b = EvalAcfaBrightPass(uv + float2( 0.0,      -2.0 * dy), swapRb, usesAe, aeLum);
+  float3 c = EvalAcfaBrightPass(uv + float2( 2.0 * dx, -2.0 * dy), swapRb, usesAe, aeLum);
+  float3 d = EvalAcfaBrightPass(uv + float2(-2.0 * dx,  0.0     ), swapRb, usesAe, aeLum);
+  float3 e = EvalAcfaBrightPass(uv,                                swapRb, usesAe, aeLum);
+  float3 f = EvalAcfaBrightPass(uv + float2( 2.0 * dx,  0.0     ), swapRb, usesAe, aeLum);
+  float3 g = EvalAcfaBrightPass(uv + float2(-2.0 * dx,  2.0 * dy), swapRb, usesAe, aeLum);
+  float3 h = EvalAcfaBrightPass(uv + float2( 0.0,       2.0 * dy), swapRb, usesAe, aeLum);
+  float3 ii = EvalAcfaBrightPass(uv + float2( 2.0 * dx,  2.0 * dy), swapRb, usesAe, aeLum);
+  float3 j = EvalAcfaBrightPass(uv + float2(-dx,       -dy      ), swapRb, usesAe, aeLum);
+  float3 k = EvalAcfaBrightPass(uv + float2( dx,       -dy      ), swapRb, usesAe, aeLum);
+  float3 l = EvalAcfaBrightPass(uv + float2(-dx,        dy      ), swapRb, usesAe, aeLum);
+  float3 m = EvalAcfaBrightPass(uv + float2( dx,        dy      ), swapRb, usesAe, aeLum);
+
+  float3 g0 = (j + k + l + m) * 0.25;
+  float3 g1 = (a + b + d + e) * 0.25;
+  float3 g2 = (b + c + e + f) * 0.25;
+  float3 g3 = (d + e + g + h) * 0.25;
+  float3 g4 = (e + f + h + ii) * 0.25;
+
+  float kStr = saturate(karis_strength);
+  float w0 = 0.500 * lerp(1.0, 1.0 / (1.0 + Luma709(g0) * 2.0), kStr);
+  float w1 = 0.125 * lerp(1.0, 1.0 / (1.0 + Luma709(g1) * 2.0), kStr);
+  float w2 = 0.125 * lerp(1.0, 1.0 / (1.0 + Luma709(g2) * 2.0), kStr);
+  float w3 = 0.125 * lerp(1.0, 1.0 / (1.0 + Luma709(g3) * 2.0), kStr);
+  float w4 = 0.125 * lerp(1.0, 1.0 / (1.0 + Luma709(g4) * 2.0), kStr);
+  float wSum = max(w0 + w1 + w2 + w3 + w4, 1e-5);
+  float3 outRgb = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wSum;
+  outRgb *= max(intensity_scale, 0.0);
+
+  g_BloomOut[int2(dispatch_id.xy)] = float4(SafeHdr(outRgb), 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 23: OG+ DoF — 2-Pass Separable High-Res Bilateral Gaussian Blur
+//   Replaces AC:FA's blocky 320x180 5-tap blur (0xF7676FABE608578C -> tf4)
+//   with a continuous 2-pass separable depth-aware Gaussian blur (H then V)
+//   at Half-Res (25x25 or 37x37 effective 625/1369 taps) or Native Full-Res
+//   (33x33 effective 1089 taps) — zero sparse-ring ghosting, zero 320x180
+//   pixelation, energy-preserving highlight stability, and crisp mech edge
+//   silhouette protection. Bound directly to tf4 on HDR_FinalScenePassMulti*
+//   so AC:FA's native CoC/distance/intensity/tonemap remain 100% faithful.
+//   flags bit 0 = swap_rb (H pass only), bit 1 = reversed_z, bit 2 = vertical pass
+//   t0 = scene_res (H) or og_dof_tmp (V), t1 = depth_res, u0 = og_dof_tmp (H) or og_dof_tex (V)
+// ============================================================================
+pass OgDofFilter : compute(8, 8, 1) {
+    cbuf(AcfaOgDofConstants);
+    reads(g_BloomSrc0, g_DofDepth);
+    writes(g_BloomOut);
+    samplers(sLinearClamp);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_og_dof_filter_cs");
+    bytecode_sym("kAcfaOgDofFilterCS");
+    bytecode_file("acfa_og_dof_filter_cs.h");
+
+    preamble_hlsl {
+float OgDofLinearizeZ(float rawZ) {
+  float denom = rawZ * c29.y - c29.z;
+  float signD = (denom >= 0.0) ? 1.0 : -1.0;
+  if (abs(denom) < 1e-6) {
+    denom = signD * 1e-6;
+  }
+  return -c29.x / denom;
+}
+
+// Sign-aware exact AC:FA Final1/2/3 near/far CoC evaluation:
+//   viewZ >= 0 -> larger viewZ is farther -> A (viewZ < c31) is Near, B (viewZ > c32) is Far
+//   viewZ <  0 -> more negative is farther -> A (viewZ < c31) is Far, B (viewZ > c32) is Near
+float2 OgDofEvalNearFar(float viewZ) {
+  float cocA = saturate((dof_planes.x - viewZ) * dof_planes.z) * ((dof_planes.x > viewZ) ? 1.0 : 0.0);
+  float cocB = saturate((dof_planes.y - viewZ) * dof_planes.w) * ((viewZ > dof_planes.y) ? 1.0 : 0.0);
+  return (viewZ >= 0.0) ? float2(cocA, cocB) : float2(cocB, cocA);
+}
+
+// Energy-preserving soft HDR specular firefly limiter (preserves normal sky & diffuse brightness!)
+float3 OgDofLimitFireflies(float3 c, float strength) {
+  float3 res = c;
+  if (strength > 0.001) {
+    float peak = max(c.r, max(c.g, c.b));
+    float thresh = lerp(8.0, 1.8, strength);
+    if (peak > thresh) {
+      float compressed = thresh + (peak - thresh) / (1.0 + (peak - thresh) * (0.35 + 1.15 * strength));
+      res = c * (compressed / peak);
+    }
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
+    return;
+  }
+  const float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_dst_size;
+  const bool isVertical = (flags & 4u) != 0u;
+  const bool swapRb = !isVertical && ((flags & 1u) != 0u);
+  const float maxRadiusPx = max(dof_params.x, 1.0);
+  const float edgeProtect = saturate(dof_params.y);
+  const float fireflyStr = isVertical ? 0.0 : saturate(dof_params.z);
+
+  float3 c0 = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb);
+  if (swapRb) {
+    c0 = c0.bgr;
+  }
+  c0 = OgDofLimitFireflies(c0, fireflyStr);
+
+  const float rawZ0 = g_DofDepth.SampleLevel(sLinearClamp, uv, 0.0).r;
+  const float z0 = OgDofLinearizeZ(rawZ0);
+  const float absZ0 = max(abs(z0), 1e-4);
+  const float2 nf0 = OgDofEvalNearFar(z0);
+  const float cCoc0 = max(nf0.x, nf0.y);
+
+  // Contiguous 1D Gaussian taps per axis (combined H+V = 625 / 1369 / 1089 effective 2D taps)
+  //   Quality 0 (High Half-Res):   halfTaps=12 -> 25x25
+  //   Quality 1 (Ultra Half-Res):  halfTaps=18 -> 37x37
+  //   Quality 2 (Native Full-Res): halfTaps=16 -> 33x33
+  const int halfTaps = (quality == 1u) ? 18 : ((quality == 2u) ? 16 : 12);
+  const float invHalfTaps = 1.0 / float(halfTaps);
+  const float2 axisStep =
+      (isVertical ? float2(0.0, inv_dst_size.y) : float2(inv_dst_size.x, 0.0)) *
+      (maxRadiusPx * invHalfTaps);
+  const float2 uvMin = isVertical ? (inv_dst_size * 0.5) : (inv_full_size * 0.5);
+  const float2 uvMax = 1.0 - uvMin;
+
+  float3 acc = c0;
+  float wSum = 1.0;
+
+  [loop]
+  for (int i = 1; i <= halfTaps; ++i) {
+    float u = float(i) * invHalfTaps;
+    // Wide silky Gaussian falloff (sigma = 0.45 -> 0.54 at mid-radius, 0.086 at outer edge)
+    float gaussW = exp(-2.45 * u * u);
+    float2 delta = axisStep * float(i);
+
+    [unroll]
+    for (int side = -1; side <= 1; side += 2) {
+      float2 tapUv = clamp(uv + delta * float(side), uvMin, uvMax);
+      float3 tc = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, tapUv, 0.0).rgb);
+      if (swapRb) {
+        tc = tc.bgr;
+      }
+      tc = OgDofLimitFireflies(tc, fireflyStr);
+
+      float depthW = 1.0;
+      if (edgeProtect > 0.001) {
+        float tapRawZ = g_DofDepth.SampleLevel(sLinearClamp, tapUv, 0.0).r;
+        float tapZ = OgDofLinearizeZ(tapRawZ);
+        float absTapZ = max(abs(tapZ), 1e-4);
+        float2 tapNf = OgDofEvalNearFar(tapZ);
+        float tapCoc = max(tapNf.x, tapNf.y);
+        float zRatio = absTapZ / absZ0;
+
+        if (nf0.y > 0.04) {
+          // Far blurred background: reject closer, sharper foreground occluders (mech/pillars)
+          float fgReject =
+              smoothstep(0.92, 0.78, zRatio) * smoothstep(nf0.y * 0.85, nf0.y * 0.25, tapNf.y);
+          depthW = lerp(1.0, 1.0 - 0.985 * fgReject, edgeProtect);
+        } else if (cCoc0 < 0.06) {
+          // Sharp in-focus surface: prevent far blurred background from leaking across crisp edge
+          float bgReject = smoothstep(1.08, 1.25, zRatio) * smoothstep(0.05, 0.25, tapCoc);
+          depthW = lerp(1.0, 1.0 - 0.95 * bgReject, edgeProtect);
+        }
+      }
+
+      float w = gaussW * depthW;
+      acc += tc * w;
+      wSum += w;
+    }
+  }
+
+  float3 outRgb = acc / max(wSum, 1e-5);
+  g_BloomOut[int2(dispatch_id.xy)] = float4(SafeHdr(outRgb), 1.0);
+    }
+}
+
 schedule Main {
+    run AutoExpHistogram;
+    run AutoExpAdapt;
+    run AutoExpWriteTf5;
+    run AutoExpApply;
+    run DofPrefilterCoc;
+    run DofTileReduce;
+    run DofTileDilate;
+    run DofBokehGather;
+    run DofFloodFill;
+    run DofComposite;
     run BloomPrefilter;
     run BloomDownsample;
     run BloomUpsample;
     run BloomComposite;
+    run OgBloomExtract;
+    run OgDofFilter;
     run ImageGrade;
     run SharpenIntelligent;
 }

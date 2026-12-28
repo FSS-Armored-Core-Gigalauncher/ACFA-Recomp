@@ -216,6 +216,31 @@ bool AcfaMaterialStudioManager::LoadFromPathLocked(const std::filesystem::path& 
       ParseFloatSafe(v, cur.entry.detail_rough_strength);
     } else if (k == "detail_tile_meters") {
       ParseFloatSafe(v, cur.entry.detail_tile_meters);
+    } else if (k == "refl_mode") {
+      uint32_t rm = 0u;
+      if (ParseU32Safe(v, rm)) {
+        cur.entry.refl_mode = static_cast<uint8_t>(rm <= 3u ? rm : 0u);
+      }
+    } else if (k == "refl_intensity") {
+      ParseFloatSafe(v, cur.entry.refl_intensity);
+    } else if (k == "refl_fresnel_scale") {
+      ParseFloatSafe(v, cur.entry.refl_fresnel_scale);
+    } else if (k == "refl_roughness_bias") {
+      ParseFloatSafe(v, cur.entry.refl_roughness_bias);
+    } else if (k == "refl_max_roughness") {
+      ParseFloatSafe(v, cur.entry.refl_max_roughness);
+    } else if (k == "refl_max_dist") {
+      ParseFloatSafe(v, cur.entry.refl_max_dist);
+    } else if (k == "refl_max_brightness") {
+      ParseFloatSafe(v, cur.entry.refl_max_brightness);
+    } else if (k == "refl_albedo_darken") {
+      ParseFloatSafe(v, cur.entry.refl_albedo_darken);
+    } else if (k == "refl_tint_override") {
+      ParseFloatSafe(v, cur.entry.refl_tint_override);
+    } else if (k == "refl_normal_flatten") {
+      ParseFloatSafe(v, cur.entry.refl_normal_flatten);
+    } else if (k == "refl_ssr_thickness") {
+      ParseFloatSafe(v, cur.entry.refl_ssr_thickness);
     }
   }
   flush_cur();
@@ -274,7 +299,18 @@ bool AcfaMaterialStudioManager::SaveToDisk(std::filesystem::path* out_path) {
     out << "detail_archetype=" << static_cast<uint32_t>(e.detail_archetype) << "\n";
     out << "detail_normal_strength=" << e.detail_normal_strength << "\n";
     out << "detail_rough_strength=" << e.detail_rough_strength << "\n";
-    out << "detail_tile_meters=" << e.detail_tile_meters << "\n\n";
+    out << "detail_tile_meters=" << e.detail_tile_meters << "\n";
+    out << "refl_mode=" << static_cast<uint32_t>(e.refl_mode) << "\n";
+    out << "refl_intensity=" << e.refl_intensity << "\n";
+    out << "refl_fresnel_scale=" << e.refl_fresnel_scale << "\n";
+    out << "refl_roughness_bias=" << e.refl_roughness_bias << "\n";
+    out << "refl_max_roughness=" << e.refl_max_roughness << "\n";
+    out << "refl_max_dist=" << e.refl_max_dist << "\n";
+    out << "refl_max_brightness=" << e.refl_max_brightness << "\n";
+    out << "refl_albedo_darken=" << e.refl_albedo_darken << "\n";
+    out << "refl_tint_override=" << e.refl_tint_override << "\n";
+    out << "refl_normal_flatten=" << e.refl_normal_flatten << "\n";
+    out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n\n";
   }
 
   dirty_ = false;
