@@ -30,6 +30,7 @@ struct ReleaseAsset {
 struct ReleaseInfo {
   std::string tag_name;
   std::string name;
+  std::string published_at;
   std::string html_url;
   std::string body;
   bool draft = false;
@@ -37,6 +38,14 @@ struct ReleaseInfo {
   SemanticVersion version;
   std::vector<ReleaseAsset> assets;
   ReleaseAsset selected_asset;
+};
+
+struct ReleaseListResult {
+  bool ok = false;
+  int http_status = 0;
+  std::string current_version;
+  std::vector<ReleaseInfo> releases;
+  std::string error;
 };
 
 struct UpdateCheckResult {
@@ -94,6 +103,9 @@ ReleaseAsset SelectBestReleaseAsset(const std::vector<ReleaseAsset>& assets);
 bool ParseGitHubReleaseJson(const std::string& json_text,
                             ReleaseInfo* out,
                             std::string* error_out);
+bool ParseGitHubReleasesListJson(const std::string& json_text,
+                                 std::vector<ReleaseInfo>* out,
+                                 std::string* error_out);
 // Formats GitHub Markdown release notes into clean CRLF plain text for a Win32 EDIT control.
 std::string FormatReleaseNotesForDisplay(const std::string& markdown_body);
 
@@ -133,6 +145,10 @@ class LauncherUpdater {
   bool StartCheck(const std::string& repo_slug,
                   const std::string& current_version,
                   std::function<void(const UpdateCheckResult&)> on_complete);
+
+  bool StartFetchReleases(const std::string& repo_slug,
+                          const std::string& current_version,
+                          std::function<void(const ReleaseListResult&)> on_complete);
 
   bool StartDownloadAndUnpack(const ReleaseInfo& release,
                               std::function<void(const DownloadProgress&)> on_progress,

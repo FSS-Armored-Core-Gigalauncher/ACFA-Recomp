@@ -1039,6 +1039,23 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
     }
   }
 
+  // Neural Normal & Specular Maps (OFF by default)
+  {
+    bool norm_on = false;
+    bool spec_on = false;
+    if (const auto it = ini.find("synth_normal_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        norm_on = *b;
+      }
+    }
+    if (const auto it = ini.find("synth_spec_mode"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        spec_on = (*v != 0);
+      }
+    }
+    settings.neural_pbr_maps = norm_on || spec_on;
+  }
+
   if (const auto it = ini.find("added_dynamic_pointlights"); it != ini.end()) {
     if (const auto b = ParseBool(it->second)) {
       settings.added_dynamic_pointlights = *b;
@@ -1372,6 +1389,16 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
        }},
       {"volumetric_fog",
        {{"volfog_enabled", settings.volumetric_fog ? "1" : "0"}}},
+      {"synthetic_normals",
+       {
+           {"synth_normal_enabled", settings.neural_pbr_maps ? "1" : "0"},
+           {"synth_normal_neural_enabled", "1"},
+       }},
+      {"neural_specular",
+       {
+           {"synth_spec_mode", settings.neural_pbr_maps ? "2" : "0"},
+           {"synth_spec_neural_enabled", "1"},
+       }},
       {"point_lights",
        {{"added_dynamic_pointlights", settings.added_dynamic_pointlights ? "1" : "0"}}},
       {"debug",

@@ -1325,6 +1325,56 @@ ReleaseAsset SelectBestReleaseAsset(const std::vector<ReleaseAsset>& assets) {
   return best;
 }
 
+namespace {
+
+bool ParseSingleReleaseObject(const JsonObject& obj,
+                              ReleaseInfo* out,
+                              std::string* error_out) {
+  ReleaseInfo info;
+  info.tag_name = GetStringMember(obj, "tag_name");
+  info.name = GetStringMember(obj, "name");
+  info.published_at = GetStringMember(obj, "published_at");
+  info.html_url = GetStringMember(obj, "html_url");
+  info.body = GetStringMember(obj, "body");
+  info.draft = GetBoolMember(obj, "draft");
+  info.prerelease = GetBoolMember(obj, "prerelease");
+
+  if (info.tag_name.empty()) {
+    if (error_out) {
+      *error_out = "GitHub release JSON is missing tag_name.";
+    }
+    return false;
+  }
+  info.version = ParseSemanticVersion(info.tag_name);
+  if (!info.version.valid) {
+    if (error_out) {
+      *error_out = "Release tag '" + info.tag_name + "' is not a valid version number.";
+    }
+    return false;
+  }
+
+  if (const JsonValue* assets_val = FindMember(obj, "assets")) {
+    if (const JsonArray* arr = assets_val->AsArray()) {
+      for (const auto& elem : *arr) {
+        if (const JsonObject* aobj = elem.AsObject()) {
+          ReleaseAsset asset;
+          asset.name = GetStringMember(*aobj, "name");
+          asset.download_url = GetStringMember(*aobj, "browser_download_url");
+          asset.size = GetUint64Member(*aobj, "size");
+          if (!asset.name.empty() && !asset.download_url.empty()) {
+            info.assets.push_back(std::move(asset));
+          }
+        }
+      }
+    }
+  }
+  info.selected_asset = SelectBestReleaseAsset(info.assets);
+  *out = std::move(info);
+  return true;
+}
+
+}  // namespace
+
 bool ParseGitHubReleaseJson(const std::string& json_text,
                             ReleaseInfo* out,
                             std::string* error_out) {
@@ -1343,46 +1393,47 @@ bool ParseGitHubReleaseJson(const std::string& json_text,
     }
     return false;
   }
+  return ParseSingleReleaseObject(*obj, out, error_out);
+}
 
-  ReleaseInfo info;
-  info.tag_name = GetStringMember(*obj, "tag_name");
-  info.name = GetStringMember(*obj, "name");
-  info.html_url = GetStringMember(*obj, "html_url");
-  info.body = GetStringMember(*obj, "body");
-  info.draft = GetBoolMember(*obj, "draft");
-  info.prerelease = GetBoolMember(*obj, "prerelease");
-
-  if (info.tag_name.empty()) {
+bool ParseGitHubReleasesListJson(const std::string& json_text,
+                                 std::vector<ReleaseInfo>* out,
+                                 std::string* error_out) {
+  if (!out) {
+    return false;
+  }
+  out->clear();
+  JsonValue root;
+  JsonParser parser(json_text);
+  if (!parser.Parse(&root, error_out)) {
+    return false;
+  }
+  const JsonArray* arr = root.AsArray();
+  if (!arr) {
     if (error_out) {
-      *error_out = "GitHub release JSON is missing tag_name.";
+      *error_out = "GitHub releases response is not a JSON array.";
     }
     return false;
   }
-  info.version = ParseSemanticVersion(info.tag_name);
-  if (!info.version.valid) {
-    if (error_out) {
-      *error_out = "Release tag '" + info.tag_name + "' is not a valid version number.";
+
+  for (const auto& elem : *arr) {
+    const JsonObject* obj = elem.AsObject();
+    if (!obj) {
+      continue;
     }
-    return false;
+    ReleaseInfo info;
+    if (!ParseSingleReleaseObject(*obj, &info, nullptr)) {
+      continue;
+    }
+    if (info.draft || info.selected_asset.download_url.empty()) {
+      continue;
+    }
+    out->push_back(std::move(info));
   }
 
-  if (const JsonValue* assets_val = FindMember(*obj, "assets")) {
-    if (const JsonArray* arr = assets_val->AsArray()) {
-      for (const auto& elem : *arr) {
-        if (const JsonObject* aobj = elem.AsObject()) {
-          ReleaseAsset asset;
-          asset.name = GetStringMember(*aobj, "name");
-          asset.download_url = GetStringMember(*aobj, "browser_download_url");
-          asset.size = GetUint64Member(*aobj, "size");
-          if (!asset.name.empty() && !asset.download_url.empty()) {
-            info.assets.push_back(std::move(asset));
-          }
-        }
-      }
-    }
-  }
-  info.selected_asset = SelectBestReleaseAsset(info.assets);
-  *out = std::move(info);
+  std::sort(out->begin(), out->end(), [](const ReleaseInfo& a, const ReleaseInfo& b) {
+    return CompareVersions(a.version, b.version) > 0;
+  });
   return true;
 }
 
@@ -2026,6 +2077,60 @@ bool LauncherUpdater::StartCheck(
         cur.valid && info.version.valid && CompareVersions(info.version, cur) > 0;
     result.release = std::move(info);
 
+    busy_.store(false);
+    if (on_complete) {
+      on_complete(result);
+    }
+  });
+
+  return true;
+}
+
+bool LauncherUpdater::StartFetchReleases(
+    const std::string& repo_slug,
+    const std::string& current_version,
+    std::function<void(const ReleaseListResult&)> on_complete) {
+  bool expected = false;
+  if (!busy_.compare_exchange_strong(expected, true)) {
+    return false;
+  }
+  if (worker_.joinable()) {
+    worker_.join();
+  }
+  cancel_requested_.store(false);
+
+  worker_ = std::thread([this, repo_slug, current_version,
+                         on_complete = std::move(on_complete)]() {
+    ReleaseListResult result;
+    result.current_version = current_version;
+
+    const std::string url =
+        "https://api.github.com/repos/" + repo_slug + "/releases?per_page=30";
+    std::string body;
+    std::string err;
+    const wchar_t* headers =
+        L"Accept: application/vnd.github+json\r\n"
+        L"X-GitHub-Api-Version: 2022-11-28\r\n";
+
+    if (!HttpGetToString(url, headers, &body, &result.http_status, &err)) {
+      result.error = err;
+      busy_.store(false);
+      if (on_complete) {
+        on_complete(result);
+      }
+      return;
+    }
+
+    if (!ParseGitHubReleasesListJson(body, &result.releases, &err)) {
+      result.error = err;
+      busy_.store(false);
+      if (on_complete) {
+        on_complete(result);
+      }
+      return;
+    }
+
+    result.ok = true;
     busy_.store(false);
     if (on_complete) {
       on_complete(result);

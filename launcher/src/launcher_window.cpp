@@ -38,6 +38,7 @@ constexpr UINT kMsgExtractComplete = WM_APP + 2;
 constexpr UINT kMsgUpdateCheckComplete = WM_APP + 3;
 constexpr UINT kMsgUpdateProgress = WM_APP + 4;
 constexpr UINT kMsgUpdatePrepareComplete = WM_APP + 5;
+constexpr UINT kMsgReleaseListComplete = WM_APP + 6;
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeFallback = 19;
@@ -67,6 +68,7 @@ enum ControlId : WORD {
   kIdCheckVsync = 1120,
   kIdCheckVolfog = 1121,
   kIdCheckAddedPointlights = 1122,
+  kIdCheckNeuralPbr = 1123,
   kIdBtnSave = 1201,
   kIdBtnPlay = 1202,
   kIdBtnUpdate = 1203,
@@ -76,6 +78,7 @@ enum ControlId : WORD {
   kIdBtnKofi = 1207,
   kIdBtnCompileShaders = 1208,
   kIdBtnBakePbr = 1209,
+  kIdBtnRevertVersion = 1210,
 };
 
 // Palette — Armored Core Industrial Dark Gunmetal
@@ -148,7 +151,7 @@ constexpr int kActionRowH = 38;
 
 constexpr int kUpdateBannerX = 420;
 constexpr int kUpdateBannerY = 606;
-constexpr int kUpdateBannerW = 154;
+constexpr int kUpdateBannerW = 130;
 constexpr int kUpdateBannerH = 16;
 
 constexpr int kGraphicsRowY0 = 184;
@@ -1161,6 +1164,14 @@ LRESULT LauncherWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     }
 
+    case kMsgReleaseListComplete: {
+      std::unique_ptr<ReleaseListResult> result(reinterpret_cast<ReleaseListResult*>(lparam));
+      if (result) {
+        OnReleaseListComplete(*result);
+      }
+      return 0;
+    }
+
     case kMsgUpdateProgress: {
       std::unique_ptr<DownloadProgress> progress(reinterpret_cast<DownloadProgress*>(lparam));
       if (progress) {
@@ -1390,10 +1401,12 @@ void LauncherWindow::BuildControls() {
     }
   }
 
-  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 521, 66, 20);
+  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 509, 190, 18);
   check_added_pointlights_ =
-      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 514, 521, 184, 20);
-  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Exp.)", 704, 521, 184, 20);
+      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 646, 509, 240, 18);
+  check_neural_pbr_ =
+      make_check(kIdCheckNeuralPbr, L"Neural Normal & Spec Maps", 442, 528, 198, 18);
+  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Exp.)", 646, 528, 240, 18);
 
   // --- Hover Tooltips for all Graphics Options ---
   tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -1479,6 +1492,12 @@ void LauncherWindow::BuildControls() {
         L"Syncs frame delivery to your monitor's refresh rate to prevent screen tearing.";
     constexpr const wchar_t* kTipVolfog =
         L"Experimental volumetric atmosphere with real-time sun light shafts (Off by default).";
+    constexpr const wchar_t* kTipNeuralPbr =
+        L"Neural Normal & Specular Maps (Off by default).\n"
+        L"Many original Xbox 360 surfaces in AC:FA lacked normal maps and some lacked specular maps. "
+        L"Enabling this uses local DirectML neural models to fill in those missing normal and specular "
+        L"maps for richer surface relief and lighting.\n"
+        L"\u2022 Tip: Click 'Bake PBR' below to pre-generate them offline with zero in-game hitching.";
     constexpr const wchar_t* kTipAddedPointlights =
         L"Enables custom per-map Forward+ dynamic point lights saved via the F6 Mod Menu.";
 
@@ -1509,6 +1528,7 @@ void LauncherWindow::BuildControls() {
 
     AddControlTooltip(check_vsync_, kTipVsync);
     AddControlTooltip(check_volfog_, kTipVolfog);
+    AddControlTooltip(check_neural_pbr_, kTipNeuralPbr);
     AddControlTooltip(check_added_pointlights_, kTipAddedPointlights);
   }
 
@@ -1525,9 +1545,11 @@ void LauncherWindow::BuildControls() {
                           kFooterPillX + 140, kActionRowY, 125, kActionRowH);
   btn_kofi_ = make_btn(kIdBtnKofi, L"Ko-fi",
                        kFooterPillX + 273, kActionRowY, 125, kActionRowH);
-  btn_update_ = make_btn(kIdBtnUpdate, L"Check for Updates", 426, kActionRowY, 142, kActionRowH);
-  btn_save_ = make_btn(kIdBtnSave, L"Save Config", 576, kActionRowY, 108, kActionRowH);
-  btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 692, kActionRowY, 212, kActionRowH);
+  btn_update_ = make_btn(kIdBtnUpdate, L"Check Updates", 426, kActionRowY, 118, kActionRowH);
+  btn_revert_version_ =
+      make_btn(kIdBtnRevertVersion, L"Revert Build", 550, kActionRowY, 102, kActionRowH);
+  btn_save_ = make_btn(kIdBtnSave, L"Save Config", 658, kActionRowY, 88, kActionRowH);
+  btn_play_ = make_btn(kIdBtnPlay, L"PLAY", 752, kActionRowY, 152, kActionRowH);
 
   // --- Save Data Pill Button ---
   btn_import_save_ = make_btn(kIdBtnImportSave, L"Import Save...",
@@ -1556,6 +1578,11 @@ void LauncherWindow::BuildControls() {
         btn_update_,
         L"Checks GitHub Releases (fromsoftserve/ACFA-Recomp) for a newer version.\n"
         L"Downloads, unpacks, and relaunches automatically while preserving your config and saves.");
+    AddControlTooltip(
+        btn_revert_version_,
+        L"Browse and install a prior build from GitHub Releases if you run into issues with the "
+        L"latest version.\nDownloads, installs, and relaunches automatically while preserving "
+        L"your config and saves.");
     AddControlTooltip(
         btn_import_save_,
         L"Import an existing save from an earlier ACFA-Recomp build folder, its 'user' folder, or a save folder.\n"
@@ -1671,9 +1698,11 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
 
   vsync_checked_ = settings.vsync;
   volfog_checked_ = settings.volumetric_fog;
+  neural_pbr_checked_ = settings.neural_pbr_maps;
   added_pointlights_checked_ = settings.added_dynamic_pointlights;
   InvalidateRect(check_vsync_, nullptr, FALSE);
   InvalidateRect(check_volfog_, nullptr, FALSE);
+  InvalidateRect(check_neural_pbr_, nullptr, FALSE);
   InvalidateRect(check_added_pointlights_, nullptr, FALSE);
 }
 
@@ -1807,6 +1836,7 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
 
   out.vsync = vsync_checked_;
   out.volumetric_fog = volfog_checked_;
+  out.neural_pbr_maps = neural_pbr_checked_;
   out.added_dynamic_pointlights = added_pointlights_checked_;
   return out;
 }
@@ -2021,7 +2051,8 @@ void LauncherWindow::RefreshExtractButtonState() {
   if (!btn_extract_) {
     return;
   }
-  const bool update_busy = is_checking_update_ || is_downloading_update_ || is_unpacking_update_;
+  const bool update_busy = is_checking_update_ || is_fetching_releases_ ||
+                           is_downloading_update_ || is_unpacking_update_;
   if (is_extracting_) {
     SetWindowTextW(btn_extract_, L"Cancel Extract");
     EnableWindow(btn_extract_, TRUE);
@@ -2035,7 +2066,8 @@ void LauncherWindow::RefreshExtractButtonState() {
 }
 
 void LauncherWindow::RefreshInteractiveControlStates() {
-  const bool update_busy = is_checking_update_ || is_downloading_update_ || is_unpacking_update_;
+  const bool update_busy = is_checking_update_ || is_fetching_releases_ ||
+                           is_downloading_update_ || is_unpacking_update_;
   const bool any_busy = is_extracting_ || update_busy;
 
   auto set_enabled = [](HWND h, bool enabled) {
@@ -2070,12 +2102,24 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(combo_low_latency_, !any_busy);
   set_enabled(check_vsync_, !any_busy);
   set_enabled(check_volfog_, !any_busy);
+  set_enabled(check_neural_pbr_, !any_busy);
   set_enabled(check_added_pointlights_, !any_busy);
   set_enabled(btn_compile_shaders_, !any_busy);
   set_enabled(btn_bake_pbr_, !any_busy);
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
   set_enabled(btn_play_, !any_busy);
+
+  if (btn_revert_version_) {
+    if (is_fetching_releases_) {
+      SetWindowTextW(btn_revert_version_, L"Loading...");
+      EnableWindow(btn_revert_version_, FALSE);
+    } else {
+      SetWindowTextW(btn_revert_version_, L"Revert Build");
+      EnableWindow(btn_revert_version_, any_busy ? FALSE : TRUE);
+    }
+    InvalidateRect(btn_revert_version_, nullptr, FALSE);
+  }
 
   if (btn_update_) {
     if (is_checking_update_) {
@@ -2088,8 +2132,8 @@ void LauncherWindow::RefreshInteractiveControlStates() {
       SetWindowTextW(btn_update_, L"Unpacking...");
       EnableWindow(btn_update_, FALSE);
     } else {
-      SetWindowTextW(btn_update_, L"Check for Updates");
-      EnableWindow(btn_update_, is_extracting_ ? FALSE : TRUE);
+      SetWindowTextW(btn_update_, L"Check Updates");
+      EnableWindow(btn_update_, (is_extracting_ || is_fetching_releases_) ? FALSE : TRUE);
     }
     InvalidateRect(btn_update_, nullptr, FALSE);
   }
@@ -2424,12 +2468,14 @@ void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
 
   // Custom dark-mode checkbox toggles.
   if (dis->CtlID == kIdCheckVsync || dis->CtlID == kIdCheckVolfog ||
-      dis->CtlID == kIdCheckAddedPointlights) {
+      dis->CtlID == kIdCheckNeuralPbr || dis->CtlID == kIdCheckAddedPointlights) {
     bool is_checked = false;
     if (dis->CtlID == kIdCheckVsync) {
       is_checked = vsync_checked_;
     } else if (dis->CtlID == kIdCheckVolfog) {
       is_checked = volfog_checked_;
+    } else if (dis->CtlID == kIdCheckNeuralPbr) {
+      is_checked = neural_pbr_checked_;
     } else {
       is_checked = added_pointlights_checked_;
     }
@@ -2723,6 +2769,10 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       volfog_checked_ = !volfog_checked_;
       InvalidateRect(check_volfog_, nullptr, FALSE);
       break;
+    case kIdCheckNeuralPbr:
+      neural_pbr_checked_ = !neural_pbr_checked_;
+      InvalidateRect(check_neural_pbr_, nullptr, FALSE);
+      break;
     case kIdCheckAddedPointlights:
       added_pointlights_checked_ = !added_pointlights_checked_;
       InvalidateRect(check_added_pointlights_, nullptr, FALSE);
@@ -2735,6 +2785,9 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
       break;
     case kIdBtnUpdate:
       OnCheckOrCancelUpdate();
+      break;
+    case kIdBtnRevertVersion:
+      OnRevertVersion();
       break;
     case kIdBtnSave:
       OnSaveConfig();
@@ -3052,7 +3105,7 @@ bool LauncherWindow::OnBakeNeuralPbr() {
 }
 
 void LauncherWindow::StartBackgroundUpdateCheck() {
-  if (is_extracting_ || is_checking_update_ || is_auto_checking_update_ ||
+  if (is_extracting_ || is_checking_update_ || is_fetching_releases_ || is_auto_checking_update_ ||
       is_downloading_update_ || is_unpacking_update_) {
     return;
   }
@@ -3080,7 +3133,7 @@ void LauncherWindow::OnCheckOrCancelUpdate() {
     SetUpdateFooterStatus(L"Cancelling update download...", update_progress_fraction_, false);
     return;
   }
-  if (is_extracting_ || is_checking_update_ || is_unpacking_update_) {
+  if (is_extracting_ || is_checking_update_ || is_fetching_releases_ || is_unpacking_update_) {
     return;
   }
   if (is_auto_checking_update_) {
@@ -3557,14 +3610,19 @@ void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
     return;
   }
 
+  StartReleaseDownload(result.release);
+}
+
+void LauncherWindow::StartReleaseDownload(const ReleaseInfo& release) {
+  const std::wstring tag_w = Utf8ToWide(release.tag_name);
   is_downloading_update_ = true;
   is_unpacking_update_ = false;
-  SetUpdateFooterStatus(L"Downloading " + new_tag_w + L"...", 0.0, false);
+  SetUpdateFooterStatus(L"Downloading " + tag_w + L"...", 0.0, false);
   RefreshInteractiveControlStates();
 
   HWND target_hwnd = hwnd_;
   const bool started = updater_.StartDownloadAndUnpack(
-      result.release,
+      release,
       [target_hwnd](const DownloadProgress& progress) {
         auto* copy = new DownloadProgress(progress);
         if (!PostMessageW(target_hwnd, kMsgUpdateProgress, 0,
@@ -3585,8 +3643,548 @@ void LauncherWindow::OnUpdateCheckComplete(const UpdateCheckResult& result) {
     is_unpacking_update_ = false;
     SetUpdateFooterStatus(L"", -1.0, false);
     RefreshInteractiveControlStates();
-    MessageBoxW(hwnd_, L"Failed to start update download.", L"Update Error", MB_OK | MB_ICONERROR);
+    MessageBoxW(hwnd_, L"Failed to start build download.", L"Download Error", MB_OK | MB_ICONERROR);
   }
+}
+
+void LauncherWindow::OnRevertVersion() {
+  if (is_extracting_ || is_checking_update_ || is_fetching_releases_ || is_downloading_update_ ||
+      is_unpacking_update_) {
+    return;
+  }
+  if (is_auto_checking_update_ || updater_.IsBusy()) {
+    MessageBoxW(hwnd_,
+                L"A background GitHub check is still finishing. Please click Revert Build again "
+                L"in a moment.",
+                L"Revert Build", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+
+  is_fetching_releases_ = true;
+  SetUpdateFooterStatus(L"Loading prior builds from GitHub...", -1.0, false);
+  RefreshInteractiveControlStates();
+
+  HWND target_hwnd = hwnd_;
+  const bool started = updater_.StartFetchReleases(
+      GetGitHubRepoSlug(), GetCurrentLauncherVersionString(),
+      [target_hwnd](const ReleaseListResult& result) {
+        auto* copy = new ReleaseListResult(result);
+        if (!PostMessageW(target_hwnd, kMsgReleaseListComplete, 0,
+                          reinterpret_cast<LPARAM>(copy))) {
+          delete copy;
+        }
+      });
+
+  if (!started) {
+    is_fetching_releases_ = false;
+    SetUpdateFooterStatus(L"", -1.0, false);
+    RefreshInteractiveControlStates();
+    MessageBoxW(hwnd_, L"Failed to query GitHub Releases.", L"Revert Build", MB_OK | MB_ICONERROR);
+  }
+}
+
+bool LauncherWindow::ShowRevertVersionDialog(const ReleaseListResult& result,
+                                             ReleaseInfo* selected_out) {
+  if (!selected_out) {
+    return false;
+  }
+  const SemanticVersion cur_ver = ParseSemanticVersion(result.current_version);
+  std::vector<const ReleaseInfo*> candidates;
+  candidates.reserve(result.releases.size());
+  // Show strictly older builds first, then any other non-current builds clearly labelled.
+  for (const auto& rel : result.releases) {
+    if (cur_ver.valid && rel.version.valid && CompareVersions(rel.version, cur_ver) == 0) {
+      continue;
+    }
+    if (cur_ver.valid && rel.version.valid && CompareVersions(rel.version, cur_ver) < 0) {
+      candidates.push_back(&rel);
+    }
+  }
+  for (const auto& rel : result.releases) {
+    if (cur_ver.valid && rel.version.valid && CompareVersions(rel.version, cur_ver) > 0) {
+      candidates.push_back(&rel);
+    }
+  }
+  if (candidates.empty()) {
+    return false;
+  }
+
+  constexpr wchar_t kDlgClassName[] = L"AcfaRevertVersionDialog";
+  constexpr int kDlgLogicalW = 580;
+  constexpr int kDlgLogicalH = 470;
+  constexpr WORD kIdReleaseList = 3101;
+  constexpr WORD kIdReleaseNotes = 3102;
+  constexpr UINT_PTR kDlgBtnSubclassId = 3;
+
+  struct DlgState {
+    LauncherWindow* owner = nullptr;
+    const std::vector<const ReleaseInfo*>* candidates = nullptr;
+    SemanticVersion cur_ver{};
+    std::wstring title_line;
+    std::wstring meta_line;
+    std::wstring preserve_note;
+    bool preserve_warn = false;
+    HWND dlg_hwnd = nullptr;
+    HWND list_releases = nullptr;
+    HWND edit_notes = nullptr;
+    HWND btn_install = nullptr;
+    HWND btn_cancel = nullptr;
+    HWND hovered_btn = nullptr;
+    int selected_index = 0;
+    bool done = false;
+    bool accepted = false;
+  };
+
+  DlgState state;
+  state.owner = this;
+  state.candidates = &candidates;
+  state.cur_ver = cur_ver;
+  state.title_line = L"Revert to a Prior Build";
+  state.meta_line = L"Currently installed: v" + Utf8ToWide(result.current_version) +
+                    L"  \u2022  Select a release from GitHub to download & install";
+  state.preserve_note =
+      L"Your config (acfa.toml, acfa_f6_settings.ini) and saves will be preserved. "
+      L"The launcher will download, install, and relaunch automatically.";
+  if (!paths_.repo_root.empty()) {
+    state.preserve_warn = true;
+    state.preserve_note +=
+        L"\nDev repo detected \u2014 selected build will unpack into: " +
+        paths_.launcher_dir.wstring();
+  }
+
+  static SUBCLASSPROC s_btn_subclass = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                          UINT_PTR subclass_id, DWORD_PTR ref_data) -> LRESULT {
+    auto* st = reinterpret_cast<DlgState*>(ref_data);
+    if (st) {
+      switch (msg) {
+        case WM_MOUSEMOVE:
+          if (st->hovered_btn != hwnd) {
+            HWND prev = st->hovered_btn;
+            st->hovered_btn = hwnd;
+            if (prev) InvalidateRect(prev, nullptr, FALSE);
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          break;
+        case WM_MOUSELEAVE:
+          if (st->hovered_btn == hwnd) {
+            st->hovered_btn = nullptr;
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          break;
+        case WM_NCDESTROY:
+          RemoveWindowSubclass(hwnd, s_btn_subclass, subclass_id);
+          break;
+        default:
+          break;
+      }
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+  };
+
+  auto update_notes_preview = [](DlgState* st) {
+    if (!st || !st->edit_notes || !st->candidates) return;
+    if (st->selected_index < 0 ||
+        static_cast<std::size_t>(st->selected_index) >= st->candidates->size()) {
+      SetWindowTextW(st->edit_notes, L"");
+      return;
+    }
+    const ReleaseInfo* rel = (*st->candidates)[static_cast<std::size_t>(st->selected_index)];
+    const std::wstring notes_w = Utf8ToWide(FormatReleaseNotesForDisplay(rel->body));
+    SetWindowTextW(st->edit_notes, notes_w.c_str());
+    SendMessageW(st->edit_notes, EM_SETSEL, 0, 0);
+  };
+
+  auto dlg_wndproc = [](HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) -> LRESULT {
+    DlgState* st = nullptr;
+    if (msg == WM_NCCREATE) {
+      auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lparam);
+      st = static_cast<DlgState*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+      st->dlg_hwnd = hwnd;
+    } else {
+      st = reinterpret_cast<DlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (!st || !st->owner) {
+      return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    LauncherWindow* owner = st->owner;
+    switch (msg) {
+      case WM_CREATE: {
+        const BOOL dark = TRUE;
+        DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+        DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkModeFallback, &dark, sizeof(dark));
+
+        st->list_releases = CreateWindowExW(
+            0, L"LISTBOX", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+            owner->Scale(26), owner->Scale(86), owner->Scale(kDlgLogicalW - 52),
+            owner->Scale(128), hwnd,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdReleaseList)), owner->instance_,
+            nullptr);
+        SendMessageW(st->list_releases, WM_SETFONT, reinterpret_cast<WPARAM>(owner->font_body_),
+                     TRUE);
+        TrySetDarkTheme(st->list_releases, L"DarkMode_Explorer");
+
+        for (const ReleaseInfo* rel : *st->candidates) {
+          std::wstring line = Utf8ToWide(rel->tag_name);
+          if (st->cur_ver.valid && rel->version.valid) {
+            if (CompareVersions(rel->version, st->cur_ver) > 0) {
+              line += L" [Newer]";
+            }
+          }
+          if (rel->prerelease) {
+            line += L" [Pre-release]";
+          }
+          if (rel->published_at.size() >= 10) {
+            line += L"  \u2022  " + Utf8ToWide(rel->published_at.substr(0, 10));
+          }
+          if (rel->selected_asset.size > 0) {
+            const double mb =
+                static_cast<double>(rel->selected_asset.size) / (1024.0 * 1024.0);
+            wchar_t sb[32]{};
+            swprintf_s(sb, L"%.1f MB", mb);
+            line += L"  \u2022  " + std::wstring(sb);
+          }
+          if (!rel->name.empty() && rel->name != rel->tag_name) {
+            line += L"  \u2014  " + Utf8ToWide(rel->name);
+          }
+          SendMessageW(st->list_releases, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(line.c_str()));
+        }
+        SendMessageW(st->list_releases, LB_SETCURSEL, 0, 0);
+
+        st->edit_notes = CreateWindowExW(
+            0, L"EDIT", nullptr,
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL |
+                ES_READONLY,
+            owner->Scale(26), owner->Scale(242), owner->Scale(kDlgLogicalW - 52),
+            owner->Scale(106), hwnd,
+            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdReleaseNotes)), owner->instance_,
+            nullptr);
+        SendMessageW(st->edit_notes, WM_SETFONT, reinterpret_cast<WPARAM>(owner->font_small_),
+                     TRUE);
+        TrySetDarkTheme(st->edit_notes, L"DarkMode_Explorer");
+
+        const int btn_y = kDlgLogicalH - 52;
+        st->btn_install = CreateWindowExW(
+            0, L"BUTTON", L"Install Selected Build",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            owner->Scale(kDlgLogicalW - 310), owner->Scale(btn_y), owner->Scale(174),
+            owner->Scale(34), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDOK)),
+            owner->instance_, nullptr);
+        st->btn_cancel = CreateWindowExW(
+            0, L"BUTTON", L"Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            owner->Scale(kDlgLogicalW - 126), owner->Scale(btn_y), owner->Scale(106),
+            owner->Scale(34), hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDCANCEL)),
+            owner->instance_, nullptr);
+        SetWindowSubclass(st->btn_install, s_btn_subclass, kDlgBtnSubclassId,
+                          reinterpret_cast<DWORD_PTR>(st));
+        SetWindowSubclass(st->btn_cancel, s_btn_subclass, kDlgBtnSubclassId,
+                          reinterpret_cast<DWORD_PTR>(st));
+        return 0;
+      }
+
+      case WM_ERASEBKGND:
+        return 1;
+
+      case WM_CTLCOLORLISTBOX:
+      case WM_CTLCOLOREDIT:
+      case WM_CTLCOLORSTATIC: {
+        HDC hdc = reinterpret_cast<HDC>(wparam);
+        SetTextColor(hdc, kColorText);
+        SetBkColor(hdc, kColorEditBg);
+        return reinterpret_cast<LRESULT>(owner->edit_brush_);
+      }
+
+      case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+
+        HDC mem_dc = CreateCompatibleDC(hdc);
+        HBITMAP mem_bmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        HGDIOBJ old_bmp = SelectObject(mem_dc, mem_bmp);
+        FillRect(mem_dc, &client, owner->bg_brush_);
+
+        Gdiplus::Graphics g(mem_dc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+        Gdiplus::LinearGradientBrush strip(
+            Gdiplus::Point(0, 0), Gdiplus::Point(client.right, 0),
+            ToGdipColor(kColorAccentPressed, 240), ToGdipColor(kColorAccentHover, 255));
+        g.FillRectangle(&strip, 0, 0, client.right, std::max(2, owner->Scale(2)));
+
+        // List card frame
+        FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(owner->Scale(20)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(80)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(kDlgLogicalW - 40)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(140)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(8)),
+                               ToGdipColor(kColorEditBg, 255),
+                               ToGdipColor(kColorCardBorder, 220), 1.0f);
+
+        // Release notes card frame
+        FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(owner->Scale(20)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(236)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(kDlgLogicalW - 40)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(118)),
+                               static_cast<Gdiplus::REAL>(owner->Scale(8)),
+                               ToGdipColor(kColorEditBg, 255),
+                               ToGdipColor(kColorCardBorder, 220), 1.0f);
+
+        SetBkMode(mem_dc, TRANSPARENT);
+        SelectObject(mem_dc, owner->font_section_);
+        SetTextColor(mem_dc, kColorText);
+        RECT t_rc = owner->ScaleRect(20, 14, kDlgLogicalW - 40, 24);
+        DrawTextW(mem_dc, st->title_line.c_str(), -1, &t_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        SelectObject(mem_dc, owner->font_small_);
+        SetTextColor(mem_dc, kColorMuted);
+        RECT m_rc = owner->ScaleRect(20, 40, kDlgLogicalW - 40, 18);
+        DrawTextW(mem_dc, st->meta_line.c_str(), -1, &m_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+        SelectObject(mem_dc, owner->font_body_bold_);
+        SetTextColor(mem_dc, kColorAccent);
+        RECT l_rc = owner->ScaleRect(20, 62, 220, 16);
+        DrawTextW(mem_dc, L"AVAILABLE BUILDS", -1, &l_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        RECT n_rc = owner->ScaleRect(20, 220, 220, 16);
+        DrawTextW(mem_dc, L"RELEASE NOTES", -1, &n_rc,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        SelectObject(mem_dc, owner->font_small_);
+        SetTextColor(mem_dc, st->preserve_warn ? kColorStatusWarn : kColorMuted);
+        RECT p_rc = owner->ScaleRect(20, 360, kDlgLogicalW - 40, 48);
+        DrawTextW(mem_dc, st->preserve_note.c_str(), -1, &p_rc,
+                  DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+
+        BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(mem_bmp);
+        DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+        return 0;
+      }
+
+      case WM_DRAWITEM: {
+        const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (!dis || dis->CtlType != ODT_BUTTON) break;
+        const bool primary = (dis->CtlID == IDOK);
+        const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+        const bool hovered = (dis->hwndItem == st->hovered_btn);
+
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        FillRect(hdc, &rc, owner->bg_brush_);
+
+        Gdiplus::Graphics g(hdc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        Gdiplus::Color fill;
+        Gdiplus::Color border;
+        COLORREF text_col = kColorText;
+        if (primary) {
+          const COLORREF c =
+              pressed ? kColorAccentPressed : (hovered ? kColorAccentHover : kColorAccent);
+          fill = ToGdipColor(c, 255);
+          border = fill;
+          text_col = RGB(0x10, 0x13, 0x18);
+        } else {
+          const COLORREF c = pressed ? kColorSecondaryPressed
+                                     : (hovered ? kColorSecondaryHover : kColorSecondary);
+          fill = ToGdipColor(c, 235);
+          border = ToGdipColor(kColorSecondaryBorder, 230);
+        }
+        FillAndStrokeRoundRect(g, 0.5f, 0.5f,
+                               static_cast<Gdiplus::REAL>(rc.right - rc.left) - 1.0f,
+                               static_cast<Gdiplus::REAL>(rc.bottom - rc.top) - 1.0f,
+                               static_cast<Gdiplus::REAL>(owner->Scale(7)), fill, border, 1.0f);
+        std::wstring label = GetControlText(dis->hwndItem);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, text_col);
+        HGDIOBJ old_f = SelectObject(hdc, owner->font_button_);
+        DrawTextW(hdc, label.c_str(), -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(hdc, old_f);
+        return TRUE;
+      }
+
+      case WM_COMMAND: {
+        const WORD cid = LOWORD(wparam);
+        const WORD code = HIWORD(wparam);
+        if (cid == kIdReleaseList && (code == LBN_SELCHANGE || code == LBN_DBLCLK)) {
+          const LRESULT sel = SendMessageW(st->list_releases, LB_GETCURSEL, 0, 0);
+          if (sel != LB_ERR) {
+            st->selected_index = static_cast<int>(sel);
+            const ReleaseInfo* rel =
+                (*st->candidates)[static_cast<std::size_t>(st->selected_index)];
+            const std::wstring notes_w = Utf8ToWide(FormatReleaseNotesForDisplay(rel->body));
+            SetWindowTextW(st->edit_notes, notes_w.c_str());
+            SendMessageW(st->edit_notes, EM_SETSEL, 0, 0);
+            if (code == LBN_DBLCLK) {
+              st->accepted = true;
+              st->done = true;
+            }
+          }
+          return 0;
+        }
+        if (cid == IDOK && code == BN_CLICKED) {
+          const LRESULT sel = SendMessageW(st->list_releases, LB_GETCURSEL, 0, 0);
+          if (sel != LB_ERR) {
+            st->selected_index = static_cast<int>(sel);
+            st->accepted = true;
+            st->done = true;
+          }
+          return 0;
+        }
+        if (cid == IDCANCEL && code == BN_CLICKED) {
+          st->accepted = false;
+          st->done = true;
+          return 0;
+        }
+        break;
+      }
+
+      case WM_CLOSE:
+        st->accepted = false;
+        st->done = true;
+        return 0;
+
+      default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+  };
+
+  static bool s_registered = false;
+  if (!s_registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = dlg_wndproc;
+    wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = kDlgClassName;
+    if (RegisterClassExW(&wc) != 0) {
+      s_registered = true;
+    }
+  }
+
+  constexpr DWORD kStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+  RECT desired{0, 0, Scale(kDlgLogicalW), Scale(kDlgLogicalH)};
+  AdjustWindowRectExForDpi(&desired, kStyle, FALSE, 0, dpi_);
+  const int dlg_w = desired.right - desired.left;
+  const int dlg_h = desired.bottom - desired.top;
+
+  RECT parent_rc{};
+  GetWindowRect(hwnd_, &parent_rc);
+  int pos_x = parent_rc.left + ((parent_rc.right - parent_rc.left) - dlg_w) / 2;
+  int pos_y = parent_rc.top + ((parent_rc.bottom - parent_rc.top) - dlg_h) / 2;
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+  if (GetMonitorInfoW(mon, &mi)) {
+    const RECT& wa = mi.rcWork;
+    if (pos_x + dlg_w > wa.right) pos_x = wa.right - dlg_w;
+    if (pos_y + dlg_h > wa.bottom) pos_y = wa.bottom - dlg_h;
+    if (pos_x < wa.left) pos_x = wa.left;
+    if (pos_y < wa.top) pos_y = wa.top;
+  }
+
+  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kDlgClassName, L"Revert to a Prior Build",
+                             kStyle, pos_x, pos_y, dlg_w, dlg_h, hwnd_, nullptr, instance_, &state);
+  if (!dlg) {
+    return false;
+  }
+
+  update_notes_preview(&state);
+  EnableWindow(hwnd_, FALSE);
+  ShowWindow(dlg, SW_SHOW);
+  UpdateWindow(dlg);
+  if (state.list_releases) {
+    SetFocus(state.list_releases);
+  }
+
+  MSG msg{};
+  while (!state.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+      state.accepted = false;
+      state.done = true;
+      break;
+    }
+    if (!IsDialogMessageW(dlg, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+  if (msg.message == WM_QUIT) {
+    PostQuitMessage(static_cast<int>(msg.wParam));
+  }
+
+  EnableWindow(hwnd_, TRUE);
+  DestroyWindow(dlg);
+  SetForegroundWindow(hwnd_);
+
+  if (state.accepted && state.selected_index >= 0 &&
+      static_cast<std::size_t>(state.selected_index) < candidates.size()) {
+    *selected_out = *candidates[static_cast<std::size_t>(state.selected_index)];
+    return true;
+  }
+  return false;
+}
+
+void LauncherWindow::OnReleaseListComplete(const ReleaseListResult& result) {
+  is_fetching_releases_ = false;
+  SetUpdateFooterStatus(L"", -1.0, false);
+  RefreshInteractiveControlStates();
+
+  if (!result.ok) {
+    const std::wstring msg = result.error.empty()
+                                 ? L"Could not load releases from GitHub."
+                                 : Utf8ToWide(result.error);
+    MessageBoxW(hwnd_, msg.c_str(), L"Revert Build Failed", MB_OK | MB_ICONERROR);
+    return;
+  }
+
+  ReleaseInfo chosen;
+  if (!ShowRevertVersionDialog(result, &chosen)) {
+    const SemanticVersion cur = ParseSemanticVersion(result.current_version);
+    bool any_other = false;
+    for (const auto& r : result.releases) {
+      if (!cur.valid || !r.version.valid || CompareVersions(r.version, cur) != 0) {
+        any_other = true;
+        break;
+      }
+    }
+    if (!any_other) {
+      MessageBoxW(hwnd_,
+                  L"No other downloadable builds were found on GitHub Releases.",
+                  L"Revert Build", MB_OK | MB_ICONINFORMATION);
+    }
+    return;
+  }
+
+  const std::wstring tag_w = Utf8ToWide(chosen.tag_name);
+  const std::wstring confirm =
+      L"Download and install build " + tag_w + L"?\n\n"
+      L"Your config and saves will be preserved, and the launcher will restart automatically.";
+  if (MessageBoxW(hwnd_, confirm.c_str(), L"Confirm Build Switch",
+                  MB_YESNO | MB_ICONQUESTION) != IDYES) {
+    return;
+  }
+
+  StartReleaseDownload(chosen);
 }
 
 void LauncherWindow::OnUpdateProgress(const DownloadProgress& progress) {

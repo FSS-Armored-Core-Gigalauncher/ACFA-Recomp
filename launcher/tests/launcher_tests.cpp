@@ -1778,6 +1778,75 @@ void TestShaderPrecompilerRunner(const std::filesystem::path& temp_dir) {
                pbr_ev.done_result.pbr_normals == 120 && pbr_ev.done_result.pbr_specs == 145 &&
                pbr_ev.done_result.elapsed_ms == 1234,
            "ParseCompilerLine parses pbr_normals and pbr_specs fields");
+
+    // Neural PBR maps checkbox default OFF & INI round-trip
+    {
+      const auto np_toml = root / "neural_pbr.toml";
+      const auto np_ini = root / "neural_pbr.ini";
+      const auto def_loaded = LoadSettings(np_toml, np_ini);
+      Expect(!def_loaded.neural_pbr_maps, "neural_pbr_maps defaults to OFF");
+
+      LauncherSettings on_s = def_loaded;
+      on_s.neural_pbr_maps = true;
+      Expect(SaveSettings(on_s, np_toml, np_ini).ok, "SaveSettings neural_pbr_maps=true ok");
+      const auto on_loaded = LoadSettings(np_toml, np_ini);
+      Expect(on_loaded.neural_pbr_maps, "neural_pbr_maps=true round-trip");
+
+      LauncherSettings off_s = on_loaded;
+      off_s.neural_pbr_maps = false;
+      Expect(SaveSettings(off_s, np_toml, np_ini).ok, "SaveSettings neural_pbr_maps=false ok");
+      const auto off_loaded = LoadSettings(np_toml, np_ini);
+      Expect(!off_loaded.neural_pbr_maps, "neural_pbr_maps=false round-trip");
+    }
+
+    // ParseGitHubReleasesListJson sorts descending, skips drafts & releases without zips
+    {
+      const std::string list_json = R"([
+        {
+          "tag_name": "v0.1.0",
+          "name": "Initial Release",
+          "published_at": "2026-10-01T12:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "body": "Old release notes",
+          "assets": [{"name": "ACFA-Recomp-v0.1.0-win-x64.zip", "browser_download_url": "https://example.com/0.1.0.zip", "size": 100000000}]
+        },
+        {
+          "tag_name": "v0.1.3",
+          "name": "Draft Build",
+          "published_at": "2026-12-27T12:00:00Z",
+          "draft": true,
+          "prerelease": false,
+          "body": "Draft",
+          "assets": [{"name": "ACFA-Recomp-v0.1.3-win-x64.zip", "browser_download_url": "https://example.com/0.1.3.zip", "size": 120000000}]
+        },
+        {
+          "tag_name": "v0.1.2",
+          "name": "Second Release",
+          "published_at": "2026-12-10T12:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "body": "Mid release notes",
+          "assets": [{"name": "ACFA-Recomp-v0.1.2-win-x64.zip", "browser_download_url": "https://example.com/0.1.2.zip", "size": 110000000}]
+        },
+        {
+          "tag_name": "v0.1.1",
+          "name": "No Zip Release",
+          "published_at": "2026-11-01T12:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "body": "Missing zip",
+          "assets": []
+        }
+      ])";
+      std::vector<ReleaseInfo> rels;
+      std::string err;
+      Expect(ParseGitHubReleasesListJson(list_json, &rels, &err),
+             "ParseGitHubReleasesListJson succeeds");
+      Expect(rels.size() == 2 && rels[0].tag_name == "v0.1.2" && rels[1].tag_name == "v0.1.0" &&
+                 rels[0].published_at == "2026-12-10T12:00:00Z",
+             "ParseGitHubReleasesListJson filters drafts/empty-assets and sorts newest-first");
+    }
   }
 }
 

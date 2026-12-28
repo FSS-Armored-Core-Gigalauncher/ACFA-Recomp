@@ -67,6 +67,7 @@ class LauncherWindow {
   void OnExtractProgress(const std::string& line);
   void OnExtractComplete(const ExtractResult& result);
   void OnUpdateCheckComplete(const UpdateCheckResult& result);
+  void OnReleaseListComplete(const ReleaseListResult& result);
   void OnUpdateProgress(const DownloadProgress& progress);
   void OnUpdatePrepareComplete(const UpdatePrepareResult& result);
   HBRUSH OnCtlColor(HDC hdc, HWND ctrl, UINT msg);
@@ -102,7 +103,10 @@ class LauncherWindow {
   bool OnBakeNeuralPbr();
   void StartBackgroundUpdateCheck();
   void OnCheckOrCancelUpdate();
+  void OnRevertVersion();
+  void StartReleaseDownload(const ReleaseInfo& release);
   bool ShowUpdateAvailableDialog(const UpdateCheckResult& result);
+  bool ShowRevertVersionDialog(const ReleaseListResult& result, ReleaseInfo* selected_out);
   void InvalidateUpdateBanner();
   void OnSaveConfig();
   void OnImportSave();
@@ -168,12 +172,14 @@ class LauncherWindow {
   HWND combo_low_latency_ = nullptr;
   HWND check_vsync_ = nullptr;
   HWND check_volfog_ = nullptr;
+  HWND check_neural_pbr_ = nullptr;
   HWND check_added_pointlights_ = nullptr;
   HWND tooltip_hwnd_ = nullptr;
 
   HWND btn_compile_shaders_ = nullptr;
   HWND btn_bake_pbr_ = nullptr;
   HWND btn_update_ = nullptr;
+  HWND btn_revert_version_ = nullptr;
   HWND btn_save_ = nullptr;
   HWND btn_play_ = nullptr;
   HWND btn_import_save_ = nullptr;
@@ -186,6 +192,7 @@ class LauncherWindow {
   int last_valid_low_latency_idx_ = 0;
   bool vsync_checked_ = true;
   bool volfog_checked_ = false;
+  bool neural_pbr_checked_ = false;
   bool added_pointlights_checked_ = true;
 
   // State
@@ -200,6 +207,7 @@ class LauncherWindow {
   bool updating_path_text_ = false;
   bool is_extracting_ = false;
   bool is_checking_update_ = false;
+  bool is_fetching_releases_ = false;
   bool is_auto_checking_update_ = false;
   bool has_new_version_available_ = false;
   bool is_downloading_update_ = false;
