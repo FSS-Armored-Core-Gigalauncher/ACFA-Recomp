@@ -1,5 +1,15 @@
 #include "acfa_material_studio.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -256,62 +266,85 @@ bool AcfaMaterialStudioManager::SaveToDisk(std::filesystem::path* out_path) {
   std::error_code ec;
   std::filesystem::create_directories(path.parent_path(), ec);
 
-  std::ofstream out(path, std::ios::trunc);
-  if (!out.is_open()) {
+  auto tmp_path = path;
+  tmp_path += ".tmp";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      return false;
+    }
+    out << "# Armored Core: For Answer - Material Studio Per-Texture Overrides\n";
+    out << "# Keyed by singular tf0 XXH3_64 texture content hash (+ optional ps_hash_filter).\n\n";
+    out << std::fixed << std::setprecision(4);
+
+    for (size_t i = 0; i < entries_.size(); ++i) {
+      const auto& m = entries_[i];
+      const auto& e = m.entry;
+      out << "[material_" << i << "]\n";
+      out << "label=" << m.label << "\n";
+      if (!m.map_hint.empty()) {
+        out << "map_hint=" << m.map_hint << "\n";
+      }
+      out << "tf0_hash=" << Hex64(e.tf0_base_hash) << "\n";
+      out << "ps_hash_filter=" << Hex64(e.ps_hash_filter) << "\n";
+      out << "last_ps_hash=" << Hex64(m.last_ps_hash) << "\n";
+      out << "tf0_w=" << m.tf0_w << "\n";
+      out << "tf0_h=" << m.tf0_h << "\n";
+      out << "enabled=" << e.enabled << "\n";
+      out << "flags=" << e.flags << "\n";
+      out << "rough_scale=" << e.rough_scale << "\n";
+      out << "rough_bias=" << e.rough_bias << "\n";
+      out << "metallic=" << e.metallic << "\n";
+      out << "spec_f0_gain=" << e.spec_f0_gain << "\n";
+      out << "glass_refl_boost=" << e.glass_refl_boost << "\n";
+      out << "normal_intensity=" << e.normal_intensity << "\n";
+      out << "normal_toksvig_scale=" << e.normal_toksvig_scale << "\n";
+      out << "normal_grazing_fade=" << e.normal_grazing_fade << "\n";
+      out << "gen_norm_macro_balance=" << e.gen_norm_macro_balance << "\n";
+      out << "gen_norm_chroma_guard=" << e.gen_norm_chroma_guard << "\n";
+      out << "gen_norm_spec_fusion=" << e.gen_norm_spec_fusion << "\n";
+      out << "gen_norm_deblock=" << e.gen_norm_deblock << "\n";
+      out << "gen_norm_neural_detail_blend=" << e.gen_norm_neural_detail_blend << "\n";
+      out << "gen_norm_neural_strength_scale=" << e.gen_norm_neural_strength_scale << "\n";
+      out << "gen_spec_metallic_sens=" << e.gen_spec_metallic_sens << "\n";
+      out << "gen_spec_cavity_strength=" << e.gen_spec_cavity_strength << "\n";
+      out << "gen_spec_tf1_fusion=" << e.gen_spec_tf1_fusion << "\n";
+      out << "detail_archetype=" << static_cast<uint32_t>(e.detail_archetype) << "\n";
+      out << "detail_normal_strength=" << e.detail_normal_strength << "\n";
+      out << "detail_rough_strength=" << e.detail_rough_strength << "\n";
+      out << "detail_tile_meters=" << e.detail_tile_meters << "\n";
+      out << "refl_mode=" << static_cast<uint32_t>(e.refl_mode) << "\n";
+      out << "refl_intensity=" << e.refl_intensity << "\n";
+      out << "refl_fresnel_scale=" << e.refl_fresnel_scale << "\n";
+      out << "refl_roughness_bias=" << e.refl_roughness_bias << "\n";
+      out << "refl_max_roughness=" << e.refl_max_roughness << "\n";
+      out << "refl_max_dist=" << e.refl_max_dist << "\n";
+      out << "refl_max_brightness=" << e.refl_max_brightness << "\n";
+      out << "refl_albedo_darken=" << e.refl_albedo_darken << "\n";
+      out << "refl_tint_override=" << e.refl_tint_override << "\n";
+      out << "refl_normal_flatten=" << e.refl_normal_flatten << "\n";
+      out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n\n";
+    }
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+  }
+#ifdef _WIN32
+  if (!MoveFileExW(tmp_path.c_str(), path.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    std::filesystem::remove(tmp_path, ec);
     return false;
   }
-  out << "# Armored Core: For Answer - Material Studio Per-Texture Overrides\n";
-  out << "# Keyed by singular tf0 XXH3_64 texture content hash (+ optional ps_hash_filter).\n\n";
-  out << std::fixed << std::setprecision(4);
-
-  for (size_t i = 0; i < entries_.size(); ++i) {
-    const auto& m = entries_[i];
-    const auto& e = m.entry;
-    out << "[material_" << i << "]\n";
-    out << "label=" << m.label << "\n";
-    if (!m.map_hint.empty()) {
-      out << "map_hint=" << m.map_hint << "\n";
-    }
-    out << "tf0_hash=" << Hex64(e.tf0_base_hash) << "\n";
-    out << "ps_hash_filter=" << Hex64(e.ps_hash_filter) << "\n";
-    out << "last_ps_hash=" << Hex64(m.last_ps_hash) << "\n";
-    out << "tf0_w=" << m.tf0_w << "\n";
-    out << "tf0_h=" << m.tf0_h << "\n";
-    out << "enabled=" << e.enabled << "\n";
-    out << "flags=" << e.flags << "\n";
-    out << "rough_scale=" << e.rough_scale << "\n";
-    out << "rough_bias=" << e.rough_bias << "\n";
-    out << "metallic=" << e.metallic << "\n";
-    out << "spec_f0_gain=" << e.spec_f0_gain << "\n";
-    out << "glass_refl_boost=" << e.glass_refl_boost << "\n";
-    out << "normal_intensity=" << e.normal_intensity << "\n";
-    out << "normal_toksvig_scale=" << e.normal_toksvig_scale << "\n";
-    out << "normal_grazing_fade=" << e.normal_grazing_fade << "\n";
-    out << "gen_norm_macro_balance=" << e.gen_norm_macro_balance << "\n";
-    out << "gen_norm_chroma_guard=" << e.gen_norm_chroma_guard << "\n";
-    out << "gen_norm_spec_fusion=" << e.gen_norm_spec_fusion << "\n";
-    out << "gen_norm_deblock=" << e.gen_norm_deblock << "\n";
-    out << "gen_norm_neural_detail_blend=" << e.gen_norm_neural_detail_blend << "\n";
-    out << "gen_norm_neural_strength_scale=" << e.gen_norm_neural_strength_scale << "\n";
-    out << "gen_spec_metallic_sens=" << e.gen_spec_metallic_sens << "\n";
-    out << "gen_spec_cavity_strength=" << e.gen_spec_cavity_strength << "\n";
-    out << "gen_spec_tf1_fusion=" << e.gen_spec_tf1_fusion << "\n";
-    out << "detail_archetype=" << static_cast<uint32_t>(e.detail_archetype) << "\n";
-    out << "detail_normal_strength=" << e.detail_normal_strength << "\n";
-    out << "detail_rough_strength=" << e.detail_rough_strength << "\n";
-    out << "detail_tile_meters=" << e.detail_tile_meters << "\n";
-    out << "refl_mode=" << static_cast<uint32_t>(e.refl_mode) << "\n";
-    out << "refl_intensity=" << e.refl_intensity << "\n";
-    out << "refl_fresnel_scale=" << e.refl_fresnel_scale << "\n";
-    out << "refl_roughness_bias=" << e.refl_roughness_bias << "\n";
-    out << "refl_max_roughness=" << e.refl_max_roughness << "\n";
-    out << "refl_max_dist=" << e.refl_max_dist << "\n";
-    out << "refl_max_brightness=" << e.refl_max_brightness << "\n";
-    out << "refl_albedo_darken=" << e.refl_albedo_darken << "\n";
-    out << "refl_tint_override=" << e.refl_tint_override << "\n";
-    out << "refl_normal_flatten=" << e.refl_normal_flatten << "\n";
-    out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n\n";
+#else
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
   }
+#endif
 
   dirty_ = false;
   REXLOG_INFO("AcfaMaterialStudio: saved {} per-texture material override(s) to {}",

@@ -23,7 +23,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-WORKBENCH_SERVER = Path(r"C:\Users\fromsoftserve\.gemini\config\plugins\fss-gpu-workbench\server")
+import os
+WORKBENCH_SERVER = Path(
+    os.environ.get(
+        "FSS_GPU_WORKBENCH_SERVER",
+        str(Path.home() / ".gemini" / "config" / "plugins" / "fss-gpu-workbench" / "server"),
+    )
+)
 if str(WORKBENCH_SERVER) not in sys.path:
     sys.path.insert(0, str(WORKBENCH_SERVER))
 

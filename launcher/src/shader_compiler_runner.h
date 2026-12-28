@@ -110,6 +110,7 @@ class ShaderCompilerRunner {
              std::function<void(const ShaderCompileResult&)> on_complete);
 
   void Cancel();
+  void StopAndJoin();
 
  private:
   std::atomic<bool> running_{false};

@@ -477,12 +477,9 @@ pass RtgiSkyResolve : compute(128, 1, 1) {
     float2 octUv = (float2(float(bx) + 0.5, float(by) + 0.5)) / float2(float(kRtgiSkyW), float(kRtgiSkyH));
     float3 d = RtgiOctDecodeZenith(octUv);
     float3 fallback = lerp(ground_ambient_rgb.rgb, sky_ambient_rgb.rgb, saturate(d.y * 0.5 + 0.5));
-    if (cnt > 0u) {
-      float invW = (1.0 / 256.0) / float(cnt);
-      outRgb = GiSanitizeRgb(float3(float(sumQ.x) * invW, float(sumQ.y) * invW, float(sumQ.z) * invW), 8.0);
-    } else {
-      outRgb = GiSanitizeRgb(fallback, 8.0);
-    }
+    // Always seed cleanly from analytical hemisphere ambient on reset so Frame 0 never bakes
+    // stale or uninitialized accumulator bins into permanent unobserved sky dome cells.
+    outRgb = GiSanitizeRgb(fallback, 8.0);
   } else {
     float3 prevRgb = GiSanitizeRgb(asfloat(g_RtgiSkyBuf.Load3(off + 20u)), 8.0);
     if (cnt > 0u) {
@@ -608,7 +605,7 @@ bool SampleDynVel(uint2 velDim, float2 uv, out float2 outMv) {
     float2 uv = (float2(fpx) + 0.5) * invFull;
     int2 dpx = RtgiClampPx(int2(uv * float2(depth_size)), depth_size);
     float z = g_LinearZ.Load(int3(dpx, 0));
-    if (z >= 64000.0) {
+    if (!isfinite(z) || !(z < 64000.0)) {
       continue;
     }
     float3 gbufN = float3(0.0, 1.0, 0.0);
@@ -1066,11 +1063,14 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
     // tight (0.11m/0.06m) on 15m NEXTs, and >24-bit depth quantization error (2.5-6m) at 1-2.5km
     // so distant Line Ark / Arms Fort trusses NEVER self-intersect and strobe!
     float originBias = clamp(bias_normal + bias_dist_scale * linZ, 0.02, 6.0);
-    float rayTMin = clamp(0.04 + 0.0014 * linZ, 0.04, 3.0);
+    float safeMaxDist = max(max_ray_dist, 1.0);
+    float rayTMin = min(clamp(0.04 + 0.0014 * linZ, 0.04, 3.0), safeMaxDist * 0.5);
     float3 toCamV = cam_pos_world.xyz - worldPos;
     float toCamL2 = dot(toCamV, toCamV);
-    float3 toCam = (toCamL2 > 1e-6) ? (toCamV * rsqrt(toCamL2)) : nGeo;
+    float3 toCam = (isfinite(toCamL2) && toCamL2 > 1e-6) ? (toCamV * rsqrt(toCamL2)) : nGeo;
     float3 origin = worldPos + nGeo * originBias + toCam * (originBias * 0.45);
+    const bool probeValid = all(isfinite(origin)) && all(isfinite(nGeo)) &&
+                            isfinite(linZ) && rayTMin < safeMaxDist;
 
     [loop]
     for (uint it = 0u; it < iters; ++it) {
@@ -1079,11 +1079,14 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
       uint jh = RtgiPcg(probeIdx ^ (rIdx * 747796405u) ^ (frame_index * 2654435761u));
       float3 rayJit = float3(float(jh & 1023u), float((jh >> 10u) & 1023u), float((jh >> 20u) & 1023u)) * (1.0 / 1024.0);
       float3 rad = float3(0.0, 0.0, 0.0);
-      float sky = 0.0;
-      float hDist = max_ray_dist;
+      float sky = 1.0;
+      float hDist = safeMaxDist;
       float ghost = 0.0;
-      TraceSingleRtgiRay(origin, rayDir, rayTMin, rayJit, hasGbufN, hasGiHash, swapRb, gbufDim,
-                         rad, sky, hDist, ghost);
+      if (probeValid && all(isfinite(rayDir)) && dot(rayDir, rayDir) > 1e-6) {
+        sky = 0.0;
+        TraceSingleRtgiRay(origin, rayDir, rayTMin, rayJit, hasGbufN, hasGiHash, swapRb, gbufDim,
+                           rad, sky, hDist, ghost);
+      }
 
       shR += float4(rad.r, rad.r * rayDir);
       shG += float4(rad.g, rad.g * rayDir);

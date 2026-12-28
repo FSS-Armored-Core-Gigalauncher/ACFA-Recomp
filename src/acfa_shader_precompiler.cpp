@@ -237,16 +237,23 @@ bool ParseBnd3Smart(const uint8_t* raw, size_t raw_size, std::vector<Bnd3Entry>&
         csize >= 2 && payload[0] == 0x78 &&
         (payload[1] == 0x9C || payload[1] == 0xDA || payload[1] == 0x01);
     if ((has_comp && usize != csize && csize > 0) || looks_zlib) {
-      int out_len = 0;
-      const int hint = static_cast<int>(std::max<uint32_t>(usize, csize * 2u));
-      char* decoded = stbi_zlib_decode_malloc_guesssize(
-          reinterpret_cast<const char*>(payload), static_cast<int>(csize), hint, &out_len);
-      if (decoded && out_len > 0) {
-        ent.data.resize(static_cast<size_t>(out_len));
-        std::memcpy(ent.data.data(), decoded, static_cast<size_t>(out_len));
-        stbi_image_free(decoded);
+      constexpr uint32_t kMaxBndEntryBytes = 64u * 1024u * 1024u;
+      if (csize <= kMaxBndEntryBytes && usize <= kMaxBndEntryBytes) {
+        int out_len = 0;
+        const uint64_t hint64 = std::min<uint64_t>(
+            std::max<uint64_t>(usize, static_cast<uint64_t>(csize) * 2ull), kMaxBndEntryBytes);
+        const int hint = static_cast<int>(std::max<uint64_t>(hint64, 64ull));
+        char* decoded = stbi_zlib_decode_malloc_guesssize(
+            reinterpret_cast<const char*>(payload), static_cast<int>(csize), hint, &out_len);
+        if (decoded && out_len > 0) {
+          ent.data.resize(static_cast<size_t>(out_len));
+          std::memcpy(ent.data.data(), decoded, static_cast<size_t>(out_len));
+          stbi_image_free(decoded);
+        } else {
+          if (decoded) stbi_image_free(decoded);
+          ent.data.assign(payload, payload + csize);
+        }
       } else {
-        if (decoded) stbi_image_free(decoded);
         ent.data.assign(payload, payload + csize);
       }
     } else {
@@ -534,7 +541,11 @@ bool LoadAcfaTomlGpuSettings(const std::filesystem::path& toml_path, AcfaTomlGpu
     return true;
   }
   try {
-    toml::table tbl = toml::parse_file(toml_path.string());
+    std::ifstream toml_in(toml_path, std::ios::binary);
+    if (!toml_in) {
+      return true;
+    }
+    toml::table tbl = toml::parse(toml_in, std::wstring_view(toml_path.wstring()));
     if (auto app = tbl["app"].as_table()) {
       if (auto v = (*app)["user_root"].value<std::string>()) {
         out.user_root_override = *v;
@@ -731,6 +742,12 @@ AcfaPrecompileSummary RunAcfaShaderPrecompile(const AcfaPrecompileOptions& optio
   summary.extracted_xpu = ext_stats.xpu_count;
   summary.parsed_mtds = ext_stats.mtd_count;
 
+  // AC:FA's G-Buffer MRT, Z-Prepass, and Terrain Tessellation rely on the RTV path across all
+  // vendors (NVIDIA/AMD/Intel). Default empty render_target_path to "rtv" so Intel GPUs don't
+  // silently flip to ROV and mismatch the RTV catalog/user cache.
+  if (toml_cfg.render_target_path.empty()) {
+    toml_cfg.render_target_path = "rtv";
+  }
   const bool prefer_rov = (toml_cfg.render_target_path == "rov");
   const std::filesystem::path user_xpso_path =
       shareable_root /

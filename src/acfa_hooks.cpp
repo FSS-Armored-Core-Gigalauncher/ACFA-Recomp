@@ -1076,7 +1076,9 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
           continue;
         }
         // Only replace retail *_s.smd when it has < 85% of the FLVER0's opaque triangles.
-        if (synth.opaque_tri_count < 32u || retail_tris * 100u >= synth.opaque_tri_count * 85u) {
+        if (synth.opaque_tri_count < 32u ||
+            static_cast<uint64_t>(retail_tris) * 100ull >=
+                static_cast<uint64_t>(synth.opaque_tri_count) * 85ull) {
           continue;
         }
         is_sparse_replacement = true;
@@ -1106,8 +1108,11 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
       const rex::u32 smd_size = static_cast<rex::u32>(synth.smd_bytes.size());
       const rex::u32 smd_buf =
           rex::ppc::HostToGuestCall<rex::u32>(&sub_821D0600, heap0, smd_size, 16u, 0u, 0u);
-      if (smd_buf == 0u) {
-        REXSYS_WARN("AcfaMapShadows: heap0 OOM allocating {}B smd_buf", smd_size);
+      if (smd_buf == 0u || !acfa::IsGuestSpanReadable(base, smd_buf, smd_size, 1u)) {
+        REXSYS_WARN("AcfaMapShadows: heap0 OOM/invalid smd_buf=0x{:08X} ({}B)", smd_buf, smd_size);
+        if (smd_buf != 0u) {
+          rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_buf);
+        }
         rex::ppc::HostToGuestCall<void>(&sub_8255B540, smd_obj, 1u);
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
@@ -1318,14 +1323,40 @@ REX_HOOK_RAW(sub_82556868) {
   if (cur == end_ptr && orig_cur < end_ptr) {
     const uint32_t n = s_diag_logs.fetch_add(1u, std::memory_order_relaxed);
     if (n < 16u) {
-      const char* nstr =
-          (is_valid_guest_ptr(needle) && IsHostByteReadable(base + needle))
-              ? reinterpret_cast<const char*>(base + needle)
-              : "<invalid>";
+      char safe_needle[65] = "<invalid>";
+      if (is_valid_guest_ptr(needle)) {
+        const char* src = reinterpret_cast<const char*>(base + needle);
+        uintptr_t last_pg = UINTPTR_MAX;
+        size_t len = 0;
+        bool ok = true;
+        for (; len < 64u; ++len) {
+          const uintptr_t pg = reinterpret_cast<uintptr_t>(src + len) & ~uintptr_t(0xFFFu);
+          if (pg != last_pg) {
+            if (!IsHostByteReadable(src + len)) {
+              ok = false;
+              break;
+            }
+            last_pg = pg;
+          }
+          const char c = src[len];
+          if (c == '\0') break;
+          safe_needle[len] = (static_cast<unsigned char>(c) >= 32u &&
+                              static_cast<unsigned char>(c) < 127u)
+                                 ? c
+                                 : '?';
+        }
+        if (ok) {
+          safe_needle[len] = '\0';
+        } else if (len > 0) {
+          safe_needle[len] = '\0';
+        } else {
+          std::memcpy(safe_needle, "<invalid>", 10);
+        }
+      }
       REXSYS_WARN(
           "AcfaBoneLookup: sub_82556868 miss cur=0x{:08X} end=0x{:08X} needle=0x{:08X} ('{}') "
           "skipped_null={}",
-          orig_cur, end_ptr, needle, nstr, skipped_null ? 1 : 0);
+          orig_cur, end_ptr, needle, safe_needle, skipped_null ? 1 : 0);
     }
   }
 

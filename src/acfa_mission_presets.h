@@ -84,7 +84,8 @@ void NotifyPresetFilesChanged(std::string_view saved_mission_id, std::string_vie
 // Thread-safe live state snapshot for F6 UI and Workbench IPC.
 LiveMissionSnapshot GetLiveMissionSnapshot();
 
-// Install the VFS observer (called once during startup in main.cpp).
+// Install/shutdown the VFS observer & exit timer (called during startup/shutdown in main.cpp).
 void InstallMissionFileObserver();
+void ShutdownMissionPresets();
 
 }  // namespace acfa

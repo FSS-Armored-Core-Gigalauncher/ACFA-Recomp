@@ -184,9 +184,9 @@ resources {
     import g_AeGbufMat      : Tex2D<RGBA8,   Color<LinearHDR>> state(SRV, restore: SRV);
     import g_AeGbufAlbedo   : Tex2D<RGBA8,   Color<LinearHDR>> state(SRV, restore: SRV);
     import g_AeLinearZ      : Tex2D<R32F,    Depth<LinearZ>>   state(SRV, restore: SRV);
-    import g_AeStateSrv     : Tex2D<RGBA32F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AeStateSrv     : Tex2D<R32F,    Color<LinearHDR>> state(SRV, restore: SRV);
     import g_AeHistUav      : Tex2D<R32U,    Color<LinearHDR>> state(UAV, restore: UAV, allow_uav);
-    import g_AeStateUav     : Tex2D<RGBA32F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_AeStateUav     : Tex2D<R32F,    Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
     import g_AeTf5Out       : Tex2D<R16F,    Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
     import g_DofDepth       : Tex2D<R32F,    Depth<LinearZ>>   state(SRV, restore: SRV);
     import g_DofHalfFarSrv  : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
@@ -921,7 +921,11 @@ groupshared uint gs_aeBins[256];
       totalW += (float)gs_aeBins[i];
     }
 
-    float4 prevState = g_AeStateUav[uint2(0u, 0u)];
+    float4 prevState = float4(
+        g_AeStateUav[uint2(0u, 0u)],
+        g_AeStateUav[uint2(1u, 0u)],
+        g_AeStateUav[uint2(2u, 0u)],
+        g_AeStateUav[uint2(3u, 0u)]);
     const bool doReset = ((flags & 8u) != 0u) || !all(isfinite(prevState)) || prevState.x <= 1e-4;
     if (doReset) {
       prevState = float4(1.0, 0.0, 0.0, max(key_value, 0.05));
@@ -929,7 +933,10 @@ groupshared uint gs_aeBins[256];
 
     // Hold adaptation during loading screens / fade-to-black (< 64 weighted samples).
     if (totalW < 64.0) {
-      g_AeStateUav[uint2(0u, 0u)] = prevState;
+      g_AeStateUav[uint2(0u, 0u)] = prevState.x;
+      g_AeStateUav[uint2(1u, 0u)] = prevState.y;
+      g_AeStateUav[uint2(2u, 0u)] = prevState.z;
+      g_AeStateUav[uint2(3u, 0u)] = prevState.w;
       return;
     }
 
@@ -977,7 +984,10 @@ groupshared uint gs_aeBins[256];
     }
 
     const float curExp = clamp(exp2(curEv), exp2(min_ev), exp2(max_ev));
-    g_AeStateUav[uint2(0u, 0u)] = float4(curExp, curEv, targetEv, avgLum);
+    g_AeStateUav[uint2(0u, 0u)] = curExp;
+    g_AeStateUav[uint2(1u, 0u)] = curEv;
+    g_AeStateUav[uint2(2u, 0u)] = targetEv;
+    g_AeStateUav[uint2(3u, 0u)] = avgLum;
   }
     }
 }
@@ -1001,8 +1011,8 @@ pass AutoExpWriteTf5 : compute(8, 8, 1) {
   if (dispatch_id.x >= dst_size.x || dispatch_id.y >= dst_size.y) {
     return;
   }
-  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
-  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+  const float stX = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(stX) && stX > 1e-4) ? stX : 1.0;
   const float tf5Val = clamp((max(mission_c105, 0.01) / curExp) - 0.001, 0.002, 64.0);
   g_AeTf5Out[dispatch_id.xy] = tf5Val;
     }
@@ -1029,8 +1039,8 @@ pass AutoExpApply : compute(8, 8, 1) {
   const int2 px = int2(dispatch_id.xy);
   const bool swapRb = (flags & 1u) != 0u;
   const bool doShoulder = (flags & 32u) != 0u;
-  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
-  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+  const float stX = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(stX) && stX > 1e-4) ? stX : 1.0;
 
   float4 src = g_BloomSrc1.Load(int3(px, 0));
   float3 col = SafeHdr(src.rgb);
@@ -1072,8 +1082,8 @@ pass AutoExpApplyInPlace : compute(8, 8, 1) {
   const int2 px = int2(dispatch_id.xy);
   const bool swapRb = (flags & 1u) != 0u;
   const bool doShoulder = (flags & 32u) != 0u;
-  const float4 st = g_AeStateSrv.Load(int3(0, 0, 0));
-  const float curExp = (isfinite(st.x) && st.x > 1e-4) ? st.x : 1.0;
+  const float stX = g_AeStateSrv.Load(int3(0, 0, 0));
+  const float curExp = (isfinite(stX) && stX > 1e-4) ? stX : 1.0;
 
   float4 src = g_BloomOut[px];
   float3 col = SafeHdr(src.rgb);

@@ -174,14 +174,31 @@ std::filesystem::path FindConfigRootDir() {
     }
     current = parent;
   }
-  return exe_dir;
+  const auto exe_cfg = exe_dir / "config";
+  if (std::filesystem::is_directory(exe_cfg, ec) && !ec) {
+    return exe_cfg;
+  }
+  ec.clear();
+  if (std::filesystem::is_directory(exe_dir / "presets", ec) && !ec) {
+    return exe_dir;
+  }
+  return exe_cfg;
 }
+
+struct PendingPresetApply {
+  ApplyVisualPresetCallback cb = nullptr;
+  std::string mission_id;
+  std::string map_id;
+  uint64_t seq = 0;
+  std::string log_msg;
+};
 
 struct DetectorState {
   std::mutex mtx;
   LiveMissionSnapshot live;
   bool seen_scene_objs_in_mission = false;
   bool zero_obj_timer_active = false;
+  bool shutting_down = false;
   std::chrono::steady_clock::time_point zero_obj_since{};
   std::chrono::steady_clock::time_point mission_entered_at{};
   uint32_t last_scene_obj_count = 0;
@@ -189,6 +206,22 @@ struct DetectorState {
 #ifdef _WIN32
   PTP_TIMER exit_timer = nullptr;
 #endif
+  ~DetectorState() {
+#ifdef _WIN32
+    PTP_TIMER t = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      shutting_down = true;
+      t = exit_timer;
+      exit_timer = nullptr;
+    }
+    if (t) {
+      SetThreadpoolTimer(t, nullptr, 0, 0);
+      WaitForThreadpoolTimerCallbacks(t, TRUE);
+      CloseThreadpoolTimer(t);
+    }
+#endif
+  }
 };
 
 DetectorState& GetState() {
@@ -205,10 +238,16 @@ void CancelExitTimerLocked(DetectorState& st) {
 #endif
 }
 
-void ApplyLockedAndPublish(DetectorState& st, bool in_mission, const std::string& mission_id,
-                           const std::string& mission_name, const std::string& map_id,
-                           const std::string& map_name) {
-  ApplyVisualPresetCallback cb = st.applier;
+// Updates state under lock and returns a PendingPresetApply to invoke OUTSIDE DetectorState::mtx
+// (preventing both self-deadlock and AB-BA deadlock with s_load_mtx in EnsureF6SettingsLoaded).
+PendingPresetApply PreparePublishLocked(DetectorState& st, bool in_mission,
+                                        const std::string& mission_id,
+                                        const std::string& mission_name, const std::string& map_id,
+                                        const std::string& map_name) {
+  PendingPresetApply pending{};
+  pending.cb = st.shutting_down ? nullptr : st.applier;
+  pending.mission_id = mission_id;
+  pending.map_id = map_id;
   st.live.in_mission = in_mission;
   st.live.mission_id = mission_id;
   st.live.mission_name = mission_name;
@@ -217,20 +256,33 @@ void ApplyLockedAndPublish(DetectorState& st, bool in_mission, const std::string
   st.live.loaded_tier = PresetLoadTier::kGlobalDefault;
   st.live.loaded_file_label = "acfa_f6_settings.ini";
   st.live.change_seq += 1u;
-
-  if (cb) {
-    std::string label;
-    const PresetLoadTier tier = cb(mission_id, map_id, &label);
-    st.live.loaded_tier = tier;
-    if (!label.empty()) {
-      st.live.loaded_file_label = std::move(label);
-    }
-  }
+  pending.seq = st.live.change_seq;
+  return pending;
 }
 
-bool CheckZeroObjExitLocked(DetectorState& st) {
-  if (!st.live.in_mission || !st.seen_scene_objs_in_mission || !st.zero_obj_timer_active ||
-      st.last_scene_obj_count > 0u) {
+std::string FinishPublishUnlocked(DetectorState& st, const PendingPresetApply& pending) {
+  std::string label = "acfa_f6_settings.ini";
+  if (pending.cb) {
+    std::string cb_label;
+    const PresetLoadTier tier = pending.cb(pending.mission_id, pending.map_id, &cb_label);
+    if (!cb_label.empty()) {
+      label = cb_label;
+    }
+    std::lock_guard<std::mutex> lk(st.mtx);
+    if (st.live.change_seq == pending.seq) {
+      st.live.loaded_tier = tier;
+      if (!cb_label.empty()) {
+        st.live.loaded_file_label = std::move(cb_label);
+      }
+    }
+  }
+  return label;
+}
+
+bool CheckZeroObjExitLocked(DetectorState& st, PendingPresetApply& out_pending,
+                            std::string& out_prev_mission, int64_t& out_zero_ms) {
+  if (st.shutting_down || !st.live.in_mission || !st.seen_scene_objs_in_mission ||
+      !st.zero_obj_timer_active || st.last_scene_obj_count > 0u) {
     return false;
   }
   const auto zero_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -239,13 +291,11 @@ bool CheckZeroObjExitLocked(DetectorState& st) {
   if (zero_ms < 3000) {
     return false;
   }
-  const std::string prev = st.live.mission_id;
-  ApplyLockedAndPublish(st, false, "", "", "", "");
+  out_prev_mission = st.live.mission_id;
+  out_zero_ms = zero_ms;
+  out_pending = PreparePublishLocked(st, false, "", "", "", "");
   st.seen_scene_objs_in_mission = false;
   CancelExitTimerLocked(st);
-  REXSYS_INFO(
-      "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
-      prev, zero_ms);
   return true;
 }
 
@@ -253,13 +303,25 @@ bool CheckZeroObjExitLocked(DetectorState& st) {
 VOID CALLBACK OnExitTimerFired(PTP_CALLBACK_INSTANCE /*inst*/, PVOID /*ctx*/,
                                PTP_TIMER /*timer*/) {
   auto& st = GetState();
-  std::lock_guard<std::mutex> lk(st.mtx);
-  CheckZeroObjExitLocked(st);
+  PendingPresetApply pending{};
+  std::string prev;
+  int64_t zero_ms = 0;
+  bool fired = false;
+  {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
+  }
+  if (fired) {
+    (void)FinishPublishUnlocked(st, pending);
+    REXSYS_INFO(
+        "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
+        prev, zero_ms);
+  }
 }
 #endif
 
 void ArmExitTimerLocked(DetectorState& st) {
-  if (st.zero_obj_timer_active) {
+  if (st.shutting_down || st.zero_obj_timer_active) {
     return;
   }
   st.zero_obj_timer_active = true;
@@ -377,21 +439,38 @@ void RegisterVisualPresetApplier(ApplyVisualPresetCallback cb) {
 }
 
 void OnGuestFileOpened(std::string_view canonical_path) {
-  if (canonical_path.empty()) return;
+  if (canonical_path.size() < 6u) return;
+  // Fast zero-allocation suffix filter: only .bnd files or garage model paths matter.
+  const char last = static_cast<char>(std::tolower(static_cast<unsigned char>(canonical_path.back())));
+  const bool maybe_bnd = (last == 'd');
+  const bool maybe_garage =
+      (canonical_path.find("garage") != std::string_view::npos) ||
+      (canonical_path.find("GARAGE") != std::string_view::npos) ||
+      (canonical_path.find("Garage") != std::string_view::npos);
+  if (!maybe_bnd && !maybe_garage) {
+    return;
+  }
   const std::string lower = ToLowerAscii(canonical_path);
 
   std::string code;
   if (ExtractEventMissionCode(lower, code)) {
+    auto& st = GetState();
     // Ignore m730 (Garage environment) if ever opened as an event bundle.
     if (code == "m730") {
-      auto& st = GetState();
-      std::lock_guard<std::mutex> lk(st.mtx);
-      if (st.live.in_mission) {
-        ApplyLockedAndPublish(st, false, "", "", "", "");
-        st.seen_scene_objs_in_mission = false;
-        CancelExitTimerLocked(st);
-        REXSYS_INFO("AcfaMissionPresets: Returned to Garage/Menu (m730) -> loaded {}",
-                    st.live.loaded_file_label);
+      PendingPresetApply pending{};
+      bool do_apply = false;
+      {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (st.live.in_mission) {
+          pending = PreparePublishLocked(st, false, "", "", "", "");
+          st.seen_scene_objs_in_mission = false;
+          CancelExitTimerLocked(st);
+          do_apply = true;
+        }
+      }
+      if (do_apply) {
+        const std::string label = FinishPublishUnlocked(st, pending);
+        REXSYS_INFO("AcfaMissionPresets: Returned to Garage/Menu (m730) -> loaded {}", label);
       }
       return;
     }
@@ -401,73 +480,121 @@ void OnGuestFileOpened(std::string_view canonical_path) {
     const std::string map_id = info ? info->map_id : code;
     const std::string map_name = info ? info->map_name : code;
 
-    auto& st = GetState();
-    std::lock_guard<std::mutex> lk(st.mtx);
-    const bool same = st.live.in_mission && st.live.mission_id == code;
-    st.seen_scene_objs_in_mission = false;
-    CancelExitTimerLocked(st);
-    st.mission_entered_at = std::chrono::steady_clock::now();
-    if (!same) {
-      ApplyLockedAndPublish(st, true, code, m_name, map_id, map_name);
+    PendingPresetApply pending{};
+    bool do_apply = false;
+    std::string unchanged_label;
+    {
+      std::lock_guard<std::mutex> lk(st.mtx);
+      const bool same = st.live.in_mission && st.live.mission_id == code;
+      st.seen_scene_objs_in_mission = false;
+      CancelExitTimerLocked(st);
+      st.mission_entered_at = std::chrono::steady_clock::now();
+      if (!same) {
+        pending = PreparePublishLocked(st, true, code, m_name, map_id, map_name);
+        do_apply = true;
+      } else {
+        unchanged_label = st.live.loaded_file_label;
+      }
+    }
+    if (do_apply) {
+      const std::string label = FinishPublishUnlocked(st, pending);
       REXSYS_INFO("AcfaMissionPresets: Detected mission '{}' ({}) | Map: '{}' [{}] -> loaded {}",
-                  code, m_name, map_name, map_id, st.live.loaded_file_label);
+                  code, m_name, map_name, map_id, label);
     } else {
       REXSYS_INFO("AcfaMissionPresets: Reloaded mission '{}' ({}) [preset unchanged: {}]", code,
-                  m_name, st.live.loaded_file_label);
+                  m_name, unchanged_label);
     }
     return;
   }
 
   if (IsMenuOrGaragePath(lower)) {
     auto& st = GetState();
-    std::lock_guard<std::mutex> lk(st.mtx);
-    // ONLY exit to Garage/Menu AFTER the mission has actually loaded scene objects and torn them
-    // back down to 0 — never during the initial mission loading screen!
-    if (st.live.in_mission && st.seen_scene_objs_in_mission && st.last_scene_obj_count == 0u) {
-      const std::string prev = st.live.mission_id;
-      ApplyLockedAndPublish(st, false, "", "", "", "");
-      st.seen_scene_objs_in_mission = false;
-      CancelExitTimerLocked(st);
+    PendingPresetApply pending{};
+    std::string prev;
+    bool do_apply = false;
+    {
+      std::lock_guard<std::mutex> lk(st.mtx);
+      // ONLY exit to Garage/Menu AFTER the mission has actually loaded scene objects and torn them
+      // back down to 0 — never during the initial mission loading screen!
+      if (st.live.in_mission && st.seen_scene_objs_in_mission && st.last_scene_obj_count == 0u) {
+        prev = st.live.mission_id;
+        pending = PreparePublishLocked(st, false, "", "", "", "");
+        st.seen_scene_objs_in_mission = false;
+        CancelExitTimerLocked(st);
+        do_apply = true;
+      }
+    }
+    if (do_apply) {
+      (void)FinishPublishUnlocked(st, pending);
       REXSYS_INFO(
           "AcfaMissionPresets: Exited '{}' to Menu/Garage (file='{}') -> restored Global Default",
           prev, canonical_path);
     }
   } else {
     auto& st = GetState();
-    std::lock_guard<std::mutex> lk(st.mtx);
-    CheckZeroObjExitLocked(st);
+    PendingPresetApply pending{};
+    std::string prev;
+    int64_t zero_ms = 0;
+    bool fired = false;
+    {
+      std::lock_guard<std::mutex> lk(st.mtx);
+      fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
+    }
+    if (fired) {
+      (void)FinishPublishUnlocked(st, pending);
+      REXSYS_INFO(
+          "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
+          prev, zero_ms);
+    }
   }
 }
 
 void OnSceneObjectCountSampled(uint32_t active_scene_obj_count) {
   auto& st = GetState();
-  std::lock_guard<std::mutex> lk(st.mtx);
-  st.last_scene_obj_count = active_scene_obj_count;
-  if (!st.live.in_mission) {
-    st.seen_scene_objs_in_mission = false;
-    CancelExitTimerLocked(st);
-    return;
+  PendingPresetApply pending{};
+  std::string prev;
+  int64_t zero_ms = 0;
+  bool fired = false;
+  {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.last_scene_obj_count = active_scene_obj_count;
+    if (!st.live.in_mission) {
+      st.seen_scene_objs_in_mission = false;
+      CancelExitTimerLocked(st);
+      return;
+    }
+    if (active_scene_obj_count > 0u) {
+      st.seen_scene_objs_in_mission = true;
+      CancelExitTimerLocked(st);
+      return;
+    }
+    if (!st.seen_scene_objs_in_mission) {
+      return;
+    }
+    // Scene objects dropped to 0 after a loaded mission tore down: arm 3.1s one-shot timer so we
+    // cleanly revert to Global Default even if all menu/garage files stay cached in RAM (Retry
+    // re-opens mXXX_event.bnd / respawns objects well within 3s).
+    ArmExitTimerLocked(st);
+    fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
   }
-  if (active_scene_obj_count > 0u) {
-    st.seen_scene_objs_in_mission = true;
-    CancelExitTimerLocked(st);
-    return;
+  if (fired) {
+    (void)FinishPublishUnlocked(st, pending);
+    REXSYS_INFO(
+        "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
+        prev, zero_ms);
   }
-  if (!st.seen_scene_objs_in_mission) {
-    return;
-  }
-  // Scene objects dropped to 0 after a loaded mission tore down: arm 3.1s one-shot timer so we
-  // cleanly revert to Global Default even if all menu/garage files stay cached in RAM (Retry
-  // re-opens mXXX_event.bnd / respawns objects well within 3s).
-  ArmExitTimerLocked(st);
-  CheckZeroObjExitLocked(st);
 }
 
 LiveMissionSnapshot ReapplyLiveMissionPreset() {
   auto& st = GetState();
+  PendingPresetApply pending{};
+  {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    pending = PreparePublishLocked(st, st.live.in_mission, st.live.mission_id, st.live.mission_name,
+                                   st.live.map_id, st.live.map_name);
+  }
+  (void)FinishPublishUnlocked(st, pending);
   std::lock_guard<std::mutex> lk(st.mtx);
-  ApplyLockedAndPublish(st, st.live.in_mission, st.live.mission_id, st.live.mission_name,
-                        st.live.map_id, st.live.map_name);
   return st.live;
 }
 
@@ -490,9 +617,27 @@ void NotifyPresetFilesChanged(std::string_view saved_mission_id, std::string_vie
 
 LiveMissionSnapshot GetLiveMissionSnapshot() {
   auto& st = GetState();
-  std::lock_guard<std::mutex> lk(st.mtx);
-  CheckZeroObjExitLocked(st);
-  return st.live;
+  PendingPresetApply pending{};
+  std::string prev;
+  int64_t zero_ms = 0;
+  bool fired = false;
+  LiveMissionSnapshot snap;
+  {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
+    if (!fired) {
+      snap = st.live;
+    }
+  }
+  if (fired) {
+    (void)FinishPublishUnlocked(st, pending);
+    REXSYS_INFO(
+        "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
+        prev, zero_ms);
+    std::lock_guard<std::mutex> lk(st.mtx);
+    snap = st.live;
+  }
+  return snap;
 }
 
 void InstallMissionFileObserver() {
@@ -511,6 +656,41 @@ void InstallMissionFileObserver() {
   REXSYS_WARN("AcfaMissionPresets: Could not resolve RexFileSystemSetOpenObserver in rexfilesystem DLL");
 #else
   rex::filesystem::SetOpenPathObserver(&OnGuestFileOpened);
+#endif
+}
+
+void ShutdownMissionPresets() {
+#ifdef _WIN32
+  using SetObsFn = void (*)(rex::filesystem::OpenPathObserverFn);
+  HMODULE mod = GetModuleHandleW(L"rexfilesystem.dll");
+  if (!mod) mod = GetModuleHandleW(L"rexfilesystemrd.dll");
+  if (!mod) mod = GetModuleHandleW(L"rexfilesystemd.dll");
+  if (mod) {
+    if (auto* fn = reinterpret_cast<SetObsFn>(GetProcAddress(mod, "RexFileSystemSetOpenObserver"))) {
+      fn(nullptr);
+    }
+  }
+  auto& st = GetState();
+  PTP_TIMER t = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.shutting_down = true;
+    st.applier = nullptr;
+    st.zero_obj_timer_active = false;
+    t = st.exit_timer;
+    st.exit_timer = nullptr;
+  }
+  if (t) {
+    SetThreadpoolTimer(t, nullptr, 0, 0);
+    WaitForThreadpoolTimerCallbacks(t, TRUE);
+    CloseThreadpoolTimer(t);
+  }
+#else
+  rex::filesystem::SetOpenPathObserver(nullptr);
+  auto& st = GetState();
+  std::lock_guard<std::mutex> lk(st.mtx);
+  st.shutting_down = true;
+  st.applier = nullptr;
 #endif
 }
 

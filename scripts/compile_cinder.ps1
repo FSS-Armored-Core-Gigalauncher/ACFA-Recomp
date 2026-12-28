@@ -10,14 +10,21 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$WorkbenchServer = "C:\Users\fromsoftserve\.gemini\config\plugins\fss-gpu-workbench\server"
+$WorkbenchServer = if ($env:FSS_GPU_WORKBENCH_SERVER) {
+    $env:FSS_GPU_WORKBENCH_SERVER
+} else {
+    Join-Path $env:USERPROFILE ".gemini\config\plugins\fss-gpu-workbench\server"
+}
 $CinderDir = Join-Path $RepoRoot "shaders\cinder"
 $GenCppDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\d3d12\generated"
 $ShaderIncludeDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\shaders"
 $Bytecode51Dir = Join-Path $ShaderIncludeDir "bytecode\d3d12_5_1"
 
 if (-not (Test-Path (Join-Path $WorkbenchServer "cinder\cli.py"))) {
-    throw "Cinder compiler not found at $WorkbenchServer\cinder\cli.py"
+    if (-not $Quiet) {
+        Write-Host "[Cinder] Compiler not installed at $WorkbenchServer; using checked-in generated shaders/headers."
+    }
+    exit 0
 }
 
 $env:PYTHONPATH = $WorkbenchServer

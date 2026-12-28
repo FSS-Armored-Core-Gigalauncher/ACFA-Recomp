@@ -17,6 +17,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+// Request discrete high-performance GPU on NVIDIA Optimus / AMD PowerXpress hybrid laptops
+// so precompiled d3d12_pso_cache.plib matches acfa.exe and launcher gpu_probe.cpp.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 #endif
 
 namespace {

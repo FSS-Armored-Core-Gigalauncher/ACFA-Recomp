@@ -116,6 +116,16 @@ add_custom_command(TARGET acfa POST_BUILD
     "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/xess/bin/x64/libxell.dll"
     "-DDST=$<TARGET_FILE_DIR:acfa>/xess/libxell.dll"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_different_if_exists.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/config/acfa_materials.ini"
+    "-DDST=$<TARGET_FILE_DIR:acfa>/config/acfa_materials.ini"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/copy_if_different_if_exists.cmake"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/presets"
+    "$<TARGET_FILE_DIR:acfa>/config/presets"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/pointlights"
+    "$<TARGET_FILE_DIR:acfa>/config/pointlights"
   COMMENT "Deploying runtime config files for acfa"
   VERBATIM
 )

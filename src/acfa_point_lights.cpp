@@ -1,5 +1,15 @@
 #include "acfa_point_lights.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -249,32 +259,53 @@ bool AcfaPointLightManager::SaveActiveMap(std::filesystem::path* out_path) {
     *out_path = path;
   }
 
-  std::ofstream out(path, std::ios::trunc);
-  if (!out.is_open()) {
-    return false;
+  auto tmp_path = path;
+  tmp_path += ".tmp";
+  {
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+      return false;
+    }
+    out << std::fixed << std::setprecision(4);
+    out << "# Armored Core: For Answer - Custom Dynamic Pointlights\n";
+    out << "# Map: " << active_map_name_ << " (" << active_map_id_ << ")\n";
+    out << "# Auto-loaded whenever this map is entered.\n\n";
+    for (size_t i = 0; i < lights_.size(); ++i) {
+      const auto& l = lights_[i];
+      out << "[light_" << i << "]\n";
+      out << "name=" << l.name << "\n";
+      out << "x=" << l.pos[0] << "\n";
+      out << "y=" << l.pos[1] << "\n";
+      out << "z=" << l.pos[2] << "\n";
+      out << "r=" << l.color[0] << "\n";
+      out << "g=" << l.color[1] << "\n";
+      out << "b=" << l.color[2] << "\n";
+      out << "intensity=" << l.intensity << "\n";
+      out << "radius=" << l.radius << "\n";
+      out << "falloff=" << l.falloff_exp << "\n";
+      out << "volfog=" << l.volfog_amount << "\n";
+      out << "enabled=" << (l.enabled ? 1 : 0) << "\n\n";
+    }
+    out.flush();
+    if (!out.good()) {
+      out.close();
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
   }
-  out << std::fixed << std::setprecision(4);
-  out << "# Armored Core: For Answer - Custom Dynamic Pointlights\n";
-  out << "# Map: " << active_map_name_ << " (" << active_map_id_ << ")\n";
-  out << "# Auto-loaded whenever this map is entered.\n\n";
-  for (size_t i = 0; i < lights_.size(); ++i) {
-    const auto& l = lights_[i];
-    out << "[light_" << i << "]\n";
-    out << "name=" << l.name << "\n";
-    out << "x=" << l.pos[0] << "\n";
-    out << "y=" << l.pos[1] << "\n";
-    out << "z=" << l.pos[2] << "\n";
-    out << "r=" << l.color[0] << "\n";
-    out << "g=" << l.color[1] << "\n";
-    out << "b=" << l.color[2] << "\n";
-    out << "intensity=" << l.intensity << "\n";
-    out << "radius=" << l.radius << "\n";
-    out << "falloff=" << l.falloff_exp << "\n";
-    out << "volfog=" << l.volfog_amount << "\n";
-    out << "enabled=" << (l.enabled ? 1 : 0) << "\n\n";
+#ifdef _WIN32
+  const bool ok = MoveFileExW(tmp_path.c_str(), path.c_str(),
+                              MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  if (!ok) {
+    std::filesystem::remove(tmp_path, ec);
   }
-  out.flush();
-  const bool ok = out.good();
+#else
+  std::filesystem::rename(tmp_path, path, ec);
+  const bool ok = !ec;
+  if (!ok) {
+    std::filesystem::remove(tmp_path, ec);
+  }
+#endif
   if (ok) {
     dirty_ = false;
     REXSYS_INFO("AcfaPointLights: Saved {} custom pointlights for map '{}' -> {}", lights_.size(),

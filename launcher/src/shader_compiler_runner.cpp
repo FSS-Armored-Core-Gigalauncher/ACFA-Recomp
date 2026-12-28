@@ -111,7 +111,30 @@ std::optional<bool> ParseBool(std::string_view raw) {
 }
 
 std::wstring QuoteArg(const std::wstring& arg) {
-  return L"\"" + arg + L"\"";
+  std::wstring out;
+  out.reserve(arg.size() + 4);
+  out.push_back(L'"');
+  std::size_t backslashes = 0;
+  for (wchar_t ch : arg) {
+    if (ch == L'\\') {
+      ++backslashes;
+    } else if (ch == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+      }
+      out.push_back(ch);
+    }
+  }
+  if (backslashes > 0) {
+    out.append(backslashes * 2, L'\\');
+  }
+  out.push_back(L'"');
+  return out;
 }
 
 bool EqualsIgnoreCaseAscii(const std::wstring& a, const std::wstring& b) {
@@ -431,17 +454,46 @@ std::optional<uint32_t> QueryCompilerPipelineVersion(
 
   std::string output;
   std::array<char, 1024> chunk{};
-  DWORD bytes_read = 0;
-  while (ReadFile(read_pipe, chunk.data(), static_cast<DWORD>(chunk.size()),
-                  &bytes_read, nullptr) &&
-         bytes_read > 0) {
-    output.append(chunk.data(), bytes_read);
+  const ULONGLONG deadline_ms = GetTickCount64() + 5000ULL;
+  bool timed_out = false;
+  for (;;) {
+    DWORD avail = 0;
+    if (PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD bytes_read = 0;
+      const DWORD to_read = (avail < chunk.size()) ? avail : static_cast<DWORD>(chunk.size());
+      if (ReadFile(read_pipe, chunk.data(), to_read, &bytes_read, nullptr) && bytes_read > 0) {
+        output.append(chunk.data(), bytes_read);
+        continue;
+      }
+    }
+    if (WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0) {
+      // Drain any remaining buffered stdout after process exit.
+      DWORD avail_after = 0;
+      while (PeekNamedPipe(read_pipe, nullptr, 0, nullptr, &avail_after, nullptr) &&
+             avail_after > 0) {
+        DWORD bytes_read = 0;
+        const DWORD to_read =
+            (avail_after < chunk.size()) ? avail_after : static_cast<DWORD>(chunk.size());
+        if (!ReadFile(read_pipe, chunk.data(), to_read, &bytes_read, nullptr) || bytes_read == 0) {
+          break;
+        }
+        output.append(chunk.data(), bytes_read);
+      }
+      break;
+    }
+    if (GetTickCount64() >= deadline_ms) {
+      timed_out = true;
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 500);
+      break;
+    }
   }
   CloseHandle(read_pipe);
 
-  WaitForSingleObject(pi.hProcess, 5000);
   DWORD exit_code = 1;
-  GetExitCodeProcess(pi.hProcess, &exit_code);
+  if (!timed_out) {
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+  }
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
 
@@ -753,9 +805,22 @@ bool ShaderCompilerRunner::Start(
       return;
     }
 
+    // Attach child to a KILL_ON_JOB_CLOSE Job Object so crashing/killing the launcher never
+    // leaves an orphaned acfa_shader_compiler.exe holding d3d12_pso_cache.plib open.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+      jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+      AssignProcessToJobObject(job, pi.hProcess);
+    }
+
     {
       std::lock_guard<std::mutex> lock(process_mutex_);
       process_handle_ = pi.hProcess;
+      if (cancel_requested_.load()) {
+        TerminateProcess(pi.hProcess, 1);
+      }
     }
 
     std::string current_stage = "Initializing shader compiler...";
@@ -832,6 +897,9 @@ bool ShaderCompilerRunner::Start(
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    if (job) {
+      CloseHandle(job);
+    }
 
     if (cancel_requested_.load()) {
       result.ok = false;
@@ -870,6 +938,13 @@ void ShaderCompilerRunner::Cancel() {
   std::lock_guard<std::mutex> lock(process_mutex_);
   if (process_handle_ != nullptr) {
     TerminateProcess(static_cast<HANDLE>(process_handle_), 1);
+  }
+}
+
+void ShaderCompilerRunner::StopAndJoin() {
+  Cancel();
+  if (worker_.joinable()) {
+    worker_.join();
   }
 }
 

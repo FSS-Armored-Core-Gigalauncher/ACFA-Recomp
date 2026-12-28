@@ -6,7 +6,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <dxgi.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
 #include <windows.h>
 
 #include <cstdio>
@@ -28,6 +29,63 @@ std::string WideToUtf8(const wchar_t* wide) {
   return out;
 }
 
+bool ProbeDxrInlineSupport(IDXGIAdapter1* adapter) {
+  if (!adapter) {
+    return false;
+  }
+  HMODULE d3d12_mod = LoadLibraryW(L"d3d12.dll");
+  if (!d3d12_mod) {
+    return false;
+  }
+  bool supported = false;
+  auto pfn_create = reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(
+      GetProcAddress(d3d12_mod, "D3D12CreateDevice"));
+  if (pfn_create) {
+    ID3D12Device* dev = nullptr;
+    if (SUCCEEDED(pfn_create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) && dev) {
+      ID3D12Device5* dev5 = nullptr;
+      if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dev5))) && dev5) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5{};
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{};
+        sm.HighestShaderModel = D3D_SHADER_MODEL_6_5;
+        const bool rt_ok =
+            SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5,
+                                               sizeof(opts5))) &&
+            opts5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+        const bool sm_ok =
+            SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+            sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
+        supported = rt_ok && sm_ok;
+        dev5->Release();
+      }
+      dev->Release();
+    }
+  }
+  FreeLibrary(d3d12_mod);
+  return supported;
+}
+
+void FillAdapterInfo(IDXGIAdapter1* adapter, const DXGI_ADAPTER_DESC1& desc, GpuAdapterInfo& out) {
+  out.name = WideToUtf8(desc.Description);
+  out.dedicated_vram_mb =
+      static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
+  out.vendor_id = static_cast<uint32_t>(desc.VendorId);
+  out.device_id = static_cast<uint32_t>(desc.DeviceId);
+  out.subsys_id = static_cast<uint32_t>(desc.SubSysId);
+  out.revision = static_cast<uint32_t>(desc.Revision);
+
+  LARGE_INTEGER umd_ver{};
+  if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver))) {
+    out.umd_driver_version = static_cast<uint64_t>(umd_ver.QuadPart);
+    out.driver_version_str = FormatDriverVersion(out.umd_driver_version);
+  } else {
+    out.umd_driver_version = 0;
+    out.driver_version_str.clear();
+  }
+  out.dxr_inline_supported = ProbeDxrInlineSupport(adapter);
+  out.valid = true;
+}
+
 }  // namespace
 
 std::string FormatDriverVersion(uint64_t umd_driver_version) {
@@ -47,38 +105,62 @@ GpuAdapterInfo ProbePrimaryGpu() {
     return best;
   }
 
-  for (UINT i = 0;; ++i) {
-    IDXGIAdapter1* adapter = nullptr;
-    if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
-      break;
+  // Match D3D12Provider::Initialize(): prefer IDXGIFactory6 HIGH_PERFORMANCE adapter on hybrid
+  // laptops (Intel/AMD iGPU + NVIDIA/AMD dGPU) so launcher, acfa.exe, and acfa_shader_compiler.exe
+  // agree on the exact same GPU.
+  IDXGIAdapter1* selected = nullptr;
+  DXGI_ADAPTER_DESC1 selected_desc{};
+  IDXGIFactory6* factory6 = nullptr;
+  if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory6))) && factory6) {
+    for (UINT i = 0;; ++i) {
+      IDXGIAdapter1* adapter = nullptr;
+      if (factory6->EnumAdapterByGpuPreference(
+              i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) ==
+              DXGI_ERROR_NOT_FOUND ||
+          !adapter) {
+        break;
+      }
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+          (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+        selected = adapter;
+        selected_desc = desc;
+        break;
+      }
+      adapter->Release();
     }
-    DXGI_ADAPTER_DESC1 desc{};
-    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-      if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
-        const uint64_t vram_mb =
-            static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ULL * 1024ULL);
-        if (!best.valid || vram_mb > best.dedicated_vram_mb) {
-          best.name = WideToUtf8(desc.Description);
-          best.dedicated_vram_mb = vram_mb;
-          best.vendor_id = static_cast<uint32_t>(desc.VendorId);
-          best.device_id = static_cast<uint32_t>(desc.DeviceId);
-          best.subsys_id = static_cast<uint32_t>(desc.SubSysId);
-          best.revision = static_cast<uint32_t>(desc.Revision);
+    factory6->Release();
+  }
 
-          LARGE_INTEGER umd_ver{};
-          if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver))) {
-            best.umd_driver_version = static_cast<uint64_t>(umd_ver.QuadPart);
-            best.driver_version_str = FormatDriverVersion(best.umd_driver_version);
-          } else {
-            best.umd_driver_version = 0;
-            best.driver_version_str.clear();
+  if (!selected) {
+    SIZE_T best_vram = 0;
+    for (UINT i = 0;; ++i) {
+      IDXGIAdapter1* adapter = nullptr;
+      if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) {
+        break;
+      }
+      DXGI_ADAPTER_DESC1 desc{};
+      if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+          (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+        if (!selected || desc.DedicatedVideoMemory > best_vram) {
+          if (selected) {
+            selected->Release();
           }
-
-          best.valid = true;
+          selected = adapter;
+          selected_desc = desc;
+          best_vram = desc.DedicatedVideoMemory;
+          adapter = nullptr;
         }
       }
+      if (adapter) {
+        adapter->Release();
+      }
     }
-    adapter->Release();
+  }
+
+  if (selected) {
+    FillAdapterInfo(selected, selected_desc, best);
+    selected->Release();
   }
 
   factory->Release();

@@ -255,6 +255,10 @@ groupshared float gs_probeHit[4][4];
 
 float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
                           float3 sunT, float3 sunB, float coneTan, uint nSamples) {
+  float rayTMin = max(0.02, 0.0005 * linZ);
+  if (!all(isfinite(rayOrigin)) || !all(isfinite(sunDir)) || !(rayTMin < max_ray_dist)) {
+    return float2(0.0, 0.0);
+  }
   float occSum = 0.0;
   float hitDistMin = max_ray_dist;
   bool anyHit = false;
@@ -262,12 +266,15 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
   for (uint s = 0u; s < 2u; ++s) {
     if (s >= nSamples) break;
     float2 disk = StratifiedSunDisk(px, frame_index, s, nSamples) * coneTan;
-    float3 rayDir = normalize(sunDir + sunT * disk.x + sunB * disk.y);
+    float3 rayDirRaw = sunDir + sunT * disk.x + sunB * disk.y;
+    float rLen2 = dot(rayDirRaw, rayDirRaw);
+    if (!isfinite(rLen2) || rLen2 <= 1e-6) continue;
+    float3 rayDir = rayDirRaw * rsqrt(rLen2);
 
     RayDesc ray;
     ray.Origin = rayOrigin;
     ray.Direction = rayDir;
-    ray.TMin = max(0.02, 0.0005 * linZ);
+    ray.TMin = rayTMin;
     ray.TMax = max_ray_dist;
 
     // Closest-hit contact hardening within 35m (NEXT + close terrain); ACCEPT_FIRST_HIT beyond 35m
@@ -333,17 +340,20 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
     }
   }
 
-  bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
+  bool isSky = !isfinite(rawD) || (isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6));
   float linZ = isSky ? (max_ray_dist + 1.0) : LinearizeDepth(rawD, isRev);
 
   bool hasEarlyOut = false;
   float2 earlyOut = float2(0.0, 0.0);
   bool needsTrace = false;
   float3 rayOrigin = float3(0.0, 0.0, 0.0);
-  float3 sunDir = normalize(sun_dir_world.xyz);
+  float sunLen2 = dot(sun_dir_world.xyz, sun_dir_world.xyz);
+  float3 sunDir = (isfinite(sunLen2) && sunLen2 > 1e-6)
+                      ? (sun_dir_world.xyz * rsqrt(sunLen2))
+                      : float3(0.0, 1.0, 0.0);
 
   if (active) {
-    if (isSky || linZ >= max_ray_dist) {
+    if (isSky || !isfinite(linZ) || !(linZ < max_ray_dist)) {
       hasEarlyOut = true;
       earlyOut = float2(0.0, 0.0);
     } else {
@@ -1160,7 +1170,10 @@ float ValueNoise3D(float3 p) {
   float3 toPos = worldPos - cam_pos_world.xyz;
   float3 rayDirWorld = toPos / max(length(toPos), 1e-4);
 
-  float3 sunDir = sun_dir_world.xyz / max(length(sun_dir_world.xyz), 1e-6);
+  float sunLen2 = dot(sun_dir_world.xyz, sun_dir_world.xyz);
+  float3 sunDir = (isfinite(sunLen2) && sunLen2 > 1e-6)
+                      ? (sun_dir_world.xyz * rsqrt(sunLen2))
+                      : float3(0.0, 1.0, 0.0);
 
   float nearMask = smoothstep(vol_near, vol_near + max(3.0, vol_near * 0.25), linZ);
   float relH = worldPos.y - (cam_pos_world.y + height_offset);
@@ -1180,7 +1193,8 @@ float ValueNoise3D(float3 p) {
   float localDensity = max(0.0, density * nearMask * heightFactor * noiseMod);
 
   float vis = 1.0;
-  if (hasTlas && (localDensity * max(sun_intensity, 0.0)) > 1e-6) {
+  if (hasTlas && (localDensity * max(sun_intensity, 0.0)) > 1e-6 &&
+      all(isfinite(worldPos)) && all(isfinite(sunDir))) {
     RayDesc ray;
     ray.Origin = worldPos;
     ray.Direction = sunDir;
@@ -1276,7 +1290,11 @@ void BuildBasis(float3 n, out float3 t, out float3 b) {
     return;
   }
 
-  float3 sunDir = normalize(sun_dir_world.xyz);
+  float sunLen2 = dot(sun_dir_world.xyz, sun_dir_world.xyz);
+  if (!isfinite(sunLen2) || sunLen2 <= 1e-6 || !all(isfinite(cam_pos_world.xyz))) {
+    return;
+  }
+  float3 sunDir = sun_dir_world.xyz * rsqrt(sunLen2);
   float3 tAxis, bAxis;
   BuildBasis(sunDir, tAxis, bAxis);
 
@@ -1523,7 +1541,7 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
                                 : ClampPxRtao(int2(uvOut * float2(depth_size)), depth_size));
   float linZ = g_LinearZ.Load(int3(dpx, 0));
 
-  if (linZ >= 64000.0) {
+  if (!isfinite(linZ) || !(linZ < 64000.0)) {
     g_RtaoRaw[dispatch_id.xy] = float2(1.0, 65000.0);
     if (wantGiOut) {
       g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
@@ -1554,7 +1572,7 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
   }
 
   const float maxDistEff = max(max_dist, 100.0);
-  if (linZ >= maxDistEff) {
+  if (!isfinite(linZ) || !(linZ < maxDistEff)) {
     g_RtaoRaw[dispatch_id.xy] = float2(1.0, linZ);
     if (wantGiOut) {
       g_RtaoBentOut[gpx] = float4(0.0, 0.0, -1.0, 1.0);
@@ -1682,11 +1700,16 @@ float3 CosineHemisphereDir(float3 n, float3 t, float3 b, float2 u) {
     }
 
     float rayTMax = isNear ? rNearEff : rMacroEff;
+    float effTMin = min(rayTMin, rayTMax * 0.5);
+    if (!all(isfinite(rayOrigin)) || !all(isfinite(rayDir)) ||
+        dot(rayDir, rayDir) <= 1e-6 || !(effTMin >= 0.0 && effTMin < rayTMax)) {
+      continue;
+    }
 
     RayDesc ray;
     ray.Origin = rayOrigin;
     ray.Direction = rayDir;
-    ray.TMin = rayTMin;
+    ray.TMin = effTMin;
     ray.TMax = rayTMax;
 
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> q;
@@ -2391,7 +2414,7 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
   int2 depthPx = isHalfRes ? ClampPxRtr(int2(dispatch_id.xy * 2u), depth_size)
                            : ClampPxRtr(int2(uvOut * float2(depth_size)), depth_size);
   float z = g_LinearZ.Load(int3(depthPx, 0));
-  if (z >= 64000.0) {
+  if (!isfinite(z) || !(z < 64000.0)) {
     if (!preserveExisting) {
       g_RtrRawOut[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
       g_RtrHitOut[dispatch_id.xy] = float2(0.0, 2.0);
@@ -2538,22 +2561,28 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
     }
 
     float originBias = max(bias_normal, z * bias_dist_scale);
+    float3 rOrigin = worldPos + Ngw * originBias + Rw * (originBias * 0.35);
+    float rTMax = max(effMaxDist, 1.0);
+    float rTMin = min(0.05, rTMax * 0.5);
+    bool treatAsSkyMiss = true;
     RayDesc ray;
-    ray.Origin = worldPos + Ngw * originBias + Rw * (originBias * 0.35);
+    ray.Origin = rOrigin;
     ray.Direction = Rw;
-    ray.TMin = 0.05;
-    ray.TMax = effMaxDist;
+    ray.TMin = rTMin;
+    ray.TMax = rTMax;
 
     // Omit RAY_FLAG_CULL_BACK_FACING so single-sided hangar walls & ceilings never leak sky!
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-    q.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, ray);
-    q.Proceed();
+    if (all(isfinite(ray.Origin)) && all(isfinite(ray.Direction)) &&
+        dot(ray.Direction, ray.Direction) > 1e-6 && ray.TMin >= 0.0 && ray.TMin < ray.TMax) {
+      q.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE, 0xFFu, ray);
+      q.Proceed();
+      treatAsSkyMiss = (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT);
+    }
 
     float3 rayCol = float3(0.0, 0.0, 0.0);
     float rayDist = effMaxDist;
     float rayConf = 1.0;
-
-    bool treatAsSkyMiss = (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT);
 
     if (!treatAsSkyMiss) {
       float hitT = q.CommittedRayT();
@@ -2668,15 +2697,23 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
           // Trace at most once per pixel (for hits within 1500m) and reuse across ray 1 to halve
           // secondary BVH traversal cost with zero brightness shift on 2-ray reflections.
           if (!tracedSecShadow && hitT < 1500.0) {
+            float sunL2 = dot(sun_dir_world.xyz, sun_dir_world.xyz);
+            float3 safeSunDir = (isfinite(sunL2) && sunL2 > 1e-6)
+                                    ? (sun_dir_world.xyz * rsqrt(sunL2))
+                                    : float3(0.0, 1.0, 0.0);
+            float shTMax = max(min(effMaxDist, 4000.0), 1.0);
             RayDesc shRay;
             shRay.Origin = hitW - Rw * max(0.08, hitT * 0.002);
-            shRay.Direction = sun_dir_world.xyz;
-            shRay.TMin = 0.15;
-            shRay.TMax = min(effMaxDist, 4000.0);
-            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
-            sq.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, shRay);
-            sq.Proceed();
-            secShadowFactor = (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.52 : 1.0;
+            shRay.Direction = safeSunDir;
+            shRay.TMin = min(0.15, shTMax * 0.5);
+            shRay.TMax = shTMax;
+            if (all(isfinite(shRay.Origin)) && all(isfinite(shRay.Direction)) &&
+                shRay.TMin < shRay.TMax) {
+              RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
+              sq.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, shRay);
+              sq.Proceed();
+              secShadowFactor = (sq.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.52 : 1.0;
+            }
             tracedSecShadow = true;
           }
           if (hitT < 1500.0) {

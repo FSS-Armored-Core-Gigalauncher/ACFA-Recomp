@@ -16,6 +16,7 @@ struct GpuAdapterInfo {
   uint32_t revision = 0;
   uint64_t umd_driver_version = 0;
   std::string driver_version_str;
+  bool dxr_inline_supported = false;
   bool valid = false;
 
   bool IsNvidia() const { return valid && vendor_id == 0x10DEu; }

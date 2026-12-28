@@ -113,9 +113,9 @@ constexpr std::array<const char*, 3> kDepthZModeNames = {
 
 AcfaFoundationBridge* GetBridge() {
 #ifdef _WIN32
-  static AcfaFoundationBridge* cached = nullptr;
-  if (cached) {
-    return cached;
+  static std::atomic<AcfaFoundationBridge*> cached{nullptr};
+  if (AcfaFoundationBridge* b = cached.load(std::memory_order_acquire)) {
+    return b;
   }
   HMODULE module = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   if (!module) {
@@ -132,7 +132,11 @@ AcfaFoundationBridge* GetBridge() {
   if (!proc) {
     return nullptr;
   }
-  cached = proc();
+  AcfaFoundationBridge* b = proc();
+  if (b) {
+    cached.store(b, std::memory_order_release);
+  }
+  return b;
   return cached;
 #else
   return nullptr;
@@ -215,7 +219,9 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
     }
   }
 
-  std::ofstream out(path, std::ios::out | std::ios::trunc);
+  auto tmp_path = path;
+  tmp_path += ".tmp";
+  std::ofstream out(tmp_path, std::ios::out | std::ios::binary | std::ios::trunc);
   if (!out.is_open()) {
     return false;
   }
@@ -546,7 +552,7 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
     out << "upscaler_target_w=" << bridge.upscaler_target_w.load(std::memory_order_relaxed) << '\n';
     out << "upscaler_target_h=" << bridge.upscaler_target_h.load(std::memory_order_relaxed) << '\n';
     if (const int laa = g_preserved_launcher_aa_mode.load(std::memory_order_relaxed);
-        laa >= 0 && laa <= 6) {
+        laa >= 0 && laa <= 7) {
       out << "launcher_aa_mode=" << laa << '\n';
     }
 
@@ -708,6 +714,17 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   out << "synth_spec_cavity_strength="
       << bridge.synth_spec_cavity_strength.load(std::memory_order_relaxed) << '\n';
 
+  out << "synth_spec_tf1_fusion=" << bridge.synth_spec_tf1_fusion.load(std::memory_order_relaxed)
+      << '\n';
+  out << "synth_spec_max_gens_per_frame="
+      << bridge.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_enabled="
+      << bridge.synth_spec_neural_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_overlap="
+      << bridge.synth_spec_neural_overlap.load(std::memory_order_relaxed) << '\n';
+  out << "synth_spec_neural_pacing="
+      << bridge.synth_spec_neural_pacing.load(std::memory_order_relaxed) << '\n';
+
   out << "\n[detail_textures]\n";
   out << "detail_map_enabled=" << bridge.detail_map_enabled.load(std::memory_order_relaxed) << '\n';
   out << "detail_normal_strength=" << bridge.detail_normal_strength.load(std::memory_order_relaxed)
@@ -722,16 +739,6 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << bridge.detail_dist_octave_falloff.load(std::memory_order_relaxed) << '\n';
   out << "detail_toksvig_strength="
       << bridge.detail_toksvig_strength.load(std::memory_order_relaxed) << '\n';
-  out << "synth_spec_tf1_fusion=" << bridge.synth_spec_tf1_fusion.load(std::memory_order_relaxed)
-      << '\n';
-  out << "synth_spec_max_gens_per_frame="
-      << bridge.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed) << '\n';
-  out << "synth_spec_neural_enabled="
-      << bridge.synth_spec_neural_enabled.load(std::memory_order_relaxed) << '\n';
-  out << "synth_spec_neural_overlap="
-      << bridge.synth_spec_neural_overlap.load(std::memory_order_relaxed) << '\n';
-  out << "synth_spec_neural_pacing="
-      << bridge.synth_spec_neural_pacing.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[terrain_tess]\n";
   out << "terrain_tess_enabled=" << bridge.terrain_tess_enabled.load(std::memory_order_relaxed)
@@ -828,7 +835,27 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   }
 
   out.flush();
-  return out.good();
+  const bool write_ok = out.good();
+  out.close();
+  if (!write_ok) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+#ifdef _WIN32
+  if (!MoveFileExW(tmp_path.c_str(), path.c_str(),
+                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+  return true;
+#else
+  std::filesystem::rename(tmp_path, path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+  }
+  return true;
+#endif
 }
 
 bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* out_path = nullptr) {
@@ -840,9 +867,9 @@ bool SaveF6Settings(const AcfaFoundationBridge& bridge, std::filesystem::path* o
 }
 
 bool IsGlobalNonVisualSection(std::string_view sec) {
-  return sec == "ssaa" || sec == "rubicon_sr" || sec == "upscaling" || sec == "dlss" ||
-         sec == "fsr" || sec == "xess" || sec == "low_latency" || sec == "reflex" ||
-         sec == "performance" || sec == "ui";
+  return sec == "ssaa" || sec == "smaa" || sec == "rubicon_aa" || sec == "rubicon_sr" ||
+         sec == "upscaling" || sec == "dlss" || sec == "fsr" || sec == "xess" ||
+         sec == "low_latency" || sec == "reflex" || sec == "performance" || sec == "ui";
 }
 
 bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem::path& path,
@@ -889,12 +916,24 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
           key != "planar_reflect_all_mappieces") {
         continue;
       }
-      // Also guard global keys even if a legacy file lacks section headers.
+      // Also guard global/hardware-backend keys even if a legacy or map preset contains them so
+      // entering a mission never overrides the user's GPU backend, DXR, AA, or quality choices.
       if (key.starts_with("upscaler_") || key.starts_with("rubicon_sr_") ||
           key.starts_with("dlss_") || key.starts_with("fsr_") ||
           key.starts_with("xess_") || key.starts_with("low_latency_") ||
           key.starts_with("reflex_") || key.starts_with("ssaa_") ||
-          key == "launcher_aa_mode" || key == "single_tile_enabled" ||
+          key == "launcher_aa_mode" || key == "smaa_enabled" || key == "rubicon_aa_enabled" ||
+          key == "ao_backend_mode" || key == "gi_backend_mode" ||
+          key == "shadow_backend_mode" || key == "refl_backend_mode" ||
+          key == "gtao_enabled" || key == "gi_enabled" ||
+          key == "shadow_override_enabled" || key == "shadow_filter_mode" ||
+          key == "shadow_pcss_enabled" || key == "shadow_resolution_scale" ||
+          key == "ggx_enabled" || key == "disable_dof" || key == "dof_mode" ||
+          key == "bloom_mode" || key == "volfog_enabled" || key == "auto_exp_mode" ||
+          key == "synth_spec_mode" || key == "rtao_samples" || key == "rtao_half_res" ||
+          key == "refl_half_res" || key == "rt_shadow_samples" ||
+          key == "planar_reflection_half_res" || key == "planar_reflect_all_mappieces" ||
+          key == "single_tile_enabled" ||
           key == "xenos_disable_2x_msaa" || key == "host_resolve_bypass_enabled" ||
           key == "zprepass_enabled" || key == "shadow_mask_enabled" ||
           key == "volfog_froxel_enabled" || key == "gi_checkerboard_enabled" ||
@@ -1325,7 +1364,7 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
     } else if (key == "launcher_aa_mode") {
       try {
         const int v = std::stoi(val);
-        if (v >= 0 && v <= 6) {
+        if (v >= 0 && v <= 7) {
           g_preserved_launcher_aa_mode.store(v, std::memory_order_relaxed);
         }
       } catch (...) {
@@ -2501,6 +2540,33 @@ void ResetVisualSettingsToDefaults(AcfaFoundationBridge& bridge) {
   const float s_sp = bridge.split_pos.load(std::memory_order_relaxed);
   const uint32_t s_added_pl =
       bridge.added_dynamic_pointlights_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_smaa_en = bridge.smaa_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_raa_en = bridge.rubicon_aa_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_rsr_mode = bridge.rubicon_sr_mode.load(std::memory_order_relaxed);
+  const uint32_t s_rsr_dmv = bridge.rubicon_sr_dynamic_mv.load(std::memory_order_relaxed);
+  const float s_rsr_mb = bridge.rubicon_sr_mip_bias.load(std::memory_order_relaxed);
+  const uint32_t s_gtao_en = bridge.gtao_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_ao_mode = bridge.ao_backend_mode.load(std::memory_order_relaxed);
+  const uint32_t s_gi_en = bridge.gi_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_gi_mode = bridge.gi_backend_mode.load(std::memory_order_relaxed);
+  const uint32_t s_sh_ov = bridge.shadow_override_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_sh_mode = bridge.shadow_backend_mode.load(std::memory_order_relaxed);
+  const uint32_t s_sh_flt = bridge.shadow_filter_mode.load(std::memory_order_relaxed);
+  const uint32_t s_sh_pcss = bridge.shadow_pcss_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_refl_mode = bridge.refl_backend_mode.load(std::memory_order_relaxed);
+  const uint32_t s_ggx_en = bridge.ggx_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_dis_dof = bridge.disable_dof.load(std::memory_order_relaxed);
+  const uint32_t s_dof_mode = bridge.dof_mode.load(std::memory_order_relaxed);
+  const uint32_t s_bloom_mode = bridge.bloom_mode.load(std::memory_order_relaxed);
+  const uint32_t s_volfog_en = bridge.volfog_enabled.load(std::memory_order_relaxed);
+  const uint32_t s_ae_mode = bridge.auto_exp_mode.load(std::memory_order_relaxed);
+  const uint32_t s_spec_mode = bridge.synth_spec_mode.load(std::memory_order_relaxed);
+  const uint32_t s_rtao_spp = bridge.rtao_samples.load(std::memory_order_relaxed);
+  const uint32_t s_rtao_hr = bridge.rtao_half_res.load(std::memory_order_relaxed);
+  const uint32_t s_refl_hr = bridge.refl_half_res.load(std::memory_order_relaxed);
+  const uint32_t s_rtsh_spp = bridge.rt_shadow_samples.load(std::memory_order_relaxed);
+  const uint32_t s_pr_hr = bridge.planar_reflection_half_res.load(std::memory_order_relaxed);
+  const uint32_t s_pr_all = bridge.planar_reflect_all_mappieces.load(std::memory_order_relaxed);
 
   ResetF6SettingsToDefaults(bridge);
 
@@ -2548,6 +2614,33 @@ void ResetVisualSettingsToDefaults(AcfaFoundationBridge& bridge) {
   bridge.matrix_transpose.store(s_mt, std::memory_order_relaxed);
   bridge.split_pos.store(s_sp, std::memory_order_relaxed);
   bridge.added_dynamic_pointlights_enabled.store(s_added_pl, std::memory_order_relaxed);
+  bridge.smaa_enabled.store(s_smaa_en, std::memory_order_relaxed);
+  bridge.rubicon_aa_enabled.store(s_raa_en, std::memory_order_relaxed);
+  bridge.rubicon_sr_mode.store(s_rsr_mode, std::memory_order_relaxed);
+  bridge.rubicon_sr_dynamic_mv.store(s_rsr_dmv, std::memory_order_relaxed);
+  bridge.rubicon_sr_mip_bias.store(s_rsr_mb, std::memory_order_relaxed);
+  bridge.gtao_enabled.store(s_gtao_en, std::memory_order_relaxed);
+  bridge.ao_backend_mode.store(s_ao_mode, std::memory_order_relaxed);
+  bridge.gi_enabled.store(s_gi_en, std::memory_order_relaxed);
+  bridge.gi_backend_mode.store(s_gi_mode, std::memory_order_relaxed);
+  bridge.shadow_override_enabled.store(s_sh_ov, std::memory_order_relaxed);
+  bridge.shadow_backend_mode.store(s_sh_mode, std::memory_order_relaxed);
+  bridge.shadow_filter_mode.store(s_sh_flt, std::memory_order_relaxed);
+  bridge.shadow_pcss_enabled.store(s_sh_pcss, std::memory_order_relaxed);
+  bridge.refl_backend_mode.store(s_refl_mode, std::memory_order_relaxed);
+  bridge.ggx_enabled.store(s_ggx_en, std::memory_order_relaxed);
+  bridge.disable_dof.store(s_dis_dof, std::memory_order_relaxed);
+  bridge.dof_mode.store(s_dof_mode, std::memory_order_relaxed);
+  bridge.bloom_mode.store(s_bloom_mode, std::memory_order_relaxed);
+  bridge.volfog_enabled.store(s_volfog_en, std::memory_order_relaxed);
+  bridge.auto_exp_mode.store(s_ae_mode, std::memory_order_relaxed);
+  bridge.synth_spec_mode.store(s_spec_mode, std::memory_order_relaxed);
+  bridge.rtao_samples.store(s_rtao_spp, std::memory_order_relaxed);
+  bridge.rtao_half_res.store(s_rtao_hr, std::memory_order_relaxed);
+  bridge.refl_half_res.store(s_refl_hr, std::memory_order_relaxed);
+  bridge.rt_shadow_samples.store(s_rtsh_spp, std::memory_order_relaxed);
+  bridge.planar_reflection_half_res.store(s_pr_hr, std::memory_order_relaxed);
+  bridge.planar_reflect_all_mappieces.store(s_pr_all, std::memory_order_relaxed);
 }
 
 std::mutex g_preset_apply_mtx;
@@ -3138,17 +3231,35 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
               "AMD FSR (4 / 3.1)",
               "Intel XeSS (XMX / DP4a)",
           };
-          if (ImGui::Combo("Upscaling", &backend_idx, kSimpleUpscalers, 5)) {
-            bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
-                                           std::memory_order_relaxed);
-            bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u, std::memory_order_relaxed);
-            if (backend_idx == 1) {
-              const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
-              bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+          const bool up_avail[5] = {
+              true,
+              true,
+              bridge->dlss_supported.load(std::memory_order_relaxed) != 0u,
+              bridge->fsr_supported.load(std::memory_order_relaxed) != 0u,
+              bridge->xess_supported.load(std::memory_order_relaxed) != 0u,
+          };
+          if (ImGui::BeginCombo("Upscaling", kSimpleUpscalers[backend_idx])) {
+            for (int u = 0; u < 5; ++u) {
+              const bool sel = (backend_idx == u);
+              ImGui::BeginDisabled(!up_avail[u]);
+              if (ImGui::Selectable(kSimpleUpscalers[u], sel)) {
+                backend_idx = u;
+                bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
+                                               std::memory_order_relaxed);
+                bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u,
+                                                 std::memory_order_relaxed);
+                if (backend_idx == 1) {
+                  const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
+                  bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+                }
+                if (backend_idx != 0) {
+                  bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
+                }
+              }
+              if (sel) ImGui::SetItemDefaultFocus();
+              ImGui::EndDisabled();
             }
-            if (backend_idx != 0) {
-              bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
-            }
+            ImGui::EndCombo();
           }
 
           int up_mode = std::clamp(
@@ -4035,17 +4146,35 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
               "AMD FSR (4 / 3.1)",
               "Intel XeSS (XMX / DP4a)",
           };
-          if (ImGui::Combo("Upscaling", &backend_idx, kUpscalerBackends, 5)) {
-            bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
-                                           std::memory_order_relaxed);
-            bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u, std::memory_order_relaxed);
-            if (backend_idx == 1) {
-              const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
-              bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+          const bool dev_up_avail[5] = {
+              true,
+              true,
+              bridge->dlss_supported.load(std::memory_order_relaxed) != 0u,
+              bridge->fsr_supported.load(std::memory_order_relaxed) != 0u,
+              bridge->xess_supported.load(std::memory_order_relaxed) != 0u,
+          };
+          if (ImGui::BeginCombo("Upscaling", kUpscalerBackends[backend_idx])) {
+            for (int u = 0; u < 5; ++u) {
+              const bool sel = (backend_idx == u);
+              ImGui::BeginDisabled(!dev_up_avail[u]);
+              if (ImGui::Selectable(kUpscalerBackends[u], sel)) {
+                backend_idx = u;
+                bridge->upscaler_backend.store(static_cast<uint32_t>(backend_idx),
+                                               std::memory_order_relaxed);
+                bridge->rubicon_aa_enabled.store(backend_idx == 1 ? 1u : 0u,
+                                                 std::memory_order_relaxed);
+                if (backend_idx == 1) {
+                  const uint32_t cur_m = bridge->upscaler_mode.load(std::memory_order_relaxed);
+                  bridge->rubicon_sr_mode.store(cur_m == 3u ? 1u : 0u, std::memory_order_relaxed);
+                }
+                if (backend_idx != 0) {
+                  bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
+                }
+              }
+              if (sel) ImGui::SetItemDefaultFocus();
+              ImGui::EndDisabled();
             }
-            if (backend_idx != 0) {
-              bridge->smaa_enabled.store(0u, std::memory_order_relaxed);
-            }
+            ImGui::EndCombo();
           }
           if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip(
@@ -8072,7 +8201,12 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
         if (ImGui::Button("Duplicate")) {
           selected_idx_ = mgr.DuplicateLight(selected_idx_, bridge);
           lights = mgr.GetLightsCopy();
-          l = lights[selected_idx_];
+          if (selected_idx_ < lights.size()) {
+            l = lights[selected_idx_];
+          } else if (!lights.empty()) {
+            selected_idx_ = lights.size() - 1;
+            l = lights[selected_idx_];
+          }
         }
         ImGui::SameLine();
         if (ImGui::Button("Delete")) {
@@ -8080,6 +8214,9 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
           lights = mgr.GetLightsCopy();
           if (selected_idx_ >= lights.size() && !lights.empty()) {
             selected_idx_ = lights.size() - 1;
+          }
+          if (selected_idx_ < lights.size()) {
+            l = lights[selected_idx_];
           }
           status_ok_ = true;
           status_msg_ = "Deleted pointlight (unsaved)";
@@ -8243,7 +8380,8 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
         const uint64_t s1 = bridge->pixel_history_seqlock.load(std::memory_order_acquire);
         if ((s1 & 1u) != 0u) continue;
         const auto tmp = bridge->pixel_history_data;
-        const uint64_t s2 = bridge->pixel_history_seqlock.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t s2 = bridge->pixel_history_seqlock.load(std::memory_order_relaxed);
         if (s1 == s2) {
           hist = tmp;
           got_hist = true;

@@ -19,7 +19,11 @@ if (-not (Test-Path $ExePath)) {
     throw "acfa.exe not found at $ExePath (build $Config first with scripts\build.ps1)"
 }
 
-$WorkbenchServer = "C:\Users\fromsoftserve\.gemini\config\plugins\fss-gpu-workbench\server"
+$WorkbenchServer = if ($env:FSS_GPU_WORKBENCH_SERVER) {
+    $env:FSS_GPU_WORKBENCH_SERVER
+} else {
+    Join-Path $env:USERPROFILE ".gemini\config\plugins\fss-gpu-workbench\server"
+}
 $CinderDir = Join-Path $RepoRoot "shaders\cinder"
 $GenCppDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\d3d12\generated"
 $ShaderIncludeDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\shaders"

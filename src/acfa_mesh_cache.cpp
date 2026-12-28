@@ -534,12 +534,12 @@ std::unordered_set<uint32_t> g_live_model_insts;
 std::unordered_set<uint32_t> g_mutated_model_insts;
 
 bool IsValidGuestHeapPtr32(uint32_t ptr) noexcept {
-  // Xbox 360 heap/data pointers are 4-byte aligned and live in user virtual (0x00010000..0x5FFFFFFF)
-  // or physical/mapped (0x82000000..0xDFFFFFFF) space; never unmapped 0x7xxxxxxx or unaligned.
+  // Match IsValidGuestHeapSpan32: allow X360 user virtual (0x00010000..0x7EFFFFFF)
+  // and XEX/physical/mapped (0x80000000..0xFFCFFFFF) 4-byte aligned addresses.
   if ((ptr & 3u) != 0u) {
     return false;
   }
-  return (ptr >= 0x10000u && ptr <= 0x5FFFFF00u) || (ptr >= 0x82000000u && ptr <= 0xDFFFFF00u);
+  return (ptr >= 0x10000u && ptr <= 0x7EFFFF00u) || (ptr >= 0x80000000u && ptr <= 0xFFCFFF00u);
 }
 
 bool ResolveStateSlot0(const uint8_t* base, uint32_t model_inst, uint32_t state,
@@ -1065,10 +1065,14 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
                 if (it != edge_mid_cache.end()) return it->second;
                 const float* pa = &out.positions_xyz[lo * 3u];
                 const float* pb = &out.positions_xyz[hi * 3u];
+                // Compute midpoint into locals BEFORE push_back (push_back may reallocate out.positions_xyz!).
+                const float mx = 0.5f * (pa[0] + pb[0]);
+                const float my = 0.5f * (pa[1] + pb[1]);
+                const float mz = 0.5f * (pa[2] + pb[2]);
                 const uint32_t mid_idx = static_cast<uint32_t>(out.positions_xyz.size() / 3u);
-                out.positions_xyz.push_back(0.5f * (pa[0] + pb[0]));
-                out.positions_xyz.push_back(0.5f * (pa[1] + pb[1]));
-                out.positions_xyz.push_back(0.5f * (pa[2] + pb[2]));
+                out.positions_xyz.push_back(mx);
+                out.positions_xyz.push_back(my);
+                out.positions_xyz.push_back(mz);
                 edge_mid_cache.emplace(ekey, mid_idx);
                 return mid_idx;
               }

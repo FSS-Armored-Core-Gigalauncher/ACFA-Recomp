@@ -241,6 +241,17 @@ if ($XessSrc) {
 Copy-Item (Join-Path $RepoRoot "config\acfa.toml") $StageDir
 Copy-Item (Join-Path $RepoRoot "config\acfa_pso_catalog.xpso") $StageDir
 Copy-Item (Join-Path $RepoRoot "config\gamecontrollerdb.txt") $StageDir
+$StageConfigDir = Join-Path $StageDir "config"
+New-Item -ItemType Directory -Force -Path $StageConfigDir | Out-Null
+if (Test-Path (Join-Path $RepoRoot "config\acfa_materials.ini")) {
+    Copy-Item (Join-Path $RepoRoot "config\acfa_materials.ini") $StageConfigDir
+}
+if (Test-Path (Join-Path $RepoRoot "config\presets")) {
+    Copy-Item -Recurse (Join-Path $RepoRoot "config\presets") (Join-Path $StageConfigDir "presets")
+}
+if (Test-Path (Join-Path $RepoRoot "config\pointlights")) {
+    Copy-Item -Recurse (Join-Path $RepoRoot "config\pointlights") (Join-Path $StageConfigDir "pointlights")
+}
 
 # Copy licenses and GPLv2+ rexglue notice at root and full licenses/ tree.
 Copy-Item (Join-Path $RepoRoot "LICENSE") $StageDir

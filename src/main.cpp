@@ -11,6 +11,7 @@
 #include <rex/string/text.h>
 
 #include "acfa_debug_ui.h"
+#include "acfa_mission_presets.h"
 #include "acfa_save_paths.h"
 #include "acfa_workbench_ipc.h"
 #include "generated/default/acfa_init.h"
@@ -82,6 +83,7 @@ class AcfaApp : public rex::app::TitleApp {
   }
 
   void OnRelease() override {
+    acfa::ShutdownMissionPresets();
     acfa::StopWorkbenchIpc();
     TitleApp::OnRelease();
   }

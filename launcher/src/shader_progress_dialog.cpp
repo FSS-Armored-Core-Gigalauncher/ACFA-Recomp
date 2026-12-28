@@ -851,8 +851,17 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
     PostQuitMessage(static_cast<int>(msg.wParam));
   }
 
-  if (state.runner.IsRunning()) {
-    state.runner.Cancel();
+  state.runner.StopAndJoin();
+
+  // Drain any queued worker progress/completion messages before destroying the dialog so their
+  // heap-allocated payloads never leak.
+  MSG drain{};
+  while (PeekMessageW(&drain, dlg, kMsgCompileProgress, kMsgCompileComplete, PM_REMOVE)) {
+    if (drain.message == kMsgCompileProgress) {
+      delete reinterpret_cast<ShaderCompileProgress*>(drain.lParam);
+    } else if (drain.message == kMsgCompileComplete) {
+      delete reinterpret_cast<ShaderCompileResult*>(drain.lParam);
+    }
   }
 
   EnableWindow(parent, TRUE);

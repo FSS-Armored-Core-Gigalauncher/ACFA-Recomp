@@ -1226,33 +1226,6 @@ void LauncherWindow::OnCreate() {
   RefreshValidation();
   RefreshShaderCacheStatus();
   central_user_root_ = acfa::GetCentralUserRoot();
-  // Gently offer to precompile shaders when cache isn't ready yet.
-  RefreshShaderCacheStatus();
-  if (shader_status_.state == ShaderCacheState::kNeedsCompile) {
-    std::wstring prompt =
-        L"Shaders have not been compiled yet for your current GPU and settings.\n";
-    if (!shader_status_.reason.empty()) {
-      prompt += L"(" + Utf8ToWide(shader_status_.reason) + L")\n";
-    }
-    prompt +=
-        L"\nCompiling shaders (including landscape tessellation) now takes ~10-15 seconds "
-        L"and eliminates gameplay stutter.\n\n"
-        L"  \u2022 Yes: Compile Shaders now, then launch AC: For Answer\n"
-        L"  \u2022 No: Launch AC: For Answer anyway\n"
-        L"  \u2022 Cancel: Return to launcher";
-
-    const int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Compile Shaders Before Playing?",
-                                   MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (choice == IDCANCEL) {
-      return;
-    }
-    if (choice == IDYES) {
-      if (!OnCompileShaders(/*from_play_prompt=*/true)) {
-        return;
-      }
-    }
-  }
-
   RefreshSaveStatus(/*attempt_auto_migrate=*/true);
   if (!updated_to_version_.empty()) {
     SetUpdateFooterStatus(L"Updated to v" + Utf8ToWide(updated_to_version_) + L" successfully!",
@@ -1627,6 +1600,9 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
       up_idx = 0;
       break;
   }
+  if (up_idx == 1 && gpu_info_.valid && !gpu_info_.IsNvidia()) {
+    up_idx = 0;
+  }
   SetComboSelection(combo_upscaling_, up_idx);
   SetComboSelection(combo_upscaling_mode_,
                     std::clamp(static_cast<int>(settings.upscaler_mode), 0, 3));
@@ -1643,11 +1619,20 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   SetComboSelection(combo_aa_, aa_idx);
   SyncUpscalingModeLabels();
 
-  SetComboSelection(combo_ao_, std::clamp(static_cast<int>(settings.ao_mode), 0, 2));
-  SetComboSelection(combo_gi_, std::clamp(static_cast<int>(settings.gi_mode), 0, 2));
-  SetComboSelection(combo_shadows_, std::clamp(static_cast<int>(settings.shadow_mode), 0, 3));
-  SetComboSelection(combo_reflections_,
-                    std::clamp(static_cast<int>(settings.reflection_mode), 0, 2));
+  int ao_idx = std::clamp(static_cast<int>(settings.ao_mode), 0, 2);
+  int gi_idx = std::clamp(static_cast<int>(settings.gi_mode), 0, 2);
+  int sh_idx = std::clamp(static_cast<int>(settings.shadow_mode), 0, 3);
+  int refl_idx = std::clamp(static_cast<int>(settings.reflection_mode), 0, 2);
+  if (gpu_info_.valid && !gpu_info_.dxr_inline_supported) {
+    if (ao_idx == 2) ao_idx = 1;      // RTAO -> GTAO
+    if (gi_idx == 2) gi_idx = 1;      // RTGI -> RUBICON-GI
+    if (sh_idx == 3) sh_idx = 2;      // RT Shadows -> Enhanced 2x
+    if (refl_idx == 2) refl_idx = 1;  // RTR -> SSR
+  }
+  SetComboSelection(combo_ao_, ao_idx);
+  SetComboSelection(combo_gi_, gi_idx);
+  SetComboSelection(combo_shadows_, sh_idx);
+  SetComboSelection(combo_reflections_, refl_idx);
   SetComboSelection(combo_dof_, std::clamp(static_cast<int>(settings.dof_mode), 0, 2));
   SetComboSelection(combo_bloom_, std::clamp(static_cast<int>(settings.bloom_mode), 0, 1));
   SetComboSelection(combo_shading_, settings.shading_model == ShadingModel::kGgx ? 1 : 0);
@@ -3848,8 +3833,34 @@ void LauncherWindow::OnPlay() {
   const std::wstring game_w = PathFromUtf8(settings_.game_root).wstring();
   const std::wstring work_dir = paths_.acfa_exe.parent_path().wstring();
 
-  std::wstring cmd_line =
-      L"\"" + exe_w + L"\" --config_file=\"" + cfg_w + L"\" --game_data_root=\"" + game_w + L"\"";
+  auto quote_win32 = [](const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 4);
+    out.push_back(L'"');
+    std::size_t backslashes = 0;
+    for (wchar_t ch : s) {
+      if (ch == L'\\') {
+        ++backslashes;
+      } else if (ch == L'"') {
+        out.append(backslashes * 2 + 1, L'\\');
+        out.push_back(L'"');
+        backslashes = 0;
+      } else {
+        if (backslashes > 0) {
+          out.append(backslashes, L'\\');
+          backslashes = 0;
+        }
+        out.push_back(ch);
+      }
+    }
+    if (backslashes > 0) {
+      out.append(backslashes * 2, L'\\');
+    }
+    out.push_back(L'"');
+    return out;
+  };
+  std::wstring cmd_line = quote_win32(exe_w) + L" --config_file=" + quote_win32(cfg_w) +
+                          L" --game_data_root=" + quote_win32(game_w);
   std::vector<wchar_t> cmd_buf(cmd_line.begin(), cmd_line.end());
   cmd_buf.push_back(L'\0');
 

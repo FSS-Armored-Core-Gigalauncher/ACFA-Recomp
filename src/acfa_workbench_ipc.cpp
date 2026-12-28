@@ -49,66 +49,75 @@ using rex::gpu::AcfaPixelProbeResult;
 using rex::gpu::AcfaShaderReloadStatus;
 
 HMODULE GetD3d12Module() {
-  static HMODULE cached = nullptr;
-  if (cached) return cached;
+  static std::atomic<HMODULE> cached{nullptr};
+  if (HMODULE m = cached.load(std::memory_order_acquire)) return m;
   HMODULE mod = GetModuleHandleW(L"rexgpu-xenos-d3d12.dll");
   if (!mod) mod = GetModuleHandleW(L"rexgpu-xenos-d3d12rd.dll");
   if (!mod) mod = GetModuleHandleW(L"rexgpu-xenos-d3d12d.dll");
-  cached = mod;
-  return cached;
+  if (mod) cached.store(mod, std::memory_order_release);
+  return mod;
 }
 
 AcfaFoundationBridge* GetBridge() {
-  static AcfaFoundationBridge* cached = nullptr;
-  if (cached) return cached;
+  static std::atomic<AcfaFoundationBridge*> cached{nullptr};
+  if (AcfaFoundationBridge* b = cached.load(std::memory_order_acquire)) return b;
   HMODULE mod = GetD3d12Module();
   if (!mod) return nullptr;
   auto* fn = reinterpret_cast<rex::gpu::AcfaGetFoundationBridgeFn>(
       GetProcAddress(mod, "AcfaGetFoundationBridge"));
   if (!fn) return nullptr;
-  cached = fn();
-  return cached;
+  AcfaFoundationBridge* b = fn();
+  if (b) cached.store(b, std::memory_order_release);
+  return b;
 }
 
 uint64_t InvokeRequestPixelProbe(float u, float v) noexcept {
-  static rex::gpu::AcfaWorkbenchRequestPixelProbeFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaWorkbenchRequestPixelProbeFn> fn_cache{nullptr};
+  auto fn = fn_cache.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaWorkbenchRequestPixelProbeFn>(
           GetProcAddress(mod, "AcfaWorkbenchRequestPixelProbe"));
+      if (fn) fn_cache.store(fn, std::memory_order_release);
     }
   }
   return fn ? fn(u, v) : 0;
 }
 
 bool InvokeTryReadPixelProbe(AcfaPixelProbeResult& out) noexcept {
-  static rex::gpu::AcfaWorkbenchTryReadPixelProbeFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaWorkbenchTryReadPixelProbeFn> fn_cache{nullptr};
+  auto fn = fn_cache.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaWorkbenchTryReadPixelProbeFn>(
           GetProcAddress(mod, "AcfaWorkbenchTryReadPixelProbe"));
+      if (fn) fn_cache.store(fn, std::memory_order_release);
     }
   }
   return fn ? fn(&out) : false;
 }
 
 uint64_t InvokeSubmitShaderReload(const char* slot, const uint8_t* bytes, size_t size) noexcept {
-  static rex::gpu::AcfaWorkbenchSubmitShaderReloadFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaWorkbenchSubmitShaderReloadFn> fn_cache{nullptr};
+  auto fn = fn_cache.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaWorkbenchSubmitShaderReloadFn>(
           GetProcAddress(mod, "AcfaWorkbenchSubmitShaderReload"));
+      if (fn) fn_cache.store(fn, std::memory_order_release);
     }
   }
   return fn ? fn(slot, bytes, size) : 0;
 }
 
 bool InvokeTryReadShaderReloadStatus(uint64_t seq, AcfaShaderReloadStatus& out) noexcept {
-  static rex::gpu::AcfaWorkbenchTryReadShaderReloadStatusFn fn = nullptr;
+  static std::atomic<rex::gpu::AcfaWorkbenchTryReadShaderReloadStatusFn> fn_cache{nullptr};
+  auto fn = fn_cache.load(std::memory_order_acquire);
   if (!fn) {
     if (HMODULE mod = GetD3d12Module()) {
       fn = reinterpret_cast<rex::gpu::AcfaWorkbenchTryReadShaderReloadStatusFn>(
           GetProcAddress(mod, "AcfaWorkbenchTryReadShaderReloadStatus"));
+      if (fn) fn_cache.store(fn, std::memory_order_release);
     }
   }
   return fn ? fn(seq, &out) : false;
@@ -816,6 +825,7 @@ struct WorkbenchState {
   }
 
   void SyncBidirectional(AcfaFoundationBridge& b) {
+    std::lock_guard<std::mutex> ipc_lk(fss::ipc::detail::GetState().data_mtx);
     if (!bridge_pulled) {
       PullFromBridge(b);
       return;
@@ -1484,6 +1494,9 @@ void StartWorkbenchIpc(rex::ui::IUISystem& ui) {
 void StopWorkbenchIpc() {
   auto& wb = GetWb();
   if (!wb.running.exchange(false)) return;
+  if (AcfaFoundationBridge* b = GetBridge()) {
+    b->gpu_crash_cb.store(nullptr, std::memory_order_release);
+  }
   if (wb.sync_thread.joinable()) wb.sync_thread.join();
   fss::ipc::Stop();
   wb.ui = nullptr;
