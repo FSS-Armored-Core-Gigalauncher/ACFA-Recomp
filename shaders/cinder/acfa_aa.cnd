@@ -607,6 +607,9 @@ static const uint kFlagHasDynVelocity = (1u << 4);
 static const uint kFlagDlssMinimal = (1u << 5);
 static const uint kFlagUndilatedMv = (1u << 6);
 static const uint kFlagWantReactive = (1u << 7);
+static const uint kFlagSingleTileDepth = (1u << 8);
+static const uint kFlagCopyDlssColorIn = (1u << 9);
+static const uint kFlagSkipRawDepthWrite = (1u << 10);
 
 groupshared float gs_rawZ[10][10];
 
@@ -641,16 +644,18 @@ float LinearizeDepth(float rawZ, bool isReversed) {
 float LoadDepthSeamSafe(int2 px, bool isReversed) {
   int2 c = ClampTexCoord(px, depth_size);
   float rawC = g_SceneDepth.Load(int3(c, 0));
-  int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
-  if (depth_size.y >= 1080u && (c.y == seamY || c.y == seamY + 1)) {
-    float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
-    float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
-    if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
-      float linU = LinearizeDepth(rawU, isReversed);
-      float linD = LinearizeDepth(rawD, isReversed);
-      if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
-        float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
-        rawC = lerp(rawU, rawD, w);
+  if ((flags & kFlagSingleTileDepth) == 0u && depth_size.y >= 1080u) {
+    int seamY = (int)((depth_size.y * 2u) / 3u) - 1;
+    if (c.y == seamY || c.y == seamY + 1) {
+      float rawU = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY - 1), depth_size), 0));
+      float rawD = g_SceneDepth.Load(int3(ClampTexCoord(int2(c.x, seamY + 2), depth_size), 0));
+      if (!IsSkyDepth(rawU, isReversed) && !IsSkyDepth(rawD, isReversed)) {
+        float linU = LinearizeDepth(rawU, isReversed);
+        float linD = LinearizeDepth(rawD, isReversed);
+        if (abs(linD - linU) < max(min(linU, linD) * 0.06, 0.35)) {
+          float w = (c.y == seamY) ? (1.0 / 3.0) : (2.0 / 3.0);
+          rawC = lerp(rawU, rawD, w);
+        }
       }
     }
   }
@@ -760,8 +765,13 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
 
   if ((flags & kFlagDlssMinimal) != 0u) {
     g_Mv_curr[px] = surfMv;
-    g_RawDepthOut[px] = saturate(isfinite(rawCenter) ? rawCenter : (isReversed ? 0.0 : 1.0));
-    if ((flags & kFlagWantReactive) != 0u) {
+    if ((flags & kFlagSkipRawDepthWrite) == 0u) {
+      g_RawDepthOut[px] = saturate(isfinite(rawCenter) ? rawCenter : (isReversed ? 0.0 : 1.0));
+    }
+    if ((flags & kFlagCopyDlssColorIn) != 0u) {
+      float4 sc = g_SceneColor.Load(int3(px, 0));
+      g_DualAux[px] = float4(SafeColor(sc.rgb), sc.a);
+    } else if ((flags & kFlagWantReactive) != 0u) {
       float vfxReactive = 0.0;
       if (hasPreVfx && !isSky && vfx_reactive_strength > 0.001) {
         float3 postRgb = SafeColor(g_SceneColor.Load(int3(px, 0)).rgb);

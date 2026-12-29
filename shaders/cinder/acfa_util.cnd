@@ -1223,21 +1223,19 @@ pass GbufResolve : compute(8, 8, 1) {
 
 // ============================================================================
 // Pass 4: Direct Host-to-Host Color Resolve (7e3 / PWL Gamma / RB Swap)
+//   16x8 workgroup, 2 horizontal pixels/thread -> 4x fewer groups + 2x load ILP.
 // ============================================================================
-pass HostResolveColor : compute(8, 8, 1) {
+pass HostResolveColor : compute(16, 8, 1) {
     cbuf(AcfaHostResolveConstants);
     reads(g_SrcColor);
     writes(g_DstColor);
-    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_host_resolve_color_cs");
     bytecode_sym("kAcfaHostResolveColorCS");
     bytecode_file("acfa_host_resolve_color_cs.h");
 
-    raw_hlsl {
-  if (dispatch_id.x >= copy_w || dispatch_id.y >= copy_h) {
-    return;
-  }
-  float4 c = g_SrcColor.Load(int3(src_x + dispatch_id.x, src_y + dispatch_id.y, 0));
+    preamble_hlsl {
+float4 ConvertResolveColor(float4 c) {
   if ((flags & 2u) != 0u) {
     c.rgb = clamp(c.rgb, 0.0f, 31.875f);
     c.a = saturate(c.a);
@@ -1256,31 +1254,56 @@ pass HostResolveColor : compute(8, 8, 1) {
   if ((flags & 4u) != 0u) {
     c.rb = c.br;
   }
-  g_DstColor[uint2(dst_x + dispatch_id.x, dst_y + dispatch_id.y)] = c;
+  return c;
+}
+    }
+
+    raw_hlsl {
+  const uint x0 = dispatch_id.x * 2u;
+  const uint y = dispatch_id.y;
+  if (x0 >= copy_w || y >= copy_h) {
+    return;
+  }
+  const bool has1 = (x0 + 1u) < copy_w;
+  float4 c0 = g_SrcColor.Load(int3(src_x + x0, src_y + y, 0));
+  float4 c1 = has1 ? g_SrcColor.Load(int3(src_x + x0 + 1u, src_y + y, 0)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+  g_DstColor[uint2(dst_x + x0, dst_y + y)] = ConvertResolveColor(c0);
+  if (has1) {
+    g_DstColor[uint2(dst_x + x0 + 1u, dst_y + y)] = ConvertResolveColor(c1);
+  }
     }
 }
 
 // ============================================================================
 // Pass 5: Direct Host-to-Host Depth Resolve (D24FS8 [0,2) Restore)
+//   16x8 workgroup, 2 horizontal pixels/thread -> 4x fewer groups + 2x load ILP.
 // ============================================================================
-pass HostResolveDepth : compute(8, 8, 1) {
+pass HostResolveDepth : compute(16, 8, 1) {
     cbuf(AcfaHostResolveConstants);
     reads(g_SrcDepth);
     writes(g_DstDepth);
-    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_host_resolve_depth_cs");
     bytecode_sym("kAcfaHostResolveDepthCS");
     bytecode_file("acfa_host_resolve_depth_cs.h");
 
     raw_hlsl {
-  if (dispatch_id.x >= copy_w || dispatch_id.y >= copy_h) {
+  const uint x0 = dispatch_id.x * 2u;
+  const uint y = dispatch_id.y;
+  if (x0 >= copy_w || y >= copy_h) {
     return;
   }
-  float d = g_SrcDepth.Load(int3(src_x + dispatch_id.x, src_y + dispatch_id.y, 0));
+  const bool has1 = (x0 + 1u) < copy_w;
+  float d0 = g_SrcDepth.Load(int3(src_x + x0, src_y + y, 0));
+  float d1 = has1 ? g_SrcDepth.Load(int3(src_x + x0 + 1u, src_y + y, 0)) : 0.0f;
   if ((flags & 1u) != 0u) {
-    d = min(d * 2.0f, asfloat(0x3FFFFFF8u));
+    d0 = min(d0 * 2.0f, asfloat(0x3FFFFFF8u));
+    d1 = min(d1 * 2.0f, asfloat(0x3FFFFFF8u));
   }
-  g_DstDepth[uint2(dst_x + dispatch_id.x, dst_y + dispatch_id.y)] = d;
+  g_DstDepth[uint2(dst_x + x0, dst_y + y)] = d0;
+  if (has1) {
+    g_DstDepth[uint2(dst_x + x0 + 1u, dst_y + y)] = d1;
+  }
     }
 }
 

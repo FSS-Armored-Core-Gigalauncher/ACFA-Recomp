@@ -972,6 +972,27 @@ REX_HOOK_RAW(sub_8254F5D0) {
 
 // Gate 2A: Capture raw FLVER0 bytes inside sub_825327F8 before the BND/loose loader
 // frees them via sub_821D0608, synthesize single-sided SMD4, and key by slot0_res.
+namespace {
+bool ShouldSynthesizeGuestSmd4() noexcept {
+  auto& ms = acfa::GetMapShadowState();
+  if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) == 0u) {
+    return false;
+  }
+  // When DXR 1.1 RT Shadows or VSM is active and bypassing the guest 4-cascade CSM pass,
+  // slot-3 guest SMD4 meshes are never drawn (RT/VSM consumes the host FLVER0 mesh cache
+  // directly). Skipping unused guest SMD4 synthesis saves hundreds of guest heap0/heap2
+  // allocations per mission, speeds up loading, and prevents DLBiHeap churn / teardown
+  // crashes on giant Arms Fort missions (m410, m360).
+  if (const rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
+    if (bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u &&
+        bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
 REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u32 arg2)) {
   PendingSynthSmd pending{};
   bool have_pending = false;
@@ -989,11 +1010,10 @@ REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u3
       if (data_off >= 0x80u && data_sz > 0u && total_sz <= (64ull * 1024ull * 1024ull) &&
           acfa::IsGuestSpanReadable(frame->base, raw_flv_ptr, static_cast<uint32_t>(total_sz), 4u)) {
         // Always extract lightweight backend-agnostic geometry into the Unified Host Mesh Cache
-        // so live switching between CSM / DXR / VSM works mid-mission without reload.
+        // so DXR 1.1 RT Shadows, RTAO, RTGI, RTR, and VSM work with zero guest heap overhead.
         have_host_mesh = acfa::ExtractHostMeshFromFlver0(flv, static_cast<size_t>(total_sz),
                                                          host_mesh);
-        if (t_model_load_depth > 0 &&
-            ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
+        if (t_model_load_depth > 0 && ShouldSynthesizeGuestSmd4()) {
           acfa::Smd4SynthOptions opts{};
           opts.filter_translucent_mtd = true;
           opts.allow_multibone_rigid = true;
@@ -1029,7 +1049,7 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
 
   auto& ms = acfa::GetMapShadowState();
   if (ret == 0u || model_res < 0x10000u || model_res > 0xFFFFFE00u || t_pending_smds.empty() ||
-      ms.enable_all_map_shadows.load(std::memory_order_relaxed) == 0u) {
+      !ShouldSynthesizeGuestSmd4()) {
     return ret;
   }
 
@@ -1040,6 +1060,32 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
   rex::u8* base = frame->base;
   const bool replace_sparse = ms.replace_sparse_retail_smd.load(std::memory_order_relaxed) != 0u;
 
+  // Pre-count references to each distinct slot3_res across all unique lod_ptrs so sparse
+  // replacement NEVER frees a slot3_res shared by another lod_ptr (preventing DLBiHeap
+  // double-free corruption during load or mission teardown).
+  std::unordered_set<rex::u32> unique_lod_ptrs;
+  std::unordered_map<rex::u32, uint32_t> slot3_refcount;
+  for (rex::u32 state = 0u; state < 3u; ++state) {
+    const rex::u32 state_table =
+        rex::memory::load_and_swap<rex::u32>(base + model_res + (state + 8u) * 4u);
+    if (!acfa::IsGuestSpanReadable(base, state_table, 20u, 4u)) {
+      continue;
+    }
+    for (rex::u32 lod = 0u; lod < 5u; ++lod) {
+      const rex::u32 lod_ptr = rex::memory::load_and_swap<rex::u32>(base + state_table + lod * 4u);
+      if (!acfa::IsGuestSpanReadable(base, lod_ptr, 16u, 4u)) {
+        continue;
+      }
+      if (unique_lod_ptrs.insert(lod_ptr).second) {
+        const rex::u32 s3 = rex::memory::load_and_swap<rex::u32>(base + lod_ptr + 12u);
+        if (s3 != 0u) {
+          ++slot3_refcount[s3];
+        }
+      }
+    }
+  }
+
+  std::unordered_set<rex::u32> visited_lod_ptrs;
   bool injected_this_model = false;
   bool injected_multibone = false;
 
@@ -1051,7 +1097,8 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
     }
     for (rex::u32 lod = 0u; lod < 5u; ++lod) {
       const rex::u32 lod_ptr = rex::memory::load_and_swap<rex::u32>(base + state_table + lod * 4u);
-      if (!acfa::IsGuestSpanReadable(base, lod_ptr, 16u, 4u)) {
+      if (!acfa::IsGuestSpanReadable(base, lod_ptr, 16u, 4u) ||
+          !visited_lod_ptrs.insert(lod_ptr).second) {
         continue;
       }
       const rex::u32 slot0_res = rex::memory::load_and_swap<rex::u32>(base + lod_ptr + 0u);
@@ -1068,7 +1115,7 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
 
       bool is_sparse_replacement = false;
       if (slot3_res != 0u) {
-        if (!replace_sparse) {
+        if (!replace_sparse || slot3_refcount[slot3_res] > 1u) {
           continue;
         }
         uint32_t retail_tris = 0u;
@@ -1132,7 +1179,7 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
       }
 
       rex::ppc::HostToGuestCall<void>(&sub_825389C8, smd_obj);
-      // sub_825511F0 safely destroys any existing slot 3 before attaching smd_obj and
+      // sub_825511F0 safely destroys any existing non-shared slot 3 before attaching smd_obj and
       // copying the 8-byte mlb_entry from slot0_res + 4 (44B sub_82532BC8 wrapper).
       rex::ppc::HostToGuestCall<void>(&sub_825511F0, lod_ptr, 3u, smd_obj, slot0_res + 4u);
 
@@ -1410,10 +1457,20 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
     if (ptr == kIdentityMatAddr) {
       continue;
     }
-    const bool in_bounds = (bone_cnt > 0u && acfa::IsGuestSpanReadable(base, bone_array, 64u, 4u) &&
-                            static_cast<uint64_t>(ptr) >= valid_lo &&
-                            static_cast<uint64_t>(ptr) + 64ull <= valid_hi &&
-                            ((ptr - bone_array) & 63u) == 0u);
+    bool in_bounds = false;
+    if (bone_cnt > 0u) {
+      in_bounds = (acfa::IsGuestSpanReadable(base, bone_array, 64u, 4u) &&
+                   static_cast<uint64_t>(ptr) >= valid_lo &&
+                   static_cast<uint64_t>(ptr) + 64ull <= valid_hi &&
+                   ((ptr - bone_array) & 63u) == 0u);
+    } else {
+      // Some skeleton subclasses have *(skel+4) == 0 even with a valid bone_array (e.g. m570).
+      // Still reject the retail idx == -1 underflow (ptr == bone_array - 64 < bone_array) and
+      // any unmapped/unaligned bone pointer without falsely zeroing valid bone_array + i*64!
+      in_bounds = (acfa::IsGuestSpanReadable(base, ptr, 64u, 16u) &&
+                   (bone_array == 0u ||
+                    (ptr >= bone_array && ((ptr - bone_array) & 63u) == 0u)));
+    }
     if (!in_bounds) {
       rex::memory::store_and_swap<rex::u32>(base + tbl_ptrs + i * 4u, kIdentityMatAddr);
       const uint32_t n = s_fix_logs.fetch_add(1u, std::memory_order_relaxed);

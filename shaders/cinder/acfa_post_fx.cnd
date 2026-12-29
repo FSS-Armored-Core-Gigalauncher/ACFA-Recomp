@@ -1715,23 +1715,29 @@ float3 OgDofLimitFireflies(float3 c, float strength) {
   const float edgeProtect = saturate(dof_params.y);
   const float fireflyStr = isVertical ? 0.0 : saturate(dof_params.z);
 
-  float3 c0 = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0).rgb);
+  float4 src0 = g_BloomSrc0.SampleLevel(sLinearClamp, uv, 0.0);
+  float3 c0 = SafeHdr(src0.rgb);
   if (swapRb) {
     c0 = c0.bgr;
   }
   c0 = OgDofLimitFireflies(c0, fireflyStr);
 
-  const float rawZ0 = g_DofDepth.SampleLevel(sLinearClamp, uv, 0.0).r;
-  const float z0 = OgDofLinearizeZ(rawZ0);
+  // Pass H linearizes depth once and packs viewZ into og_dof_tmp.a (RGBA16F);
+  // Pass V reads viewZ directly from og_dof_tmp.a (zero full-res g_DofDepth fetches in Pass V!).
+  const float z0 = isVertical
+                       ? src0.a
+                       : clamp(OgDofLinearizeZ(g_DofDepth.SampleLevel(sLinearClamp, uv, 0.0).r),
+                               -60000.0, 60000.0);
   const float absZ0 = max(abs(z0), 1e-4);
   const float2 nf0 = OgDofEvalNearFar(z0);
   const float cCoc0 = max(nf0.x, nf0.y);
+  const bool needDepthW = (edgeProtect > 0.001) && (nf0.y > 0.04 || cCoc0 < 0.06);
 
-  // Contiguous 1D Gaussian taps per axis (combined H+V = 625 / 1369 / 1089 effective 2D taps)
-  //   Quality 0 (High Half-Res):   halfTaps=12 -> 25x25
-  //   Quality 1 (Ultra Half-Res):  halfTaps=18 -> 37x37
-  //   Quality 2 (Native Full-Res): halfTaps=16 -> 33x33
-  const int halfTaps = (quality == 1u) ? 18 : ((quality == 2u) ? 16 : 12);
+  // Nyquist-matched bilinear 1D Gaussian taps (eliminates 0.5-texel oversampling at 720p):
+  //   Quality 0 (High Half-Res):   halfTaps=7  (15 taps/axis, ~1.29px step)
+  //   Quality 1 (Ultra Half-Res):  halfTaps=9  (19 taps/axis, exact 1.0px step at radius=1.0)
+  //   Quality 2 (Native Full-Res): halfTaps=12 (25 taps/axis, ~1.50px bilinear step)
+  const int halfTaps = (quality == 1u) ? 9 : ((quality == 2u) ? 12 : 7);
   const float invHalfTaps = 1.0 / float(halfTaps);
   const float2 axisStep =
       (isVertical ? float2(0.0, inv_dst_size.y) : float2(inv_dst_size.x, 0.0)) *
@@ -1752,16 +1758,18 @@ float3 OgDofLimitFireflies(float3 c, float strength) {
     [unroll]
     for (int side = -1; side <= 1; side += 2) {
       float2 tapUv = clamp(uv + delta * float(side), uvMin, uvMax);
-      float3 tc = SafeHdr(g_BloomSrc0.SampleLevel(sLinearClamp, tapUv, 0.0).rgb);
+      float4 tapPack = g_BloomSrc0.SampleLevel(sLinearClamp, tapUv, 0.0);
+      float3 tc = SafeHdr(tapPack.rgb);
       if (swapRb) {
         tc = tc.bgr;
       }
       tc = OgDofLimitFireflies(tc, fireflyStr);
 
       float depthW = 1.0;
-      if (edgeProtect > 0.001) {
-        float tapRawZ = g_DofDepth.SampleLevel(sLinearClamp, tapUv, 0.0).r;
-        float tapZ = OgDofLinearizeZ(tapRawZ);
+      if (needDepthW) {
+        float tapZ = isVertical
+                         ? tapPack.a
+                         : OgDofLinearizeZ(g_DofDepth.SampleLevel(sLinearClamp, tapUv, 0.0).r);
         float absTapZ = max(abs(tapZ), 1e-4);
         float2 tapNf = OgDofEvalNearFar(tapZ);
         float tapCoc = max(tapNf.x, tapNf.y);
@@ -1772,8 +1780,8 @@ float3 OgDofLimitFireflies(float3 c, float strength) {
           float fgReject =
               smoothstep(0.92, 0.78, zRatio) * smoothstep(nf0.y * 0.85, nf0.y * 0.25, tapNf.y);
           depthW = lerp(1.0, 1.0 - 0.985 * fgReject, edgeProtect);
-        } else if (cCoc0 < 0.06) {
-          // Sharp in-focus surface: prevent far blurred background from leaking across crisp edge
+        } else {
+          // Sharp in-focus surface (cCoc0 < 0.06): prevent far blurred background from leaking
           float bgReject = smoothstep(1.08, 1.25, zRatio) * smoothstep(0.05, 0.25, tapCoc);
           depthW = lerp(1.0, 1.0 - 0.95 * bgReject, edgeProtect);
         }
@@ -1786,7 +1794,7 @@ float3 OgDofLimitFireflies(float3 c, float strength) {
   }
 
   float3 outRgb = acc / max(wSum, 1e-5);
-  g_BloomOut[int2(dispatch_id.xy)] = float4(SafeHdr(outRgb), 1.0);
+  g_BloomOut[int2(dispatch_id.xy)] = float4(SafeHdr(outRgb), isVertical ? 1.0 : z0);
     }
 }
 

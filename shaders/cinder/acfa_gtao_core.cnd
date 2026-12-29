@@ -1316,6 +1316,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
   int2 px = int2(dispatch_id.xy);
   float4 src = g_SceneColor.Load(int3(px, 0));
+  float3 srcRgb = swapRb ? src.bgr : src.rgb;
 
   float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(size));
   if ((debug_view == 10u || debug_view == 15u) && uv.x > split_pos) {
@@ -1334,7 +1335,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     isSky = (linZ >= 64000.0);
   }
 
-  float3 outRgb = src.rgb;
+  float3 outRgb = srcRgb;
   float4 trueAlbedoSample = float4(0.0, 0.0, 0.0, 0.0);
   if (!isSky && hasGbufAlbedo) {
     uint aw = 0u, ah = 0u;
@@ -1434,7 +1435,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       if (aoZ < 64000.0) {
         float ao = saturate(aoVal);
         float aoShaped = lerp(1.0, pow(max(ao, 1e-6), power * max(strength, 1.0)), saturate(strength));
-        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(src.rgb * 2.5);
+        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(srcRgb * 2.5);
         float3 mb = MultiBounceAO(aoShaped, mbAlbedo);
         aoFactor = lerp(aoShaped.xxx, mb, saturate(multi_bounce));
       }
@@ -1468,10 +1469,10 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
 
     float3 combined = aoFactor * contactFactor;
-    float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float luma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
     float3 finalMod = lerp(combined, float3(1.0, 1.0, 1.0), protect);
-    outRgb = src.rgb * finalMod;
+    outRgb = srcRgb * finalMod;
   }
 
   if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
@@ -1519,7 +1520,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float giLuma = dot(giIrr, float3(0.2126, 0.7152, 0.0722));
     giIrr = max(lerp(giLuma.xxx, giIrr, max(gi_saturation, 0.0)), float3(0.0, 0.0, 0.0));
 
-    float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float srcLuma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float3 estDirect = float3(0.22, 0.22, 0.24);
     float3 nativeHemiAmb = float3(0.0, 0.0, 0.0);
     bool haveNativeHemi = false;
@@ -1550,7 +1551,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         estAlbedo = max(estAlbedo, float3(0.04, 0.04, 0.04));
       }
     } else {
-      float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
+      float3 rawAlbedo = clamp(srcRgb / max(estDirect, float3(0.08, 0.08, 0.08)),
                                float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
       estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
     }
@@ -1674,9 +1675,6 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           float compR = knee + (excess * head) / (excess + head);
           reflCol *= (compR / rPeak);
         }
-        if (swapRb) {
-          reflCol = reflCol.bgr;
-        }
 
         if (!hasCachedNw) {
           cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
@@ -1775,16 +1773,15 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
     inscatter *= lerp(0.25, 1.0, headroom);
 
-    if (swapRb) {
-      inscatter = inscatter.bgr;
-    }
-
     outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
     if (isUnorm) {
       outRgb = SoftKneeRgb(outRgb);
     }
   }
 
+  if (swapRb) {
+    outRgb = outRgb.bgr;
+  }
   g_Output[px] = float4(outRgb, src.a);
     }
 }
@@ -1911,6 +1908,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
   int2 px = int2(dispatch_id.xy);
   float4 src = g_Output[px];
+  float3 srcRgb = swapRb ? src.bgr : src.rgb;
 
   float2 uv = (float2(dispatch_id.xy) + 0.5) / max(float2(1.0, 1.0), float2(size));
   if ((debug_view == 10u || debug_view == 15u) && uv.x > split_pos) {
@@ -1928,7 +1926,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     isSky = (linZ >= 64000.0);
   }
 
-  float3 outRgb = src.rgb;
+  float3 outRgb = srcRgb;
   float4 trueAlbedoSample = float4(0.0, 0.0, 0.0, 0.0);
   if (!isSky && hasGbufAlbedo) {
     uint aw = 0u, ah = 0u;
@@ -2028,7 +2026,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       if (aoZ < 64000.0) {
         float ao = saturate(aoVal);
         float aoShaped = lerp(1.0, pow(max(ao, 1e-6), power * max(strength, 1.0)), saturate(strength));
-        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(src.rgb * 2.5);
+        float3 mbAlbedo = hasValidTrueAlbedo ? saturate(trueAlbedoSample.rgb) : saturate(srcRgb * 2.5);
         float3 mb = MultiBounceAO(aoShaped, mbAlbedo);
         aoFactor = lerp(aoShaped.xxx, mb, saturate(multi_bounce));
       }
@@ -2062,10 +2060,10 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
 
     float3 combined = aoFactor * contactFactor;
-    float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float luma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
     float3 finalMod = lerp(combined, float3(1.0, 1.0, 1.0), protect);
-    outRgb = src.rgb * finalMod;
+    outRgb = srcRgb * finalMod;
   }
 
   if (giActive && !giSkipBySplit && !isSky && !isWater && gi_half_size.x > 0u && gi_half_size.y > 0u) {
@@ -2113,7 +2111,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float giLuma = dot(giIrr, float3(0.2126, 0.7152, 0.0722));
     giIrr = max(lerp(giLuma.xxx, giIrr, max(gi_saturation, 0.0)), float3(0.0, 0.0, 0.0));
 
-    float srcLuma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    float srcLuma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float3 estDirect = float3(0.22, 0.22, 0.24);
     float3 nativeHemiAmb = float3(0.0, 0.0, 0.0);
     bool haveNativeHemi = false;
@@ -2144,7 +2142,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         estAlbedo = max(estAlbedo, float3(0.04, 0.04, 0.04));
       }
     } else {
-      float3 rawAlbedo = clamp(src.rgb / max(estDirect, float3(0.08, 0.08, 0.08)),
+      float3 rawAlbedo = clamp(srcRgb / max(estDirect, float3(0.08, 0.08, 0.08)),
                                float3(0.14, 0.14, 0.14), float3(0.72, 0.72, 0.72));
       estAlbedo = lerp(float3(0.28, 0.28, 0.28), rawAlbedo, saturate(srcLuma * 8.0));
     }
@@ -2268,9 +2266,6 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           float compR = knee + (excess * head) / (excess + head);
           reflCol *= (compR / rPeak);
         }
-        if (swapRb) {
-          reflCol = reflCol.bgr;
-        }
 
         if (!hasCachedNw) {
           cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
@@ -2369,16 +2364,15 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float headroom = saturate(1.0 - srcPeak / max(maxB + 0.35, 0.50));
     inscatter *= lerp(0.25, 1.0, headroom);
 
-    if (swapRb) {
-      inscatter = inscatter.bgr;
-    }
-
     outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * trans + inscatter;
     if (isUnorm) {
       outRgb = SoftKneeRgb(outRgb);
     }
   }
 
+  if (swapRb) {
+    outRgb = outRgb.bgr;
+  }
   g_Output[px] = float4(outRgb, src.a);
     }
 }

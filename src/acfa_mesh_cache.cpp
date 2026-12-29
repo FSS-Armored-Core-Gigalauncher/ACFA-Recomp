@@ -1266,6 +1266,7 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
   uint32_t diag_skip_hide406 = 0u;
   uint32_t diag_skip_partial = 0u;
   uint32_t diag_rubble = 0u;
+  uint32_t diag_dyn_tracked = 0u;
   uint8_t diag_skip_pt = 0u;
   uint16_t diag_skip_flags = 0u;
   bool diag_has_sample = false;
@@ -1274,6 +1275,75 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
   bool diag_was_row_vec = true;
   bool any_changed = false;
   uint64_t emit_sig_hash = 0ull;
+
+  auto load_obj_world_3x4 = [&](uint32_t obj_addr, std::array<float, 12>& out_w3x4,
+                                float out_raw_m[16], bool& out_row_vec) noexcept -> bool {
+    auto load_mat = [&](uint32_t mat_off, float out_m[16]) noexcept -> bool {
+      float basis_energy = 0.0f;
+      for (uint32_t i = 0; i < 16u; ++i) {
+        out_m[i] = rex::memory::load_and_swap<float>(guest_base + obj_addr + mat_off + i * 4u);
+        if (!std::isfinite(out_m[i]) || std::fabs(out_m[i]) > 1e7f) {
+          return false;
+        }
+        if (i == 0u || i == 5u || i == 10u || i == 1u || i == 2u || i == 4u || i == 6u ||
+            i == 8u || i == 9u) {
+          basis_energy += out_m[i] * out_m[i];
+        }
+      }
+      return basis_energy > 1e-6f;
+    };
+    if (!load_mat(144u, out_raw_m) && !load_mat(80u, out_raw_m)) {
+      return false;
+    }
+    const float row_vec_err = std::fabs(out_raw_m[3]) + std::fabs(out_raw_m[7]) +
+                              std::fabs(out_raw_m[11]) + std::fabs(out_raw_m[15] - 1.0f);
+    const float col_vec_err = std::fabs(out_raw_m[12]) + std::fabs(out_raw_m[13]) +
+                              std::fabs(out_raw_m[14]) + std::fabs(out_raw_m[15] - 1.0f);
+    out_row_vec = (row_vec_err <= col_vec_err);
+    if (out_row_vec) {
+      out_w3x4[0] = out_raw_m[0];   out_w3x4[1] = out_raw_m[4];   out_w3x4[2] = out_raw_m[8];   out_w3x4[3] = out_raw_m[12];
+      out_w3x4[4] = out_raw_m[1];   out_w3x4[5] = out_raw_m[5];   out_w3x4[6] = out_raw_m[9];   out_w3x4[7] = out_raw_m[13];
+      out_w3x4[8] = out_raw_m[2];   out_w3x4[9] = out_raw_m[6];   out_w3x4[10] = out_raw_m[10]; out_w3x4[11] = out_raw_m[14];
+    } else {
+      std::memcpy(out_w3x4.data(), out_raw_m, 12u * sizeof(float));
+    }
+    return true;
+  };
+
+  auto emit_dynamic_tracked = [&](uint32_t obj_addr, RegisteredSceneObj& rec, uint8_t part_type,
+                                  uint32_t opt_slot0_res) noexcept {
+    std::array<float, 12> w3x4{};
+    float raw_m[16]{};
+    bool row_vec = true;
+    if (!load_obj_world_3x4(obj_addr, w3x4, raw_m, row_vec)) {
+      return;
+    }
+    bool mat_dirty = !rec.has_last;
+    if (!mat_dirty) {
+      for (int k = 0; k < 12; ++k) {
+        if (std::fabs(w3x4[k] - rec.last_world_3x4[k]) > 1e-4f) {
+          mat_dirty = true;
+          break;
+        }
+      }
+    }
+    rec.last_world_3x4 = w3x4;
+    rec.has_last = true;
+    if (mat_dirty) {
+      any_changed = true;
+    }
+    rex::gpu::AcfaSceneInstanceUpload up{};
+    up.obj_key = static_cast<uint64_t>(obj_addr);
+    up.guest_slot0_res = opt_slot0_res;
+    // bit3 (0x8) = kInstFlagDynamicTracked (excluded from Track A static pool; tracks live
+    // obj+144 world transform for persistent frustum-proof Track B BLASes & cold-start pt=2).
+    up.flags = 8u | (part_type == 1u ? 1u : 0u) | (mat_dirty ? 2u : 0u);
+    std::memcpy(up.world_3x4, w3x4.data(), sizeof(up.world_3x4));
+    emit_sig_hash ^= (up.obj_key * 0x517CC1B727220A95ull) ^
+                     (static_cast<uint64_t>(opt_slot0_res) * 0x94D049BB133111EBull);
+    s_uploads.push_back(up);
+    ++diag_dyn_tracked;
+  };
 
   {
     std::unique_lock<std::shared_mutex> lk(g_scene_objs_mtx);
@@ -1306,16 +1376,38 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
 
       const uint8_t part_type = guest_base[obj_addr + 320u];
       const uint16_t flags = rex::memory::load_and_swap<uint16_t>(guest_base + obj_addr + 326u);
-      // Only MapPieces (0) and Objects (1) use the model_inst+44 -> model_res FLVER0 layout
-      // (other part_types like NEXTs/VFX are different subclasses and handled by Track B).
-      // Within MapPieces/Objects, exclude skyboxes (0x8000) and include ANY shadow-casting
-      // (0x0040) or visible non-backdrop (0x0010 & !0x4000) instance.
+      // MapPieces (0) and intact Objects (1) go into Track A static FLVER0 BLAS pool.
+      // Enemies, Arms Forts, Ships, Turrets, and NEXTs (part_type == 2) are published as
+      // dynamic-tracked live transforms (flags & 0x8) so Track B can persist their GPU-skinned
+      // BLASes across camera frustum exits with live obj+144 rigid motion!
       const bool is_skybox = ((flags & 0x8000u) != 0u);
       const bool is_map_or_obj = (part_type == 0u || part_type == 1u);
+      const bool is_dynamic_entity = (part_type == 2u);
       const bool is_shadow_src = ((flags & 0x0040u) != 0u);
       const bool is_visible_part = ((flags & 0x0010u) != 0u) && ((flags & 0x4000u) == 0u);
       if (is_skybox) {
         ++diag_skip_sky;
+        continue;
+      }
+      if (is_dynamic_entity && (is_shadow_src || is_visible_part)) {
+        rec.part_type = part_type;
+        rec.flags = flags;
+        uint32_t dyn_slot0 = 0u;
+        const uint32_t model_inst =
+            rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 260u);
+        if (IsGuestHeapReadable(guest_base, model_inst, 412u, 4u)) {
+          const uint32_t cur_state =
+              rex::memory::load_and_swap<uint32_t>(guest_base + model_inst + 288u);
+          if (cur_state < 3u) {
+            ResolveStateSlot0(guest_base, model_inst, cur_state, dyn_slot0);
+          }
+        }
+        emit_dynamic_tracked(obj_addr, rec, part_type, dyn_slot0);
+        if (diag_skip_other == 0u) {
+          diag_skip_pt = part_type;
+          diag_skip_flags = flags;
+        }
+        ++diag_skip_other;
         continue;
       }
       if (!is_map_or_obj || (!is_shadow_src && !is_visible_part)) {
@@ -1390,6 +1482,8 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
           // Destroyed breakable Object whose primary state wasn't whole-hidden via +406:
           // it broke via bone collapse animation or partial sub-mesh hiding. Evict from Track A
           // so stale intact shadows/AO vanish and Track B captures any live collapsed/rubble draws.
+          // Publish as dynamic-tracked (slot0=0) so surviving off-screen parts stay shadowed.
+          emit_dynamic_tracked(obj_addr, rec, part_type, 0u);
           ++diag_skip_broken2;
           continue;
         }
@@ -1415,7 +1509,8 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
         } else if (is_partial_mutated) {
           // Individual sub-meshes were hidden by sub_8254E9E0 while cur_state remains partially
           // visible. Evict the full-mesh CPU BLAS from Track A so Track B captures ONLY the
-          // surviving visible sub-meshes live.
+          // surviving visible sub-meshes live, and track obj+144 so it persists off-screen!
+          emit_dynamic_tracked(obj_addr, rec, part_type, 0u);
           ++diag_skip_partial;
           continue;
         } else {
@@ -1447,41 +1542,11 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
       }
       ++diag_resolved;
 
-      auto load_mat = [&](uint32_t mat_off, float out_m[16]) noexcept -> bool {
-        float basis_energy = 0.0f;
-        for (uint32_t i = 0; i < 16u; ++i) {
-          out_m[i] = rex::memory::load_and_swap<float>(guest_base + obj_addr + mat_off + i * 4u);
-          if (!std::isfinite(out_m[i]) || std::fabs(out_m[i]) > 1e7f) {
-            return false;
-          }
-          if (i == 0u || i == 5u || i == 10u || i == 1u || i == 2u || i == 4u || i == 6u ||
-              i == 8u || i == 9u) {
-            basis_energy += out_m[i] * out_m[i];
-          }
-        }
-        return basis_energy > 1e-6f;
-      };
-
-      float m[16];
-      if (!load_mat(144u, m) && !load_mat(80u, m)) {
-        continue;
-      }
-
-      // Auto-detect D3DX row-vector (m[3]=m[7]=m[11]=0, m[15]=1 -> translation in m[12..14])
-      // vs column-vector (m[12]=m[13]=m[14]=0 -> translation in m[3],m[7],m[11]).
-      // D3D12_RAYTRACING_INSTANCE_DESC::Transform expects row-major 3x4 with translation in col 3.
+      float m[16]{};
       std::array<float, 12> w3x4{};
-      const float row_vec_err =
-          std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]) + std::fabs(m[15] - 1.0f);
-      const float col_vec_err =
-          std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]) + std::fabs(m[15] - 1.0f);
-      if (row_vec_err <= col_vec_err) {
-        // Transpose upper 4x3 of D3DX row-vector matrix -> 3x4 with translation in column 3.
-        w3x4[0] = m[0];  w3x4[1] = m[4];  w3x4[2] = m[8];   w3x4[3] = m[12];
-        w3x4[4] = m[1];  w3x4[5] = m[5];  w3x4[6] = m[9];   w3x4[7] = m[13];
-        w3x4[8] = m[2];  w3x4[9] = m[6];  w3x4[10] = m[10]; w3x4[11] = m[14];
-      } else {
-        std::memcpy(w3x4.data(), m, 12u * sizeof(float));
+      bool is_row_vec = true;
+      if (!load_obj_world_3x4(obj_addr, w3x4, m, is_row_vec)) {
+        continue;
       }
 
       if (!diag_has_sample &&
@@ -1490,7 +1555,7 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
         diag_ty = w3x4[7];
         diag_tz = w3x4[11];
         std::memcpy(diag_raw_m.data(), m, sizeof(m));
-        diag_was_row_vec = (row_vec_err <= col_vec_err);
+        diag_was_row_vec = is_row_vec;
         diag_has_sample = true;
       }
 
@@ -1542,11 +1607,11 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
     s_last_logged_evict = cur_evict;
     REXSYS_INFO(
         "AcfaMeshCache: Sync reg={} alive={} elig={} skip_sky={} skip_other={}(pt={},fl=0x{:04X}) "
-        "evict(brk2={},hide406={},partial={},rubble={}) resolved={} uploads={} sample_pos=({:.1f},{:.1f},{:.1f}) row_vec={}",
+        "dyn_tracked={} evict(brk2={},hide406={},partial={},rubble={}) resolved={} uploads={} sample_pos=({:.1f},{:.1f},{:.1f}) row_vec={}",
         diag_reg, diag_alive, diag_eligible, diag_skip_sky, diag_skip_other,
         static_cast<uint32_t>(diag_skip_pt), static_cast<uint32_t>(diag_skip_flags),
-        diag_skip_broken2, diag_skip_hide406, diag_skip_partial, diag_rubble, diag_resolved,
-        cur_up, diag_tx, diag_ty, diag_tz, diag_was_row_vec ? 1 : 0);
+        diag_dyn_tracked, diag_skip_broken2, diag_skip_hide406, diag_skip_partial, diag_rubble,
+        diag_resolved, cur_up, diag_tx, diag_ty, diag_tz, diag_was_row_vec ? 1 : 0);
   }
 
   // Wave 1.8: Skip IPC/mutex push into AcfaRtScene when no instance changed or was added/evicted.
