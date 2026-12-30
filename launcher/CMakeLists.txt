@@ -86,6 +86,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/launcher_bg.jpg")
     )
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets/logos")
+    add_custom_command(TARGET acfa_launcher POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/logos"
+            "$<TARGET_FILE_DIR:acfa_launcher>/logos"
+        COMMENT "Copying game tab logos to output directory"
+    )
+endif()
+
 enable_testing()
 add_executable(acfa_launcher_tests
     tests/launcher_tests.cpp

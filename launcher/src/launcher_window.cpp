@@ -29,9 +29,19 @@ namespace {
 constexpr wchar_t kWindowClassName[] = L"AcfaPcPortLauncherWindow";
 constexpr wchar_t kWindowTitle[] = L"AC: For Answer PC Remaster Launcher";
 
-// Sized to cleanly fit all 13 Graphics & Display rows, checkboxes, and Shader Cache card.
+// Top game-selector tab bar (Armored Core 4 / For Answer / V / Verdict Day).
+constexpr int kTabBarH = 58;
+constexpr int kTabStripMarginX = 8;
+constexpr int kTabGap = 4;
+constexpr int kTabTop = 4;
+constexpr int kTabH = kTabBarH - kTabTop;
+constexpr int kTabW = 223;
+constexpr int kPageTop = kTabBarH;
+
+// Sized to cleanly fit the top game tab bar plus all 13 Graphics & Display rows,
+// checkboxes, and Shader Cache card.
 constexpr int kClientLogicalW = 920;
-constexpr int kClientLogicalH = 726;
+constexpr int kClientLogicalH = 726 + kPageTop;
 
 constexpr UINT kMsgExtractProgress = WM_APP + 1;
 constexpr UINT kMsgExtractComplete = WM_APP + 2;
@@ -48,6 +58,10 @@ constexpr UINT_PTR kLowLatencyListSubclassId = 2;
 
 // Control IDs (strictly unique across all controls)
 enum ControlId : WORD {
+  kIdTabAc4 = 901,
+  kIdTabAcfa = 902,
+  kIdTabAcv = 903,
+  kIdTabAcvd = 904,
   kIdEditGamePath = 1001,
   kIdBtnBrowseIso = 1002,
   kIdBtnBrowseFolder = 1003,
@@ -113,19 +127,73 @@ constexpr COLORREF kColorStatusWarn = RGB(0xE5, 0xA9, 0x3B);
 constexpr COLORREF kColorStatusInvalid = RGB(0xE0, 0x52, 0x52);
 constexpr COLORREF kColorUpdateAlert = RGB(0xFF, 0x4D, 0x4D);
 
-// Logical layout constants
+struct GameTabMeta {
+  GameTab tab;
+  WORD control_id;
+  const wchar_t* display_name;
+  const wchar_t* fallback_label;
+  const wchar_t* logo_filename;
+  const wchar_t* window_title;
+  const wchar_t* tooltip_enabled;
+  const wchar_t* tooltip_disabled;
+};
+
+constexpr GameTabMeta kGameTabs[4] = {
+    {
+        GameTab::kAc4,
+        kIdTabAc4,
+        L"Armored Core 4",
+        L"ARMORED CORE 4",
+        L"ac4_logo.png",
+        L"Armored Core 4 PC Remaster Launcher",
+        L"Armored Core 4 — PC Remaster Launcher",
+        L"Armored Core 4 — Coming Soon\nFuture recomp launcher page (currently unavailable).",
+    },
+    {
+        GameTab::kAcfa,
+        kIdTabAcfa,
+        L"Armored Core: For Answer",
+        L"ARMORED CORE: FOR ANSWER",
+        L"acfa_logo.png",
+        L"AC: For Answer PC Remaster Launcher",
+        L"Armored Core: For Answer — PC Remaster Launcher",
+        L"Armored Core: For Answer — Unavailable",
+    },
+    {
+        GameTab::kAcv,
+        kIdTabAcv,
+        L"Armored Core V",
+        L"ARMORED CORE V",
+        L"acv_logo.png",
+        L"Armored Core V PC Remaster Launcher",
+        L"Armored Core V — PC Remaster Launcher",
+        L"Armored Core V — Coming Soon\nFuture recomp launcher page (currently unavailable).",
+    },
+    {
+        GameTab::kAcvd,
+        kIdTabAcvd,
+        L"Armored Core: Verdict Day",
+        L"ARMORED CORE: VERDICT DAY",
+        L"acvd_logo.png",
+        L"Armored Core: Verdict Day PC Remaster Launcher",
+        L"Armored Core: Verdict Day — PC Remaster Launcher",
+        L"Armored Core: Verdict Day — Coming Soon\nFuture recomp launcher page (currently unavailable).",
+    },
+};
+
+// Logical layout constants (all game-page coordinates offset by kPageTop)
 constexpr int kBadgeX = 16;
-constexpr int kBadgeY = 12;
+constexpr int kBadgeY = kPageTop + 12;
 constexpr int kBadgeW = 398;
 constexpr int kBadgeH = 36;
 
 constexpr int kCreditsX = 16;
-constexpr int kCreditsY = 56;
+constexpr int kCreditsY = kPageTop + 56;
 constexpr int kCreditsW = 398;
 constexpr int kCreditsH = 135;
 
 constexpr int kFooterPillX = 16;
-constexpr int kFooterPillY = 670;
+constexpr int kFooterPillY = kPageTop + 670;
 constexpr int kFooterPillW = 398;
 constexpr int kFooterPillH = 44;
 
@@ -137,24 +205,24 @@ constexpr int kSavePillY = kFooterPillY;
 constexpr int kSavePillW = kRightColW;
 constexpr int kSavePillH = kFooterPillH;
 
-constexpr int kCard1Y = 12;
+constexpr int kCard1Y = kPageTop + 12;
 constexpr int kCard1H = 136;
 
-constexpr int kCard2Y = 156;
+constexpr int kCard2Y = kPageTop + 156;
 constexpr int kCard2H = 392;
 
-constexpr int kShaderCardY = 556;
+constexpr int kShaderCardY = kPageTop + 556;
 constexpr int kShaderCardH = 46;
 
-constexpr int kActionRowY = 624;
+constexpr int kActionRowY = kPageTop + 624;
 constexpr int kActionRowH = 38;
 
 constexpr int kUpdateBannerX = 420;
-constexpr int kUpdateBannerY = 606;
+constexpr int kUpdateBannerY = kPageTop + 606;
 constexpr int kUpdateBannerW = 130;
 constexpr int kUpdateBannerH = 16;
 
-constexpr int kGraphicsRowY0 = 184;
+constexpr int kGraphicsRowY0 = kPageTop + 184;
 constexpr int kGraphicsRowStep = 25;
 
 std::wstring Utf8ToWide(const std::string& utf8) {
@@ -220,6 +288,25 @@ void BuildRoundedRectPath(Gdiplus::GraphicsPath& path,
   path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
   path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
   path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+  path.CloseFigure();
+}
+
+void BuildTopRoundedRectPath(Gdiplus::GraphicsPath& path,
+                             Gdiplus::REAL x,
+                             Gdiplus::REAL y,
+                             Gdiplus::REAL w,
+                             Gdiplus::REAL h,
+                             Gdiplus::REAL r) {
+  const Gdiplus::REAL d = (std::min)(r * 2.0f, (std::min)(w, h));
+  if (d <= 0.0f) {
+    path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+    return;
+  }
+  path.AddArc(x, y, d, d, 180.0f, 90.0f);
+  path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+  path.AddLine(x + w, y + d * 0.5f, x + w, y + h);
+  path.AddLine(x + w, y + h, x, y + h);
+  path.AddLine(x, y + h, x, y + d * 0.5f);
   path.CloseFigure();
 }
 
@@ -564,9 +651,54 @@ void LauncherWindow::CreateFonts() {
   font_play_ = make_font(11, FW_BOLD, L"Segoe UI Semibold");
 }
 
+void LauncherWindow::LoadTabLogos() {
+  for (size_t i = 0; i < kGameTabCount; ++i) {
+    delete tab_logos_[i];
+    tab_logos_[i] = nullptr;
+
+    std::vector<std::filesystem::path> candidates;
+    if (!paths_.launcher_dir.empty()) {
+      candidates.push_back(paths_.launcher_dir / L"logos" / kGameTabs[i].logo_filename);
+    }
+    if (!paths_.repo_root.empty()) {
+      candidates.push_back(paths_.repo_root / L"launcher" / L"assets" / L"logos" /
+                           kGameTabs[i].logo_filename);
+    }
+
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+      if (std::filesystem::is_regular_file(candidate, ec)) {
+        auto img =
+            std::unique_ptr<Gdiplus::Bitmap>(Gdiplus::Bitmap::FromFile(candidate.c_str(), FALSE));
+        if (img && img->GetLastStatus() == Gdiplus::Ok && img->GetWidth() > 0 &&
+            img->GetHeight() > 0) {
+          tab_logos_[i] = img.release();
+          break;
+        }
+      }
+      ec.clear();
+    }
+  }
+}
+
 void LauncherWindow::CreateCompositedBackground() {
+  if (composited_bg_dc_) {
+    if (composited_bg_old_bmp_) {
+      SelectObject(composited_bg_dc_, composited_bg_old_bmp_);
+      composited_bg_old_bmp_ = nullptr;
+    }
+    DeleteDC(composited_bg_dc_);
+    composited_bg_dc_ = nullptr;
+  }
+  if (composited_bg_bmp_) {
+    DeleteObject(composited_bg_bmp_);
+    composited_bg_bmp_ = nullptr;
+  }
+
   const int w = Scale(kClientLogicalW);
   const int h = Scale(kClientLogicalH);
+  const int page_top = Scale(kPageTop);
+  const int page_h = h - page_top;
 
   HDC screen_dc = GetDC(hwnd_);
   composited_bg_dc_ = CreateCompatibleDC(screen_dc);
@@ -579,6 +711,21 @@ void LauncherWindow::CreateCompositedBackground() {
   g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
   g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
   g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+
+  // --- Top Game-Selector Tab Bar Strip ---
+  {
+    Gdiplus::LinearGradientBrush tab_strip_bg(
+        Gdiplus::Point(0, 0), Gdiplus::Point(0, page_top),
+        Gdiplus::Color(255, 11, 14, 19), Gdiplus::Color(255, 15, 19, 26));
+    g.FillRectangle(&tab_strip_bg, 0, 0, w, page_top);
+
+    Gdiplus::Pen strip_div(Gdiplus::Color(185, 62, 74, 92), 1.0f);
+    g.DrawLine(&strip_div, 0.0f, static_cast<Gdiplus::REAL>(page_top - 1),
+               static_cast<Gdiplus::REAL>(w), static_cast<Gdiplus::REAL>(page_top - 1));
+  }
+
+  // Clip wallpaper & page artwork strictly below the top tab bar.
+  g.SetClip(Gdiplus::Rect(0, page_top, w, page_h));
 
   // Locate launcher_bg.jpg next to the executable, falling back to repo assets.
   std::vector<std::filesystem::path> candidates;
@@ -603,9 +750,9 @@ void LauncherWindow::CreateCompositedBackground() {
   }
 
   if (bg_image) {
-    // Aspect-preserving centered cover fit.
+    // Aspect-preserving centered cover fit inside the game page canvas.
     const double dst_w = static_cast<double>(w);
-    const double dst_h = static_cast<double>(h);
+    const double dst_h = static_cast<double>(page_h);
     const double img_w = static_cast<double>(bg_image->GetWidth());
     const double img_h = static_cast<double>(bg_image->GetHeight());
     const double scale = std::max(dst_w / img_w, dst_h / img_h);
@@ -614,23 +761,24 @@ void LauncherWindow::CreateCompositedBackground() {
     const double src_x = (img_w - src_w) * 0.5;
     const double src_y = (img_h - src_h) * 0.5;
 
-    g.DrawImage(bg_image.get(), Gdiplus::RectF(0.0f, 0.0f, static_cast<Gdiplus::REAL>(w),
-                                               static_cast<Gdiplus::REAL>(h)),
+    g.DrawImage(bg_image.get(),
+                Gdiplus::RectF(0.0f, static_cast<Gdiplus::REAL>(page_top),
+                               static_cast<Gdiplus::REAL>(w), static_cast<Gdiplus::REAL>(page_h)),
                 static_cast<Gdiplus::REAL>(src_x), static_cast<Gdiplus::REAL>(src_y),
                 static_cast<Gdiplus::REAL>(src_w), static_cast<Gdiplus::REAL>(src_h),
                 Gdiplus::UnitPixel);
   } else {
     // Crisp dark tactical HUD procedural backdrop when no custom launcher_bg.jpg is present.
     Gdiplus::LinearGradientBrush base_grad(
-        Gdiplus::Point(0, 0), Gdiplus::Point(w, h),
+        Gdiplus::Point(0, page_top), Gdiplus::Point(w, h),
         Gdiplus::Color(255, 22, 27, 35), Gdiplus::Color(255, 10, 13, 18));
-    g.FillRectangle(&base_grad, 0, 0, w, h);
+    g.FillRectangle(&base_grad, 0, page_top, w, page_h);
 
     // Subtle soft warm amber directional accent glow behind the left telemetry region.
     {
       Gdiplus::GraphicsPath glow_path;
       const Gdiplus::REAL gx = static_cast<Gdiplus::REAL>(Scale(-120));
-      const Gdiplus::REAL gy = static_cast<Gdiplus::REAL>(Scale(160));
+      const Gdiplus::REAL gy = static_cast<Gdiplus::REAL>(Scale(kPageTop + 160));
       const Gdiplus::REAL gw = static_cast<Gdiplus::REAL>(Scale(680));
       const Gdiplus::REAL gh = static_cast<Gdiplus::REAL>(Scale(620));
       glow_path.AddEllipse(gx, gy, gw, gh);
@@ -647,16 +795,16 @@ void LauncherWindow::CreateCompositedBackground() {
       const int step = Scale(32);
       Gdiplus::Pen grid_pen(Gdiplus::Color(16, 130, 152, 184), 1.0f);
       for (int x = step; x < w; x += step) {
-        g.DrawLine(&grid_pen, x, 0, x, h);
+        g.DrawLine(&grid_pen, x, page_top, x, h);
       }
-      for (int y = step; y < h; y += step) {
+      for (int y = page_top + step; y < h; y += step) {
         g.DrawLine(&grid_pen, 0, y, w, y);
       }
       Gdiplus::Pen major_pen(Gdiplus::Color(26, 160, 184, 214), 1.0f);
       for (int x = step * 4; x < w; x += step * 4) {
-        g.DrawLine(&major_pen, x, 0, x, h);
+        g.DrawLine(&major_pen, x, page_top, x, h);
       }
-      for (int y = step * 4; y < h; y += step * 4) {
+      for (int y = page_top + step * 4; y < h; y += step * 4) {
         g.DrawLine(&major_pen, 0, y, w, y);
       }
     }
@@ -664,7 +812,7 @@ void LauncherWindow::CreateCompositedBackground() {
     // Tactical HUD framing geometry: concentric telemetry rings & reticle ticks in lower-left open area.
     {
       const Gdiplus::REAL cx = static_cast<Gdiplus::REAL>(Scale(210));
-      const Gdiplus::REAL cy = static_cast<Gdiplus::REAL>(Scale(368));
+      const Gdiplus::REAL cy = static_cast<Gdiplus::REAL>(Scale(kPageTop + 368));
       Gdiplus::Pen ring_outer(Gdiplus::Color(36, 224, 138, 46), 1.25f);
       Gdiplus::Pen ring_mid(Gdiplus::Color(28, 128, 150, 182), 1.0f);
       Gdiplus::Pen ring_inner(Gdiplus::Color(22, 224, 138, 46), 1.0f);
@@ -689,49 +837,47 @@ void LauncherWindow::CreateCompositedBackground() {
       // Diagonal accent lines framing the lower-left HUD zone.
       Gdiplus::Pen diag_pen(Gdiplus::Color(22, 224, 138, 46), 1.0f);
       g.DrawLine(&diag_pen, static_cast<Gdiplus::REAL>(Scale(16)),
-                 static_cast<Gdiplus::REAL>(Scale(492)),
+                 static_cast<Gdiplus::REAL>(Scale(kPageTop + 492)),
                  static_cast<Gdiplus::REAL>(Scale(92)),
-                 static_cast<Gdiplus::REAL>(Scale(416)));
+                 static_cast<Gdiplus::REAL>(Scale(kPageTop + 416)));
       g.DrawLine(&diag_pen, static_cast<Gdiplus::REAL>(Scale(312)),
-                 static_cast<Gdiplus::REAL>(Scale(258)),
+                 static_cast<Gdiplus::REAL>(Scale(kPageTop + 258)),
                  static_cast<Gdiplus::REAL>(Scale(388)),
-                 static_cast<Gdiplus::REAL>(Scale(182)));
+                 static_cast<Gdiplus::REAL>(Scale(kPageTop + 182)));
 
       // Crisp corner brackets in the bottom-right open area.
       Gdiplus::Pen bracket_pen(Gdiplus::Color(42, 224, 138, 46), 1.5f);
       const Gdiplus::REAL bx1 = static_cast<Gdiplus::REAL>(Scale(876));
-      const Gdiplus::REAL by1 = static_cast<Gdiplus::REAL>(Scale(556));
+      const Gdiplus::REAL by1 = static_cast<Gdiplus::REAL>(Scale(kPageTop + 556));
       const Gdiplus::REAL bl = static_cast<Gdiplus::REAL>(Scale(18));
       g.DrawLine(&bracket_pen, bx1, by1, bx1 - bl, by1);
       g.DrawLine(&bracket_pen, bx1, by1, bx1, by1 - bl);
     }
 
-    // Subtle scanline texture band across the top edge for mechanical polish.
+    // Subtle scanline texture band across the top edge of the page for mechanical polish.
     {
       Gdiplus::LinearGradientBrush top_accent(
-          Gdiplus::Point(0, 0), Gdiplus::Point(w, 0),
+          Gdiplus::Point(0, page_top), Gdiplus::Point(w, page_top),
           Gdiplus::Color(110, 224, 138, 46), Gdiplus::Color(0, 224, 138, 46));
-      g.FillRectangle(&top_accent, 0, 0, w, Scale(2));
+      g.FillRectangle(&top_accent, 0, page_top, w, Scale(2));
     }
   }
 
-  // Soft subtle scrim ONLY behind the right control area (y <= 548),
+  if (active_tab_ != GameTab::kAcfa) {
+    g.ResetClip();
+    return;
+  }
+
+  // Soft subtle scrim ONLY behind the right control area (y <= kPageTop + 548),
   // keeping the left visual area and bottom-right corner clean and balanced.
   const Gdiplus::REAL scrim_x = static_cast<Gdiplus::REAL>(Scale(390));
   const Gdiplus::REAL scrim_w = static_cast<Gdiplus::REAL>(w) - scrim_x;
   const Gdiplus::REAL scrim_h = static_cast<Gdiplus::REAL>(Scale(548));
   Gdiplus::LinearGradientBrush right_scrim(
-      Gdiplus::PointF(scrim_x, 0.0f), Gdiplus::PointF(static_cast<Gdiplus::REAL>(w), 0.0f),
+      Gdiplus::PointF(scrim_x, static_cast<Gdiplus::REAL>(page_top)),
+      Gdiplus::PointF(static_cast<Gdiplus::REAL>(w), static_cast<Gdiplus::REAL>(page_top)),
       Gdiplus::Color(0, 8, 11, 16), Gdiplus::Color(92, 8, 11, 16));
-  g.FillRectangle(&right_scrim, scrim_x, 0.0f, scrim_w, scrim_h);
-
-  // Soft vertical fade at the bottom of the right scrim so there is no hard edge.
-  const Gdiplus::REAL fade_top = static_cast<Gdiplus::REAL>(Scale(468));
-  const Gdiplus::REAL fade_h = static_cast<Gdiplus::REAL>(Scale(34));
-  Gdiplus::LinearGradientBrush scrim_fade_clear(
-      Gdiplus::PointF(0.0f, fade_top), Gdiplus::PointF(0.0f, fade_top + fade_h),
-      Gdiplus::Color(0, 8, 11, 16), Gdiplus::Color(0, 8, 11, 16));
-  (void)scrim_fade_clear;
+  g.FillRectangle(&right_scrim, scrim_x, static_cast<Gdiplus::REAL>(page_top), scrim_w, scrim_h);
 
   // --- Top-Left Minimal Header Badge ---
   FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(kBadgeX)),
@@ -791,7 +937,7 @@ void LauncherWindow::CreateCompositedBackground() {
 
   // Edit box frame inside Card 1.
   FillAndStrokeRoundRect(g, static_cast<Gdiplus::REAL>(Scale(442)),
-                         static_cast<Gdiplus::REAL>(Scale(75)),
+                         static_cast<Gdiplus::REAL>(Scale(kCard1Y + 63)),
                          static_cast<Gdiplus::REAL>(Scale(446)),
                          static_cast<Gdiplus::REAL>(Scale(26)),
                          static_cast<Gdiplus::REAL>(Scale(6)),
@@ -820,10 +966,12 @@ void LauncherWindow::CreateCompositedBackground() {
   {
     Gdiplus::Pen div_pen(Gdiplus::Color(135, 62, 74, 92), 1.0f);
     g.DrawLine(&div_pen, static_cast<Gdiplus::REAL>(Scale(442)),
-               static_cast<Gdiplus::REAL>(Scale(514)),
+               static_cast<Gdiplus::REAL>(Scale(kCard2Y + 358)),
                static_cast<Gdiplus::REAL>(Scale(888)),
-               static_cast<Gdiplus::REAL>(Scale(514)));
+               static_cast<Gdiplus::REAL>(Scale(kCard2Y + 358)));
   }
+
+  g.ResetClip();
 
   // Static crisp GDI text painted onto the cached background.
   SetBkMode(composited_bg_dc_, TRANSPARENT);
@@ -846,7 +994,7 @@ void LauncherWindow::CreateCompositedBackground() {
   // Credits card header & rows
   SelectObject(composited_bg_dc_, font_section_);
   SetTextColor(composited_bg_dc_, kColorAccent);
-  RECT cr_hdr = ScaleRect(28, 64, 374, 16);
+  RECT cr_hdr = ScaleRect(28, kCreditsY + 8, 374, 16);
   DrawTextW(composited_bg_dc_, L"CREDITS & FRAMEWORKS", -1, &cr_hdr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -865,7 +1013,7 @@ void LauncherWindow::CreateCompositedBackground() {
   };
   SelectObject(composited_bg_dc_, font_small_);
   for (int i = 0; i < 6; ++i) {
-    RECT row_rc = ScaleRect(28, 84 + (i * 17), 374, 16);
+    RECT row_rc = ScaleRect(28, kCreditsY + 28 + (i * 17), 374, 16);
     RECT measure_rc = row_rc;
     DrawTextW(composited_bg_dc_, kCredits[i].name, -1, &measure_rc,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
@@ -885,12 +1033,12 @@ void LauncherWindow::CreateCompositedBackground() {
   // Card 1 section header
   SelectObject(composited_bg_dc_, font_section_);
   SetTextColor(composited_bg_dc_, kColorAccent);
-  RECT c1_hdr = ScaleRect(442, 20, 240, 16);
+  RECT c1_hdr = ScaleRect(442, kCard1Y + 8, 240, 16);
   DrawTextW(composited_bg_dc_, L"GAME FILES", -1, &c1_hdr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
   // Card 2 section header
-  RECT c2_hdr = ScaleRect(442, 164, 260, 16);
+  RECT c2_hdr = ScaleRect(442, kCard2Y + 8, 260, 16);
   DrawTextW(composited_bg_dc_, L"GRAPHICS & DISPLAY", -1, &c2_hdr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
@@ -920,6 +1068,11 @@ void LauncherWindow::CreateCompositedBackground() {
 }
 
 void LauncherWindow::DestroyResources() {
+  for (auto*& logo : tab_logos_) {
+    delete logo;
+    logo = nullptr;
+  }
+
   if (composited_bg_dc_) {
     if (composited_bg_old_bmp_) {
       SelectObject(composited_bg_dc_, composited_bg_old_bmp_);
@@ -1230,8 +1383,11 @@ void LauncherWindow::OnCreate() {
   footer_config_text_ =
       L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
 
+  LoadTabLogos();
   CreateCompositedBackground();
+  BuildTabBarControls();
   BuildControls();
+  SetActiveTab(GameTab::kAcfa);
   ApplySettingsToControls(settings_);
   RefreshInteractiveControlStates();
   UpdateFooterSummary();
@@ -1256,8 +1412,100 @@ void LauncherWindow::OnDestroy() {
   DestroyResources();
 }
 
+bool LauncherWindow::IsTabEnabled(GameTab tab) const {
+  // Currently only Armored Core: For Answer is active.
+  // AC4, ACV, and AC:VD will be enabled as their recomp launcher pages are implemented.
+  return tab == GameTab::kAcfa;
+}
+
+void LauncherWindow::SetActiveTab(GameTab tab) {
+  if (!IsTabEnabled(tab)) {
+    return;
+  }
+  const bool changed = (active_tab_ != tab);
+  active_tab_ = tab;
+
+  const int acfa_show = (active_tab_ == GameTab::kAcfa) ? SW_SHOW : SW_HIDE;
+  for (HWND ctrl : acfa_page_controls_) {
+    if (ctrl) {
+      ShowWindow(ctrl, acfa_show);
+    }
+  }
+
+  const size_t idx = static_cast<size_t>(active_tab_);
+  if (hwnd_ && idx < kGameTabCount) {
+    SetWindowTextW(hwnd_, kGameTabs[idx].window_title);
+  }
+
+  if (changed) {
+    CreateCompositedBackground();
+  }
+
+  for (HWND btn : tab_buttons_) {
+    if (btn) {
+      InvalidateRect(btn, nullptr, FALSE);
+    }
+  }
+  InvalidateRectLogical(0, kPageTop, kClientLogicalW, kClientLogicalH - kPageTop);
+}
+
+void LauncherWindow::BuildTabBarControls() {
+  tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                                  WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr,
+                                  instance_, nullptr);
+  if (tooltip_hwnd_) {
+    TrySetDarkTheme(tooltip_hwnd_, L"DarkMode_Explorer");
+    SendMessageW(tooltip_hwnd_, TTM_SETMAXTIPWIDTH, 0, Scale(340));
+    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_INITIAL, 250);
+    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 16000);
+    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_RESHOW, 100);
+  }
+
+  for (size_t i = 0; i < kGameTabCount; ++i) {
+    const auto& meta = kGameTabs[i];
+    const int tab_x = kTabStripMarginX + static_cast<int>(i) * (kTabW + kTabGap);
+    const bool enabled = IsTabEnabled(meta.tab);
+    DWORD style = WS_CHILD | WS_VISIBLE | BS_OWNERDRAW;
+    if (enabled) {
+      style |= WS_TABSTOP;
+    } else {
+      style |= WS_DISABLED;
+    }
+
+    HWND btn = CreateWindowExW(0, L"BUTTON", meta.display_name, style, Scale(tab_x),
+                               Scale(kTabTop), Scale(kTabW), Scale(kTabH), hwnd_,
+                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(meta.control_id)),
+                               instance_, nullptr);
+    SetWindowSubclass(btn, &LauncherWindow::ButtonSubclassProc, kButtonSubclassId,
+                      reinterpret_cast<DWORD_PTR>(this));
+    tab_buttons_[i] = btn;
+
+    if (tooltip_hwnd_) {
+      if (enabled) {
+        AddControlTooltip(btn, meta.tooltip_enabled);
+      } else {
+        // Disabled child controls forward mouse messages to parent hwnd_, so a parent rect
+        // tooltip reliably shows the "Coming Soon" hint when hovering greyed-out game tabs.
+        AddRectTooltip(static_cast<UINT_PTR>(1900 + i),
+                       ScaleRect(tab_x, kTabTop, kTabW, kTabH), meta.tooltip_disabled);
+      }
+    }
+  }
+}
+
 void LauncherWindow::BuildControls() {
-  auto make_btn = [this](WORD id, const wchar_t* text, int x, int y, int w, int h) -> HWND {
+  acfa_page_controls_.clear();
+
+  auto register_acfa_ctrl = [this](HWND h) -> HWND {
+    if (h) {
+      acfa_page_controls_.push_back(h);
+    }
+    return h;
+  };
+
+  auto make_btn = [this, &register_acfa_ctrl](WORD id, const wchar_t* text, int x, int y, int w,
+                                              int h) -> HWND {
     HWND btn = CreateWindowExW(0, L"BUTTON", text,
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, Scale(x),
                                Scale(y), Scale(w), Scale(h), hwnd_,
@@ -1265,10 +1513,10 @@ void LauncherWindow::BuildControls() {
                                nullptr);
     SetWindowSubclass(btn, &LauncherWindow::ButtonSubclassProc, kButtonSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
-    return btn;
+    return register_acfa_ctrl(btn);
   };
 
-  auto make_combo = [this](WORD id, int x, int y, int w, int drop_h) -> HWND {
+  auto make_combo = [this, &register_acfa_ctrl](WORD id, int x, int y, int w, int drop_h) -> HWND {
     HWND combo = CreateWindowExW(0, L"COMBOBOX", L"",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
                                  Scale(x), Scale(y), Scale(w), Scale(drop_h), hwnd_,
@@ -1276,10 +1524,11 @@ void LauncherWindow::BuildControls() {
                                  nullptr);
     SendMessageW(combo, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
     TrySetDarkTheme(combo, L"DarkMode_CFD");
-    return combo;
+    return register_acfa_ctrl(combo);
   };
 
-  auto make_check = [this](WORD id, const wchar_t* text, int x, int y, int w, int h) -> HWND {
+  auto make_check = [this, &register_acfa_ctrl](WORD id, const wchar_t* text, int x, int y, int w,
+                                                int h) -> HWND {
     HWND chk = CreateWindowExW(0, L"BUTTON", text,
                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, Scale(x),
                                Scale(y), Scale(w), Scale(h), hwnd_,
@@ -1287,20 +1536,21 @@ void LauncherWindow::BuildControls() {
                                nullptr);
     SetWindowSubclass(chk, &LauncherWindow::ButtonSubclassProc, kButtonSubclassId,
                       reinterpret_cast<DWORD_PTR>(this));
-    return chk;
+    return register_acfa_ctrl(chk);
   };
 
   // --- Card 1: GAME FILES ---
-  edit_game_path_ = CreateWindowExW(
+  edit_game_path_ = register_acfa_ctrl(CreateWindowExW(
       0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, Scale(449),
-      Scale(79), Scale(432), Scale(18), hwnd_,
-      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdEditGamePath)), instance_, nullptr);
+      Scale(kCard1Y + 67), Scale(432), Scale(18), hwnd_,
+      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdEditGamePath)), instance_, nullptr));
   SendMessageW(edit_game_path_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
   TrySetDarkTheme(edit_game_path_, L"DarkMode_CFD");
 
-  btn_browse_iso_ = make_btn(kIdBtnBrowseIso, L"Browse ISO / XISO...", 442, 108, 158, 28);
-  btn_browse_folder_ = make_btn(kIdBtnBrowseFolder, L"Browse Folder...", 608, 108, 134, 28);
-  btn_extract_ = make_btn(kIdBtnExtract, L"Extract ISO...", 750, 108, 138, 28);
+  btn_browse_iso_ = make_btn(kIdBtnBrowseIso, L"Browse ISO / XISO...", 442, kCard1Y + 96, 158, 28);
+  btn_browse_folder_ =
+      make_btn(kIdBtnBrowseFolder, L"Browse Folder...", 608, kCard1Y + 96, 134, 28);
+  btn_extract_ = make_btn(kIdBtnExtract, L"Extract ISO...", 750, kCard1Y + 96, 138, 28);
 
   // --- Card 2: GRAPHICS & DISPLAY ---
   combo_resolution_ = make_combo(kIdComboResolution, 632, kGraphicsRowY0 + (kGraphicsRowStep * 0), 256, 220);
@@ -1368,12 +1618,12 @@ void LauncherWindow::BuildControls() {
   AddComboItem(combo_aniso_, L"8x");
   AddComboItem(combo_aniso_, L"16x");
 
-  combo_low_latency_ = CreateWindowExW(
+  combo_low_latency_ = register_acfa_ctrl(CreateWindowExW(
       0, L"COMBOBOX", L"",
       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
           CBS_HASSTRINGS,
       Scale(632), Scale(kGraphicsRowY0 + (kGraphicsRowStep * 12)), Scale(256), Scale(200), hwnd_,
-      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdComboLowLatency)), instance_, nullptr);
+      reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kIdComboLowLatency)), instance_, nullptr));
   SendMessageW(combo_low_latency_, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
   TrySetDarkTheme(combo_low_latency_, L"DarkMode_CFD");
   if (combo_resolution_) {
@@ -1401,24 +1651,15 @@ void LauncherWindow::BuildControls() {
     }
   }
 
-  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, 509, 190, 18);
+  check_vsync_ = make_check(kIdCheckVsync, L"VSync", 442, kCard2Y + 353, 190, 18);
   check_added_pointlights_ =
-      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 646, 509, 240, 18);
+      make_check(kIdCheckAddedPointlights, L"Added Dynamic Pointlights", 646, kCard2Y + 353, 240, 18);
   check_neural_pbr_ =
-      make_check(kIdCheckNeuralPbr, L"Neural Normal & Spec Maps", 442, 528, 198, 18);
-  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Exp.)", 646, 528, 240, 18);
+      make_check(kIdCheckNeuralPbr, L"Neural Normal & Spec Maps", 442, kCard2Y + 372, 198, 18);
+  check_volfog_ = make_check(kIdCheckVolfog, L"Volumetric Fog (Exp.)", 646, kCard2Y + 372, 240, 18);
 
   // --- Hover Tooltips for all Graphics Options ---
-  tooltip_hwnd_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
-                                  WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr,
-                                  instance_, nullptr);
   if (tooltip_hwnd_) {
-    TrySetDarkTheme(tooltip_hwnd_, L"DarkMode_Explorer");
-    SendMessageW(tooltip_hwnd_, TTM_SETMAXTIPWIDTH, 0, Scale(340));
-    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_INITIAL, 250);
-    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 16000);
-    SendMessageW(tooltip_hwnd_, TTM_SETDELAYTIME, TTDT_RESHOW, 100);
 
     constexpr const wchar_t* kTipResolution =
         L"Renders the game internally before scaling to your display.\n"
@@ -2165,7 +2406,7 @@ void LauncherWindow::SetStatusText(const std::wstring& title,
 }
 
 void LauncherWindow::InvalidateCard1Status() {
-  InvalidateRectLogical(440, 34, 454, 40);
+  InvalidateRectLogical(440, kCard1Y + 22, 454, 40);
 }
 
 void LauncherWindow::InvalidateShaderCard() {
@@ -2239,18 +2480,19 @@ void LauncherWindow::OnPaint() {
 
   SetBkMode(mem_dc, TRANSPARENT);
 
+  if (active_tab_ == GameTab::kAcfa) {
   // --- Dynamic Card 1 Status ---
-  DrawFilledCircle(mem_dc, Scale(447), Scale(46), Scale(5), status_dot_color_);
+  DrawFilledCircle(mem_dc, Scale(447), Scale(kCard1Y + 34), Scale(5), status_dot_color_);
 
   SelectObject(mem_dc, font_body_bold_);
   SetTextColor(mem_dc, kColorText);
-  RECT st_title_rc = ScaleRect(460, 37, 430, 18);
+  RECT st_title_rc = ScaleRect(460, kCard1Y + 25, 430, 18);
   DrawTextW(mem_dc, status_title_.c_str(), -1, &st_title_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
   SelectObject(mem_dc, font_small_);
   SetTextColor(mem_dc, kColorMuted);
-  RECT st_detail_rc = ScaleRect(460, 55, 430, 16);
+  RECT st_detail_rc = ScaleRect(460, kCard1Y + 43, 430, 16);
   DrawTextW(mem_dc, status_detail_.c_str(), -1, &st_detail_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -2371,6 +2613,7 @@ void LauncherWindow::OnPaint() {
     DrawTextW(mem_dc, L"There is a new version!", -1, &alert_rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
   }
+  }  // active_tab_ == GameTab::kAcfa
 
   BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
   SelectObject(mem_dc, old_bmp);
@@ -2379,9 +2622,175 @@ void LauncherWindow::OnPaint() {
   EndPaint(hwnd_, &ps);
 }
 
+void LauncherWindow::DrawTabButton(const DRAWITEMSTRUCT* dis, GameTab tab) {
+  HDC hdc = dis->hDC;
+  RECT rc = dis->rcItem;
+  const int w = rc.right - rc.left;
+  const int h = rc.bottom - rc.top;
+  const size_t idx = static_cast<size_t>(tab);
+  const bool enabled = IsTabEnabled(tab) && ((dis->itemState & ODS_DISABLED) == 0);
+  const bool active = enabled && (active_tab_ == tab);
+  const bool hovered = enabled && (dis->hwndItem == hovered_button_);
+  const bool pressed = enabled && ((dis->itemState & ODS_SELECTED) != 0);
+
+  if (composited_bg_dc_) {
+    RECT parent_rc = rc;
+    MapWindowPoints(dis->hwndItem, hwnd_, reinterpret_cast<POINT*>(&parent_rc), 2);
+    BitBlt(hdc, rc.left, rc.top, w, h, composited_bg_dc_, parent_rc.left, parent_rc.top, SRCCOPY);
+  } else {
+    FillRect(hdc, &rc, bg_brush_);
+  }
+
+  Gdiplus::Graphics g(hdc);
+  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+  g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+  g.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+
+  const Gdiplus::REAL rx = static_cast<Gdiplus::REAL>(rc.left) + 0.5f;
+  const Gdiplus::REAL ry = static_cast<Gdiplus::REAL>(rc.top) + 0.5f;
+  const Gdiplus::REAL rw = static_cast<Gdiplus::REAL>(w) - 1.0f;
+  const Gdiplus::REAL rh = static_cast<Gdiplus::REAL>(h) - 1.0f;
+  const Gdiplus::REAL radius = static_cast<Gdiplus::REAL>(Scale(6));
+
+  Gdiplus::GraphicsPath tab_path;
+  BuildTopRoundedRectPath(tab_path, rx, ry, rw, rh, radius);
+
+  if (active) {
+    Gdiplus::LinearGradientBrush fill_brush(
+        Gdiplus::PointF(0.0f, ry), Gdiplus::PointF(0.0f, ry + rh),
+        Gdiplus::Color(255, 34, 42, 55), Gdiplus::Color(255, 19, 24, 33));
+    fill_brush.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    g.FillPath(&fill_brush, &tab_path);
+
+    // Subtle warm amber glow rising gently from the active bottom accent bar (full-height gradient, no tiling).
+    Gdiplus::LinearGradientBrush sheen(
+        Gdiplus::PointF(0.0f, ry), Gdiplus::PointF(0.0f, ry + rh),
+        Gdiplus::Color(0, 224, 138, 46), Gdiplus::Color(44, 224, 138, 46));
+    sheen.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    const Gdiplus::Color sheen_colors[3] = {
+        Gdiplus::Color(0, 224, 138, 46),
+        Gdiplus::Color(6, 224, 138, 46),
+        Gdiplus::Color(46, 224, 138, 46),
+    };
+    const Gdiplus::REAL sheen_pos[3] = {0.0f, 0.55f, 1.0f};
+    sheen.SetInterpolationColors(sheen_colors, sheen_pos, 3);
+    g.FillPath(&sheen, &tab_path);
+
+    Gdiplus::Pen border_pen(Gdiplus::Color(220, 108, 124, 148), 1.0f);
+    g.DrawPath(&border_pen, &tab_path);
+
+    // Iconic Armored Core amber active indicator bar along the bottom edge.
+    const int bar_h = std::max(2, Scale(3));
+    Gdiplus::SolidBrush accent_brush(ToGdipColor(kColorAccent, 255));
+    g.FillRectangle(&accent_brush, static_cast<Gdiplus::REAL>(rc.left + 1),
+                    static_cast<Gdiplus::REAL>(rc.bottom - bar_h),
+                    static_cast<Gdiplus::REAL>(w - 2), static_cast<Gdiplus::REAL>(bar_h));
+  } else if (enabled) {
+    const Gdiplus::Color fill_col =
+        pressed ? Gdiplus::Color(240, 20, 26, 35)
+                : (hovered ? Gdiplus::Color(235, 25, 32, 43) : Gdiplus::Color(215, 17, 21, 29));
+    Gdiplus::SolidBrush fill_brush(fill_col);
+    g.FillPath(&fill_brush, &tab_path);
+
+    const Gdiplus::Color border_col =
+        hovered ? Gdiplus::Color(180, 92, 108, 132) : Gdiplus::Color(110, 56, 68, 86);
+    Gdiplus::Pen border_pen(border_col, 1.0f);
+    g.DrawPath(&border_pen, &tab_path);
+  } else {
+    // Greyed-out / disabled future recomp tab.
+    Gdiplus::SolidBrush fill_brush(Gdiplus::Color(225, 13, 16, 22));
+    g.FillPath(&fill_brush, &tab_path);
+
+    Gdiplus::Pen border_pen(Gdiplus::Color(80, 50, 58, 72), 1.0f);
+    g.DrawPath(&border_pen, &tab_path);
+  }
+
+  // Draw official game logo centered inside the tab (or crisp text fallback if missing).
+  Gdiplus::Bitmap* logo = (idx < kGameTabCount) ? tab_logos_[idx] : nullptr;
+  const int bottom_reserve = active ? Scale(3) : 0;
+  const int pad_x = Scale(12);
+  const int pad_y = Scale(5);
+  const int avail_w = std::max(1, w - 2 * pad_x);
+  const int avail_h = std::max(1, h - bottom_reserve - 2 * pad_y);
+
+  if (logo && logo->GetWidth() > 0 && logo->GetHeight() > 0) {
+    const double logo_w = static_cast<double>(logo->GetWidth());
+    const double logo_h = static_cast<double>(logo->GetHeight());
+    const double fit_scale = std::min(static_cast<double>(avail_w) / logo_w,
+                                      static_cast<double>(avail_h) / logo_h);
+    const Gdiplus::REAL dst_w = static_cast<Gdiplus::REAL>(logo_w * fit_scale);
+    const Gdiplus::REAL dst_h = static_cast<Gdiplus::REAL>(logo_h * fit_scale);
+    const Gdiplus::REAL dst_x =
+        static_cast<Gdiplus::REAL>(rc.left) + (static_cast<Gdiplus::REAL>(w) - dst_w) * 0.5f;
+    const Gdiplus::REAL dst_y =
+        static_cast<Gdiplus::REAL>(rc.top) +
+        (static_cast<Gdiplus::REAL>(h - bottom_reserve) - dst_h) * 0.5f;
+
+    if (active) {
+      g.DrawImage(logo, Gdiplus::RectF(dst_x, dst_y, dst_w, dst_h));
+    } else if (enabled) {
+      const Gdiplus::REAL alpha = hovered ? 0.96f : 0.80f;
+      Gdiplus::ColorMatrix cm = {{
+          {1.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+          {0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+          {0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+          {0.0f, 0.0f, 0.0f, alpha, 0.0f},
+          {0.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+      }};
+      Gdiplus::ImageAttributes ia;
+      ia.SetColorMatrix(&cm);
+      g.DrawImage(logo, Gdiplus::RectF(dst_x, dst_y, dst_w, dst_h), 0.0f, 0.0f,
+                  static_cast<Gdiplus::REAL>(logo->GetWidth()),
+                  static_cast<Gdiplus::REAL>(logo->GetHeight()), Gdiplus::UnitPixel, &ia);
+    } else {
+      // Desaturated monochrome + dimmed alpha so greyed-out tabs remain crisp & recognizable.
+      Gdiplus::ColorMatrix cm = {{
+          {0.38f, 0.38f, 0.38f, 0.0f, 0.0f},
+          {0.38f, 0.38f, 0.38f, 0.0f, 0.0f},
+          {0.14f, 0.14f, 0.14f, 0.0f, 0.0f},
+          {0.0f, 0.0f, 0.0f, 0.30f, 0.0f},
+          {0.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+      }};
+      Gdiplus::ImageAttributes ia;
+      ia.SetColorMatrix(&cm);
+      g.DrawImage(logo, Gdiplus::RectF(dst_x, dst_y, dst_w, dst_h), 0.0f, 0.0f,
+                  static_cast<Gdiplus::REAL>(logo->GetWidth()),
+                  static_cast<Gdiplus::REAL>(logo->GetHeight()), Gdiplus::UnitPixel, &ia);
+    }
+  } else if (idx < kGameTabCount) {
+    RECT text_rc{rc.left + pad_x, rc.top, rc.right - pad_x, rc.bottom - bottom_reserve};
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, active ? kColorText : (enabled ? kColorMuted : kColorDisabledText));
+    HGDIOBJ old_font = SelectObject(hdc, font_section_);
+    DrawTextW(hdc, kGameTabs[idx].fallback_label, -1, &text_rc,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+  }
+}
+
 void LauncherWindow::OnDrawItem(const DRAWITEMSTRUCT* dis) {
   if (!dis) {
     return;
+  }
+
+  if (dis->CtlType == ODT_BUTTON) {
+    switch (dis->CtlID) {
+      case kIdTabAc4:
+        DrawTabButton(dis, GameTab::kAc4);
+        return;
+      case kIdTabAcfa:
+        DrawTabButton(dis, GameTab::kAcfa);
+        return;
+      case kIdTabAcv:
+        DrawTabButton(dis, GameTab::kAcv);
+        return;
+      case kIdTabAcvd:
+        DrawTabButton(dis, GameTab::kAcvd);
+        return;
+      default:
+        break;
+    }
   }
 
   if (dis->CtlType == ODT_COMBOBOX && dis->CtlID == kIdComboLowLatency) {
@@ -2752,6 +3161,18 @@ void LauncherWindow::OnCommand(WORD control_id, WORD notify_code) {
   }
 
   switch (control_id) {
+    case kIdTabAc4:
+      SetActiveTab(GameTab::kAc4);
+      break;
+    case kIdTabAcfa:
+      SetActiveTab(GameTab::kAcfa);
+      break;
+    case kIdTabAcv:
+      SetActiveTab(GameTab::kAcv);
+      break;
+    case kIdTabAcvd:
+      SetActiveTab(GameTab::kAcvd);
+      break;
     case kIdBtnBrowseIso:
       OnBrowseIso();
       break;

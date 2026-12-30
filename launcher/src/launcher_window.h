@@ -15,8 +15,10 @@
 
 #include <windows.h>
 
+#include <array>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "config_io.h"
 #include "extractor.h"
@@ -26,7 +28,19 @@
 #include "shader_compiler_runner.h"
 #include "updater.h"
 
+namespace Gdiplus {
+class Bitmap;
+}  // namespace Gdiplus
+
 namespace acfa_launcher {
+
+enum class GameTab : int {
+  kAc4 = 0,
+  kAcfa = 1,
+  kAcv = 2,
+  kAcvd = 3,
+  kCount = 4,
+};
 
 class LauncherWindow {
  public:
@@ -73,10 +87,15 @@ class LauncherWindow {
   HBRUSH OnCtlColor(HDC hdc, HWND ctrl, UINT msg);
 
   void CreateFonts();
+  void LoadTabLogos();
   void CreateCompositedBackground();
   void DestroyResources();
   void EnableDarkTitleBar();
+  void BuildTabBarControls();
   void BuildControls();
+  bool IsTabEnabled(GameTab tab) const;
+  void SetActiveTab(GameTab tab);
+  void DrawTabButton(const DRAWITEMSTRUCT* dis, GameTab tab);
   void ApplySettingsToControls(const LauncherSettings& settings);
   LauncherSettings GatherSettingsFromControls() const;
 
@@ -151,7 +170,14 @@ class LauncherWindow {
   HFONT font_button_ = nullptr;
   HFONT font_play_ = nullptr;
 
-  // Controls
+  // Top game-selector tabs & logos
+  static constexpr size_t kGameTabCount = static_cast<size_t>(GameTab::kCount);
+  GameTab active_tab_ = GameTab::kAcfa;
+  std::array<HWND, kGameTabCount> tab_buttons_{};
+  std::array<Gdiplus::Bitmap*, kGameTabCount> tab_logos_{};
+  std::vector<HWND> acfa_page_controls_;
+
+  // Controls (AC: For Answer page)
   HWND edit_game_path_ = nullptr;
   HWND btn_browse_iso_ = nullptr;
   HWND btn_browse_folder_ = nullptr;
