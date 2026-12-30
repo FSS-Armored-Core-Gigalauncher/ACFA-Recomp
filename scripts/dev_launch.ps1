@@ -47,7 +47,12 @@ function Wait-ForWorkbenchIpc {
             Write-Warning "[dev_launch] Game process PID $GamePid exited before IPC pipe came up!"
             return $false
         }
-        $pingOut = & $pythonCmd.Source -c "import ipc_client; r = ipc_client.send_request('$GameTag', {'cmd':'ping'}, timeout_ms=800); print('OK' if r.get('ok') else 'NO')" 2>$null
+        $pingOut = & $pythonCmd.Source -c "import ipc_client
+try:
+    r = ipc_client.send_request('$GameTag', {'cmd':'ping'}, timeout_ms=800)
+    print('OK' if r.get('ok') else 'NO')
+except Exception:
+    print('NO')" 2>$null
         if ($pingOut -match "OK") {
             return $true
         }
