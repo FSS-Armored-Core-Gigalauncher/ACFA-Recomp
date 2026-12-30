@@ -1322,6 +1322,7 @@ void FilterSingleProbe(uint probeIdx, int2 tileCoord, bool hasHistory, bool came
       float hDist = 0.0;
       float hLen = 0.0;
       float hW = 0.0;
+      float validBil = 0.0;
       float reprojPlaneTol = curDyn ? clamp(curLinZ * 0.04, 0.35, 12.0) : planeTol;
 
       [unroll]
@@ -1363,6 +1364,7 @@ void FilterSingleProbe(uint probeIdx, int2 tileCoord, bool hasHistory, bool came
           }
           if (bestPP != kRtgiInvalidProbe && bestPW > 0.02) {
             float bW = ((px == 0) ? (1.0 - fT.x) : fT.x) * ((py == 0) ? (1.0 - fT.y) : fT.y);
+            validBil += bW;
             float w = max(bW, 0.05) * bestPW;
             float4 pR, pG, pB;
             float pSky, pDist, pLen, pAux;
@@ -1407,10 +1409,15 @@ void FilterSingleProbe(uint probeIdx, int2 tileCoord, bool hasHistory, bool came
         float farDamp = 1.0 - smoothstep(60.0, 260.0, curLinZ) * 0.85;
         float lightChange = saturate(max((skyShift - 0.25) * 2.5, (distShift - 0.55) * 1.8)) * farDamp;
 
+        // OIDN 3 per-tap bilinear disocclusion scaling + capped accumulation scale (1 - 1/maxHist):
+        // smoothly accelerates recovery on partial silhouette disocclusions while bounding max EMA horizon.
+        float partialDisocc = saturate(1.0 - validBil);
         float maxHist = curDyn ? 6.0 : 20.0;
-        float nextLen = lerp(min(hLen + 1.0, maxHist), 2.0, lightChange);
+        float nextLen = lerp(min(hLen * lerp(1.0, 0.70, partialDisocc) + 1.0, maxHist), 2.0, lightChange);
         float minAlpha = curDyn ? 0.18 : clamp(1.0 - temporal_blend, 0.05, 0.35);
-        float alpha = saturate(max(max(minAlpha, lightChange * 0.40), 1.0 / max(nextLen, 1.0)));
+        float rawAlpha = saturate(max(max(minAlpha + partialDisocc * 0.18, lightChange * 0.40), 1.0 / max(nextLen, 1.0)));
+        float histWeight = (1.0 - rawAlpha) * (1.0 - 1.0 / maxHist);
+        float alpha = saturate(1.0 - histWeight);
 
         outR = lerp(hR, spR, alpha);
         outG = lerp(hG, spG, alpha);

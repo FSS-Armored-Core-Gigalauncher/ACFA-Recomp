@@ -972,6 +972,7 @@ groupshared uint gs_aeBins[256];
     const float targetEv = clamp(log2(max(rawExp, 1e-4)), min_ev, max_ev);
 
     float curEv = prevState.y;
+    float curExp = clamp(exp2(targetEv), exp2(min_ev), exp2(max_ev));
     const float deltaEv = targetEv - curEv;
     if (doReset || abs(deltaEv) > 5.0) {
       curEv = targetEv;
@@ -979,11 +980,16 @@ groupshared uint gs_aeBins[256];
       // Brightening (targetEv < curEv): fast pupil constriction (speed_up).
       // Darkening   (targetEv > curEv): smooth dark adaptation (speed_down).
       const float rate = (deltaEv < 0.0) ? max(speed_up, 0.05) : max(speed_down, 0.05);
-      const float alpha = 1.0 - exp(-clamp(dt_sec, 0.0005, 0.25) * rate);
-      curEv = lerp(curEv, targetEv, saturate(alpha));
+      const float alpha = saturate(1.0 - exp(-clamp(dt_sec, 0.0005, 0.25) * rate));
+      // OIDN 3 harmonic inverse-exposure smoothing: average linear brightness (1/exp)
+      // so transient bright flashes damp cleanly without exposure pumping.
+      const float prevExp = clamp(prevState.x, exp2(min_ev), exp2(max_ev));
+      const float targetExp = curExp;
+      const float invCurExp = lerp(1.0 / max(prevExp, 1e-4), 1.0 / max(targetExp, 1e-4), alpha);
+      curExp = clamp(1.0 / max(invCurExp, 1e-4), exp2(min_ev), exp2(max_ev));
+      curEv = clamp(log2(curExp), min_ev, max_ev);
     }
 
-    const float curExp = clamp(exp2(curEv), exp2(min_ev), exp2(max_ev));
     g_AeStateUav[uint2(0u, 0u)] = curExp;
     g_AeStateUav[uint2(1u, 0u)] = curEv;
     g_AeStateUav[uint2(2u, 0u)] = targetEv;

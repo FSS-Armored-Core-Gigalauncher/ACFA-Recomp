@@ -1383,26 +1383,43 @@ void SyncSceneInstancesAndSun(const uint8_t* guest_base, uint32_t light_dir_addr
       const bool is_skybox = ((flags & 0x8000u) != 0u);
       const bool is_map_or_obj = (part_type == 0u || part_type == 1u);
       const bool is_dynamic_entity = (part_type == 2u);
+      const bool is_next_or_scripted = (part_type == 255u);
       const bool is_shadow_src = ((flags & 0x0040u) != 0u);
       const bool is_visible_part = ((flags & 0x0010u) != 0u) && ((flags & 0x4000u) == 0u);
       if (is_skybox) {
         ++diag_skip_sky;
         continue;
       }
-      if (is_dynamic_entity && (is_shadow_src || is_visible_part)) {
-        rec.part_type = part_type;
-        rec.flags = flags;
-        uint32_t dyn_slot0 = 0u;
-        const uint32_t model_inst =
-            rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 260u);
-        if (IsGuestHeapReadable(guest_base, model_inst, 412u, 4u)) {
-          const uint32_t cur_state =
-              rex::memory::load_and_swap<uint32_t>(guest_base + model_inst + 288u);
-          if (cur_state < 3u) {
-            ResolveStateSlot0(guest_base, model_inst, cur_state, dyn_slot0);
+      if ((is_dynamic_entity || is_next_or_scripted) && (is_shadow_src || is_visible_part)) {
+        bool allow_emit = is_dynamic_entity;
+        if (is_next_or_scripted) {
+          // Enemy/ally NEXTs (e.g. White Glint) and moving scripted actors use part_type == 0xFF.
+          // Exclude origin-parked (0,0,0) scripted placeholders so static origin meshes never alias.
+          std::array<float, 12> sw{};
+          float sm[16]{};
+          bool srv = true;
+          if (load_obj_world_3x4(obj_addr, sw, sm, srv)) {
+            const float pos_len2 = sw[3] * sw[3] + sw[7] * sw[7] + sw[11] * sw[11];
+            allow_emit = (pos_len2 > 0.25f);
           }
         }
-        emit_dynamic_tracked(obj_addr, rec, part_type, dyn_slot0);
+        if (allow_emit) {
+          rec.part_type = part_type;
+          rec.flags = flags;
+          uint32_t dyn_slot0 = 0u;
+          if (is_dynamic_entity) {
+            const uint32_t model_inst =
+                rex::memory::load_and_swap<uint32_t>(guest_base + obj_addr + 260u);
+            if (IsGuestHeapReadable(guest_base, model_inst, 412u, 4u)) {
+              const uint32_t cur_state =
+                  rex::memory::load_and_swap<uint32_t>(guest_base + model_inst + 288u);
+              if (cur_state < 3u) {
+                ResolveStateSlot0(guest_base, model_inst, cur_state, dyn_slot0);
+              }
+            }
+          }
+          emit_dynamic_tracked(obj_addr, rec, part_type, dyn_slot0);
+        }
         if (diag_skip_other == 0u) {
           diag_skip_pt = part_type;
           diag_skip_flags = flags;

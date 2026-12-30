@@ -863,12 +863,13 @@ float3 ViewDirToWorld(float3 dv) {
   float hitDist = curHit.x;
   float roughness = clamp(curHit.y, 0.02, 1.0);
 
-  // Compute Karis-weighted 3x3 YCoCg moments directly on UNFILTERED g_ReflRaw (water-isolated)!
+  // Compute Karis-weighted 3x3 YCoCg moments + OIDN 3 scale-free depth_slope on UNFILTERED g_ReflRaw!
   float3 m1 = float3(0.0, 0.0, 0.0);
   float3 m2 = float3(0.0, 0.0, 0.0);
   float confMean = 0.0;
   float confM2 = 0.0;
   float wSum = 0.0;
+  float min3x3Z = curZ;
 
   [unroll]
   for (int dy = -1; dy <= 1; ++dy) {
@@ -878,6 +879,9 @@ float3 ViewDirToWorld(float3 dv) {
       int2 sdp = isHalfRes ? ClampPx(sp * 2, depth_size)
                            : ClampPx(int2((float2(sp) + 0.5) * invOut * float2(depth_size)), depth_size);
       float sz = g_LinearZHiz.Load(int3(sdp, 0));
+      if (sz > 0.0 && sz < 64000.0) {
+        min3x3Z = min(min3x3Z, sz);
+      }
       float relZ = abs(sz - curZ) / max(curZ * 0.04, 0.15);
       float w = (dx == 0 && dy == 0) ? 1.0 : exp2(-relZ * relZ * 4.0);
       if ((dx != 0 || dy != 0) && hasGbuf && gbufNw > 0u && gbufNh > 0u) {
@@ -899,6 +903,8 @@ float3 ViewDirToWorld(float3 dv) {
       }
     }
   }
+  // OIDN 3 scale-free depth slope in [0, 1]: grows on grazing slopes & silhouettes regardless of depth scale.
+  float depthSlope = saturate((curZ - min3x3Z) / max(curZ, 1e-4));
   float invW = 1.0 / max(wSum, 1e-4);
   m1 *= invW;
   m2 *= invW;
@@ -978,29 +984,44 @@ float3 ViewDirToWorld(float3 dv) {
     }
 
     if (surfOk) {
-      // 2x2 depth-aware history gather eliminates 60Hz silhouette edge-halo flickering!
+      // OIDN 3 slope-adapted per-tap bilinear disocclusion + catmull_rom_clamp interior warp:
+      // tight (3.2%) on flat surfaces, relaxes automatically on grazing slopes via depthSlope,
+      // and sharpens moving glossy reflections via 5-tap Catmull-Rom clamped to inner 2x2 bounds!
       float2 hPos = uvReproj * float2(output_size) - 0.5;
       int2 baseH = int2(floor(hPos));
       float2 fH = hPos - float2(baseH);
-      float zTol = max(expectedPrevZ * 0.055, 0.22);
+      float slopeRel = clamp(0.032 + depthSlope * 0.65, 0.032, 0.085);
+      float zTol = max(expectedPrevZ * slopeRel, 0.18);
 
       float4 histSum = float4(0.0, 0.0, 0.0, 0.0);
       float histWSum = 0.0;
+      float disoccValid = 0.0;
       float minDepthErr = 1.0;
+      float4 innerMin = float4(1e30, 1e30, 1e30, 1e30);
+      float4 innerMax = float4(0.0, 0.0, 0.0, 0.0);
+      uint innerValidCount = 0u;
       [unroll]
       for (int oy = 0; oy <= 1; ++oy) {
         [unroll]
         for (int ox = 0; ox <= 1; ++ox) {
-          int2 hpx = ClampPx(baseH + int2(ox, oy), output_size);
-          float pz = g_ReflDepthHist_prev.Load(int3(hpx, 0));
+          int2 tapCoord = baseH + int2(ox, oy);
+          bool inImg = (tapCoord.x >= 0 && tapCoord.y >= 0 &&
+                        tapCoord.x < (int)output_size.x && tapCoord.y < (int)output_size.y);
+          if (!inImg) continue;
+          float pz = g_ReflDepthHist_prev.Load(int3(tapCoord, 0));
           if (pz < 64000.0) {
             float derr = abs(pz - expectedPrevZ) / zTol;
             if (derr < 1.0) {
               float bW = ((ox == 0) ? (1.0 - fH.x) : fH.x) *
                          ((oy == 0) ? (1.0 - fH.y) : fH.y);
+              float4 tapH = g_ReflHist_prev.Load(int3(tapCoord, 0));
+              disoccValid += bW;
+              innerMin = min(innerMin, tapH);
+              innerMax = max(innerMax, tapH);
+              innerValidCount += 1u;
               float zW = saturate(1.0 - derr);
               float w = bW * zW;
-              histSum += g_ReflHist_prev.Load(int3(hpx, 0)) * w;
+              histSum += tapH * w;
               histWSum += w;
               minDepthErr = min(minDepthErr, derr);
             }
@@ -1010,20 +1031,48 @@ float3 ViewDirToWorld(float3 dv) {
 
       if (histWSum > 0.05) {
         float4 hist = histSum / histWSum;
+        // OIDN 3 catmull_rom_clamp: on moving glossy interiors where all 4 inner taps match depth,
+        // use 5-tap Jimenez Catmull-Rom strictly clamped to [innerMin, innerMax] (zero ringing!).
+        if (mvPxLen >= 0.08 && roughness < 0.55 && innerValidCount == 4u && disoccValid > 0.95) {
+          float2 samplePos = uvReproj * float2(output_size);
+          float2 tc1 = floor(samplePos - 0.5) + 0.5;
+          float2 f = samplePos - tc1;
+          float2 f2 = f * f;
+          float2 f3 = f2 * f;
+          float2 w0 = f2 - 0.5 * (f3 + f);
+          float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+          float2 w3 = 0.5 * (f3 - f2);
+          float2 w2 = 1.0 - w0 - w1 - w3;
+          float2 w12 = w1 + w2;
+          float2 t0 = (tc1 - 1.0) * invOut;
+          float2 t3 = (tc1 + 2.0) * invOut;
+          float2 t12 = (tc1 + w2 / max(w12, float2(1e-5, 1e-5))) * invOut;
+          float4 cr =
+              g_ReflHist_prev.SampleLevel(sClampLinear, float2(t12.x, t0.y),  0.0) * (w12.x * w0.y) +
+              g_ReflHist_prev.SampleLevel(sClampLinear, float2(t0.x,  t12.y), 0.0) * (w0.x  * w12.y) +
+              g_ReflHist_prev.SampleLevel(sClampLinear, float2(t12.x, t12.y), 0.0) * (w12.x * w12.y) +
+              g_ReflHist_prev.SampleLevel(sClampLinear, float2(t3.x,  t12.y), 0.0) * (w3.x  * w12.y) +
+              g_ReflHist_prev.SampleLevel(sClampLinear, float2(t12.x, t3.y),  0.0) * (w12.x * w3.y);
+          float crW = (w12.x * w0.y) + (w0.x * w12.y) + (w12.x * w12.y) + (w3.x * w12.y) + (w12.x * w3.y);
+          hist = clamp(cr / max(crW, 1e-4), innerMin, innerMax);
+        }
+
         float3 histYcc = RgbToYCoCg(KarisToneMap(SanitizeHdr(hist.rgb)));
+        float partialDisocc = saturate(1.0 - disoccValid);
         float gamma = isWaterPx
             ? lerp(clamp_gamma * 1.15, clamp_gamma * 0.85, saturate(mvPxLen / 4.0))
-            : (clamp_gamma * lerp(1.05, 1.65, roughness));
+            : (clamp_gamma * lerp(1.05, 1.65, roughness) * lerp(1.0, 0.72, partialDisocc));
         float3 clampedYcc = clamp(histYcc, m1 - sigma * gamma, m1 + sigma * gamma);
         float3 clampedRgb = KarisInverse(YCoCgToRgb(clampedYcc));
         float clampedConf = clamp(hist.a, saturate(confMean - confSigma * gamma),
                                   saturate(confMean + confSigma * gamma));
 
         // Motion-adaptive alpha: rock-solid (0.18) when stationary to kill wave/jitter shimmer,
-        // snapping cleanly up to 0.88 during fast pans & Quick Boosts for zero trailing!
+        // snapping cleanly up to 0.88 during fast pans, partial disocclusions & Quick Boosts!
         float screenSpeed = length(uvOut - uvSurf);
         float motionBoost = saturate((mvPxLen - 0.15) / 8.0) * (isWaterPx ? 0.65 : 0.45) +
-                            saturate(screenSpeed * (isWaterPx ? 35.0 : 22.0)) * 0.20;
+                            saturate(screenSpeed * (isWaterPx ? 35.0 : 22.0)) * 0.20 +
+                            partialDisocc * 0.30;
         float baseAlpha = clamp(temporal_alpha, 0.04, 0.45);
         float mirrorAlpha = isWaterPx
             ? max(baseAlpha, 0.18)
