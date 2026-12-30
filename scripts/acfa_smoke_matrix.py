@@ -1,29 +1,34 @@
 r"""
-AC:FA Pre-Handoff Live Mode-Matrix & Flicker Regression Smoke Test.
+AC:FA Pre-Handoff Live Mode-Matrix & Whole-Frame Regression Smoke Test.
 
 Connects to the live FSS GPU Workbench IPC pipe (\\.\pipe\fss_gpu_ipc_acfa),
 cycles core Shadow / AO / Reflection / Upscaler combinations, measures
-static-camera temporal flicker, verifies active GPU passes are non-zero,
-runs a 2-frame per-pass center pixel probe (checking for [NaN/Inf!] / [JUMP!]),
-checks for any new crash bundles in config/crashes/, and ALWAYS restores the
-user's original tunables in a finally block.
+static-camera temporal flicker AND whole-frame invariants (pure-black screen
+detection, 100%-shadowed scene collapse, producer-vs-composite parity, stale
+debug-view detection), verifies active GPU passes are non-zero, runs a 2-frame
+per-pass center pixel probe (checking [NaN/Inf!] / [JUMP!]), checks for new
+crash bundles in config/crashes/, writes a machine-readable verification receipt
+to config/last_verify.json, and ALWAYS restores original tunables.
 
 Usage:
-  python scripts/acfa_smoke_matrix.py [--quick] [--settle-ms 650] [--frames 4]
+  python scripts/acfa_smoke_matrix.py [--quick] [--settle-ms 850] [--frames 4]
                                       [--flicker-warn 1.2] [--flicker-fail 2.5]
-                                      [--capture-views] [--json]
+                                      [--no-views] [--json]
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import math
+import os
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-import os
 WORKBENCH_SERVER = Path(
     os.environ.get(
         "FSS_GPU_WORKBENCH_SERVER",
@@ -39,8 +44,8 @@ import png_codec  # type: ignore
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRASHES_DIR = REPO_ROOT / "config" / "crashes"
+RECEIPT_PATH = REPO_ROOT / "config" / "last_verify.json"
 
-# Each scenario: (name, tunable_overrides, expected_nonzero_passes)
 FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
     (
         "CSM + GTAO + SSR + DLSS",
@@ -198,10 +203,64 @@ FULL_MATRIX: list[tuple[str, dict[str, Any], list[str]]] = [
 QUICK_MATRIX_INDICES = [0, 2, 3, 4]
 
 
+def _git_sha(repo_dir: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        return out.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+
+
 def _list_crashes() -> set[str]:
     if not CRASHES_DIR.exists():
         return set()
     return {p.name for p in CRASHES_DIR.glob("crash_acfa_*.json")}
+
+
+def _compute_frame_stats(frame: tuple[int, int, bytearray]) -> dict[str, float]:
+    w, h, rgb = frame
+    n = w * h
+    if n <= 0:
+        return {"mean_luma": 0.0, "std_luma": 0.0, "p50_luma": 0.0, "p99_luma": 0.0, "pct_pure_black": 100.0, "pct_near_black": 100.0}
+    hist = [0] * 256
+    sum_l = 0.0
+    sum_l2 = 0.0
+    pure_black = 0
+    near_black = 0
+    for i in range(0, n * 3, 3):
+        luma = (77 * rgb[i] + 150 * rgb[i + 1] + 29 * rgb[i + 2]) >> 8
+        hist[luma] += 1
+        sum_l += luma
+        sum_l2 += luma * luma
+        if luma <= 1:
+            pure_black += 1
+        if luma <= 8:
+            near_black += 1
+    mean = sum_l / n
+    var = max(0.0, (sum_l2 / n) - mean * mean)
+    std = math.sqrt(var)
+
+    def _pctile(q: float) -> float:
+        target = int(n * q)
+        acc = 0
+        for b, cnt in enumerate(hist):
+            acc += cnt
+            if acc >= target:
+                return float(b)
+        return 255.0
+
+    return {
+        "mean_luma": round(mean, 2),
+        "std_luma": round(std, 2),
+        "p50_luma": round(_pctile(0.50), 1),
+        "p99_luma": round(_pctile(0.99), 1),
+        "pct_pure_black": round(100.0 * pure_black / n, 2),
+        "pct_near_black": round(100.0 * near_black / n, 2),
+    }
 
 
 def _capture_frames(
@@ -243,15 +302,17 @@ def _set_many(game: str, kv: dict[str, Any]) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="AC:FA Pre-Handoff Live Mode-Matrix Smoke Test")
+    ap = argparse.ArgumentParser(description="AC:FA Pre-Handoff Live Mode-Matrix & Whole-Frame Smoke Test")
     ap.add_argument("--game", default="acfa", help="IPC game tag (default: acfa)")
     ap.add_argument("--quick", action="store_true", help="Run 4 core scenarios instead of full matrix")
     ap.add_argument("--settle-ms", type=int, default=850, help="Settle wait after switching tunables (ms)")
     ap.add_argument("--frames", type=int, default=4, help="Frames per scenario for flicker measurement")
     ap.add_argument("--flicker-warn", type=float, default=1.2, help="Mean luma diff warning threshold")
     ap.add_argument("--flicker-fail", type=float, default=2.5, help="Mean luma diff fail threshold")
+    ap.add_argument("--black-fail-pct", type=float, default=94.0, help="Fail if >= this %% of pixels are pure black")
     ap.add_argument("--skip-f6-corner", action="store_true", help="Crop to right 68%% of frame to ignore F6 ImGui menu")
-    ap.add_argument("--capture-views", action="store_true", help="Also verify named intermediate target captures")
+    ap.add_argument("--capture-views", action="store_true", default=True, help="Verify named intermediate target views (default: on)")
+    ap.add_argument("--no-views", dest="capture_views", action="store_false", help="Skip intermediate target view checks")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     args = ap.parse_args()
 
@@ -284,6 +345,7 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     view_checks: list[dict[str, Any]] = []
     overall_status = "PASS"
+    csm_mean_luma: float | None = None
 
     try:
         for idx, (name, overrides, expected_passes) in enumerate(scenarios):
@@ -297,6 +359,10 @@ def main() -> int:
                 args.game, tmpdir, f"s{idx}", max(2, args.frames), roi_frac=roi_frac
             )
             flicker = ab_diff.compute_temporal_flicker(frames)
+            fstats = _compute_frame_stats(frames[-1]) if frames else {}
+            if idx == 0 and fstats:
+                csm_mean_luma = float(fstats.get("mean_luma", 0.0))
+
             worst_region = ""
             heatmap_path = ""
             if len(frames) >= 2 and float(flicker.get("mean_luma_diff", 0.0)) >= args.flicker_warn:
@@ -323,6 +389,7 @@ def main() -> int:
             pass_summary = str(probe_res.get("pass_name", ""))
             has_nan = "[NaN/Inf!]" in pass_summary
             has_jump = "[JUMP!]" in pass_summary
+            has_stale = "[STALE!]" in pass_summary
 
             mean_fl = float(flicker.get("mean_luma_diff", 0.0))
             scen_status = "PASS"
@@ -330,9 +397,22 @@ def main() -> int:
             if len(frames) < 2:
                 scen_status = "FAIL"
                 reasons.append("frame_capture_failed")
+            if fstats:
+                if fstats["pct_pure_black"] >= args.black_fail_pct or fstats["p99_luma"] < 4.0:
+                    scen_status = "FAIL"
+                    reasons.append(f"all_black_frame(pure_black={fstats['pct_pure_black']}%,p99={fstats['p99_luma']})")
+                elif fstats["mean_luma"] < 6.0 and fstats["pct_near_black"] >= 88.0:
+                    scen_status = "FAIL"
+                    reasons.append(f"collapsed_dark_scene(mean={fstats['mean_luma']},near_black={fstats['pct_near_black']}%)")
+                elif csm_mean_luma is not None and csm_mean_luma >= 20.0 and fstats["mean_luma"] < csm_mean_luma * 0.35:
+                    scen_status = "FAIL"
+                    reasons.append(f"severe_luminance_drop_vs_csm({fstats['mean_luma']:.1f}_vs_{csm_mean_luma:.1f})")
             if has_nan:
                 scen_status = "FAIL"
                 reasons.append("nan_or_inf_in_pixel_probe")
+            if has_stale:
+                scen_status = "FAIL"
+                reasons.append("stale_buffer_in_pixel_probe")
             if missing_passes:
                 scen_status = "FAIL"
                 reasons.append(f"inactive_passes:{','.join(missing_passes)}")
@@ -357,6 +437,7 @@ def main() -> int:
                     "scenario": name,
                     "status": scen_status,
                     "reasons": reasons,
+                    "frame_stats": fstats,
                     "flicker": flicker,
                     "worst_region": worst_region,
                     "heatmap_path": heatmap_path,
@@ -369,6 +450,10 @@ def main() -> int:
             )
 
         if args.capture_views:
+            dxr_ov = {k: v for k, v in FULL_MATRIX[2][1].items() if k in orig_map}
+            if dxr_ov:
+                _set_many(args.game, dxr_ov)
+                time.sleep(0.35)
             for tgt in ("rt_shadow", "rtao_raw", "refl", "mv"):
                 out_p = tmpdir / f"view_{tgt}.png"
                 cr = ipc_client.send_request(
@@ -376,11 +461,25 @@ def main() -> int:
                     {"cmd": "capture_frame", "target": tgt, "out_path": str(out_p)},
                     timeout_ms=8000,
                 )
+                ok_cap = bool(cr.get("ok")) and out_p.exists()
+                vstats: dict[str, float] = {}
+                vstatus = "PASS" if ok_cap else "WARN"
+                vreason = ""
+                if ok_cap:
+                    vw, vh, vrgb = png_codec.read_image_rgb(out_p)
+                    vstats = _compute_frame_stats(png_codec.downsample_rgb(vw, vh, vrgb, max_dim=320))
+                    if tgt in ("rt_shadow", "rtao_raw") and vstats["pct_pure_black"] >= 99.5:
+                        vstatus = "FAIL"
+                        vreason = "empty_all_black_producer"
+                        overall_status = "FAIL"
                 view_checks.append(
                     {
                         "target": tgt,
-                        "ok": bool(cr.get("ok")) and out_p.exists(),
+                        "ok": ok_cap,
+                        "status": vstatus,
+                        "reason": vreason,
                         "format": cr.get("format", ""),
+                        "stats": vstats,
                         "path": str(out_p),
                     }
                 )
@@ -395,26 +494,45 @@ def main() -> int:
     if new_crashes:
         overall_status = "FAIL"
 
+    exe_path = REPO_ROOT / "out" / "build" / "win-amd64" / "RelWithDebInfo" / "acfa.exe"
+    exe_mtime = (
+        datetime.datetime.fromtimestamp(exe_path.stat().st_mtime, tz=datetime.timezone.utc).isoformat()
+        if exe_path.exists()
+        else ""
+    )
+
     report = {
         "ok": overall_status != "FAIL",
+        "game": args.game,
         "overall_status": overall_status,
+        "verified_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "exe_mtime_utc": exe_mtime,
+        "git_sha": _git_sha(REPO_ROOT),
+        "sdk_git_sha": _git_sha(REPO_ROOT / "thirdparty" / "rexglue-sdk"),
         "new_crashes": new_crashes,
         "temp_dir": str(tmpdir),
         "scenarios": results,
         "view_checks": view_checks,
     }
 
+    try:
+        RECEIPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        RECEIPT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"=== AC:FA Pre-Handoff Mode Matrix: {overall_status} ===")
+        print(f"=== AC:FA Pre-Handoff Mode Matrix: {overall_status} (receipt: {RECEIPT_PATH}) ===")
         for r in results:
             fl = r["flicker"]
+            fs = r.get("frame_stats", {})
             reason_str = f" ({'; '.join(r['reasons'])})" if r["reasons"] else ""
             print(
                 f"  [{r['status']:4s}] {r['scenario']:<42s} | "
-                f"flicker={fl.get('mean_luma_diff', 0.0):.3f} (p99={fl.get('p99_luma_diff', 0.0):.1f}, "
-                f">4={fl.get('pct_pixels_gt4', 0.0):.2f}%) | "
+                f"luma={fs.get('mean_luma', 0.0):5.1f} blk={fs.get('pct_pure_black', 0.0):4.1f}% | "
+                f"flicker={fl.get('mean_luma_diff', 0.0):.3f} | "
                 f"GPU={r['total_gpu_ms']:.2f}ms{reason_str}"
             )
             if r["reasons"]:
@@ -425,7 +543,13 @@ def main() -> int:
         if view_checks:
             print("  Named target views:")
             for vc in view_checks:
-                print(f"    - {vc['target']}: ok={vc['ok']} ({vc['format']})")
+                vs = vc.get("stats", {})
+                rtxt = f" [{vc['reason']}]" if vc.get("reason") else ""
+                print(
+                    f"    - [{vc['status']:4s}] {vc['target']:<10s}: ok={vc['ok']} "
+                    f"mean={vs.get('mean_luma', 0.0):5.1f} std={vs.get('std_luma', 0.0):4.1f} "
+                    f"blk={vs.get('pct_pure_black', 0.0):5.1f}%{rtxt}"
+                )
         if new_crashes:
             print(f"  NEW CRASHES DETECTED: {new_crashes}")
 
