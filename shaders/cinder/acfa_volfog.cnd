@@ -132,8 +132,8 @@ pass VolFogInject : compute(8, 8, 1) {
     cbuf(AcfaVolFogRaymarchConstants);
     reads(g_LinearZ, g_ShadowAtlas, g_SceneColor, g_FplusLights);
     writes(g_RawOut, g_HalfDepth[curr]);
-    samplers(sClampPoint @s1);
-    cmp_samplers(sShadowCmp @s0);
+    samplers(sClampPoint @s1 point clamp);
+    cmp_samplers(sShadowCmp @s0 linear clamp ge);
     dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_volfog_inject_cs");
     bytecode_sym("kAcfaVolFogInjectCS");
@@ -672,7 +672,7 @@ pass VolFogIntegrate : compute(8, 8, 1) {
     cbuf(AcfaVolFogDenoiseConstants);
     reads(g_RawOut, g_HalfDepth[curr], g_Hist[prev], g_HalfDepth[prev]);
     writes(g_Hist[curr]);
-    samplers(sClampLinear, sClampPoint);
+    samplers(sClampLinear @s0 linear clamp, sClampPoint @s1 point clamp);
     dispatch(ceil_div(Viewport.x, 16), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_volfog_integrate_cs");
     bytecode_sym("kAcfaVolFogIntegrateCS");

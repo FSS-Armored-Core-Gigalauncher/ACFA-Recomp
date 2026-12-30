@@ -123,8 +123,8 @@ pass FroxelInject : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
     reads(g_Inject[prev], g_ShadowAtlas, g_FplusLights, g_SunSweepTex);
     writes(g_Inject[curr]);
-    samplers(sLinearClamp);
-    cmp_samplers(sShadowCmp);
+    samplers(sLinearClamp @s0 linear clamp);
+    cmp_samplers(sShadowCmp @s1 linear clamp ge);
     dispatch(20, 12, 64);
     ipc_slot("acfa_froxel_inject_cs");
     bytecode_sym("kAcfaFroxelInjectCS");
@@ -481,7 +481,7 @@ pass FroxelSample : compute(8, 8, 1) {
     cbuf(AcfaFroxelSampleConstants);
     reads(g_Integrated, g_LinearZ);
     writes(g_VolFogOut, g_HalfDepthOut);
-    samplers(sLinearClamp);
+    samplers(sLinearClamp @s0 linear clamp);
     dispatch(ceil_div(HalfViewport.x, 8), ceil_div(HalfViewport.y, 8), 1);
     ipc_slot("acfa_froxel_sample_cs");
     bytecode_sym("kAcfaFroxelSampleCS");
@@ -528,7 +528,7 @@ pass FroxelSunSweep : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
     reads(g_ShadowAtlas, g_HashBuf);
     writes(g_SunSweepTex);
-    cmp_samplers(sShadowCmp);
+    cmp_samplers(sShadowCmp @s0 linear clamp ge);
     dispatch(8, 8, 1);
     ipc_slot("acfa_froxel_sun_sweep_cs");
     bytecode_sym("kAcfaFroxelSunSweepCS");

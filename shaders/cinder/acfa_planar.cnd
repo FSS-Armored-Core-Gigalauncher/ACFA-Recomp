@@ -57,27 +57,35 @@ cbuffer AcfaPlanarResolveConstants layout(cbuffer16) {
     plane_vp_virt3       : f32x4x4;
 }
 
+cbuffer AcfaMatReflTable layout(cbuffer16) {
+    g_MatRefl : f32x4[333];
+}
+
 resources {
     import g_LinearZHiz : Tex2D<R32F, Depth<LinearZ>> state(SRV, restore: SRV);
     import g_GbufNormal : Tex2D<RGBA16F, Normal<World>> state(SRV, restore: SRV);
     import g_GbufMat    : Tex2D<RGBA8, Generic> state(SRV, restore: SRV);
+    import g_Planar0    : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_Planar1    : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_Planar2    : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_Planar3    : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_EnvOct     : Tex2D<RGBA16F> state(SRV, restore: SRV);
+    import g_ReflOut    : Tex2D<RGBA16F> state(UAV, restore: SRV, allow_uav);
+
+    frame_local g_PlaneOut : RawBuffer<R32_TYPELESS>;
 }
 
 pass PlanarDiscover : compute(16, 16, 1) {
     cbuf(AcfaPlanarDiscoverConstants);
+    cbuf(AcfaMatReflTable @b1);
     reads(g_LinearZHiz @t0, g_GbufNormal @t1, g_GbufMat @t2);
+    writes(g_PlaneOut @u0);
     dispatch(1, 1, 1);
     ipc_slot("acfa_planar_discover_cs");
     bytecode_sym("kAcfaPlanarDiscoverCS");
     bytecode_file("acfa_planar_discover_cs.h");
 
     preamble_hlsl {
-RWByteAddressBuffer g_PlaneOut : register(u0);
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
-
 groupshared float4 gs_PlaneNd[256];
 groupshared float4 gs_PlanePos[256];
 groupshared uint   gs_PlaneMeta[256]; // low16=sampleCount, high16=resTier (4=Half, 5=Quarter)
@@ -347,25 +355,16 @@ float3 EstimateFlatNormalPd(int2 dpx, float2 uv, float zC, float3 pC, float3 fal
 
 pass PlanarResolve : compute(8, 8, 1) {
     cbuf(AcfaPlanarResolveConstants);
-    reads(g_LinearZHiz @t0, g_GbufNormal @t1, g_GbufMat @t2);
+    cbuf(AcfaMatReflTable @b1);
+    reads(g_LinearZHiz @t0, g_GbufNormal @t1, g_GbufMat @t2, g_Planar0 @t3, g_Planar1 @t4, g_Planar2 @t5, g_Planar3 @t6, g_EnvOct @t7);
+    writes(g_ReflOut @u0);
+    samplers(sClampLinear @s0 linear clamp);
     dispatch(160, 90, 1);
     ipc_slot("acfa_planar_resolve_cs");
     bytecode_sym("kAcfaPlanarResolveCS");
     bytecode_file("acfa_planar_resolve_cs.h");
 
     preamble_hlsl {
-RWTexture2D<float4> g_ReflOut : register(u0);
-Texture2D<float4> g_Planar0 : register(t3);
-Texture2D<float4> g_Planar1 : register(t4);
-Texture2D<float4> g_Planar2 : register(t5);
-Texture2D<float4> g_Planar3 : register(t6);
-Texture2D<float4> g_EnvOct  : register(t7);
-SamplerState sClampLinear : register(s0);
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
-
 int2 ClampPxPr(int2 p, uint2 sz) {
   return clamp(p, int2(0, 0), int2(int(max(1u, sz.x)) - 1, int(max(1u, sz.y)) - 1));
 }
