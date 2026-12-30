@@ -1,0 +1,48 @@
+# Armored Core: For Answer — USA / PAL Retail Variant (Title ID 465307DA, Media ID 70EAE4AC)
+
+setjmp_address = 0x82A3F930
+longjmp_address = 0x82A3D190
+
+[addresses]
+kGlobalShadowConstBase = 0x82D7F560
+kIdentityMatAddr = 0x82BB85A0
+
+[functions]
+# Hooked engine functions (src/acfa_hooks.cpp)
+0x82717A98 = { name = "AcfaShadowMgrUpdate" }
+0x82716258 = { name = "AcfaShadowCascadeQuery" }
+0x827119A8 = { name = "AcfaShadowFrustumCull" }
+0x821DD890 = { name = "AcfaMainFrustumCull" }
+0x82716FE8 = { name = "AcfaShadowGlobalConstUpload" }
+0x82640718 = { name = "AcfaTilingMgrUpdate" }
+0x82750D08 = { name = "AcfaD3DBeginTiling" }
+0x82710220 = { name = "AcfaCreateRenderTarget" }
+0x8254EDF8 = { name = "AcfaSelectMeshLodIndex" }
+0x8254EF80 = { name = "AcfaSelectMeshLodDrawable" }
+0x822B0AB8 = { name = "AcfaMsbUnpackDrawInfo" }
+0x8229DBB8 = { name = "AcfaSceneObjBindModel" }
+0x8229DC30 = { name = "AcfaSceneObjDestroy" }
+0x8254E9E0 = { name = "AcfaModelInstSetSubmeshVis" }
+0x8229CD10 = { name = "AcfaSceneObjCheckPassVis" }
+0x8254F5D0 = { name = "AcfaModelInstCheckVis" }
+0x825327F8 = { name = "AcfaLoadFlver0Resource" }
+0x825529B0 = { name = "AcfaLoadModelResource" }
+0x82203CD8 = { name = "AcfaRenderShadowPass" }
+0x822033D8 = { name = "AcfaDrawShadowCascades" }
+0x82556868 = { name = "AcfaFindBoneName" }
+0x82551030 = { name = "AcfaBuildRenderBoneTable" }
+0x82630E40 = { name = "AcfaUpdateSunFlarePos" }
+0x82202728 = { name = "AcfaDrawSceneObject" }
+0x822028E8 = { name = "AcfaSubmitSceneCamera" }
+
+# Guest helper functions invoked directly from hooks
+0x821B45D0 = { name = "AcfaGetRenderPassInfo" }
+0x821D0240 = { name = "AcfaGetGuestHeap" }
+0x821D05F8 = { name = "AcfaHeapAlloc" }
+0x821D0600 = { name = "AcfaHeapAllocAligned" }
+0x821D0388 = { name = "AcfaHeapFree" }
+0x8255B3F8 = { name = "AcfaSmd4WrapperCtor" }
+0x8255B540 = { name = "AcfaSmd4WrapperDtor" }
+0x82720EF0 = { name = "AcfaSmd4Parse" }
+0x825389C8 = { name = "AcfaSmd4Finalize" }
+0x825511F0 = { name = "AcfaLodAttachSlotResource" }

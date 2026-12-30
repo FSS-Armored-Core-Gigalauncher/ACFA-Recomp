@@ -27,7 +27,7 @@ if (WIN32 AND ACFA_CINDER_AUTO_COMPILE)
   endif ()
 endif ()
 
-rexglue_project(acfa OUTPUT_DIR generated/default)
+rexglue_project(acfa OUTPUT_DIR generated)
 
 # Host sources. src/main.cpp stays on the executable.
 set(ACFA_HOST_SOURCES src/acfa_hooks.cpp src/acfa_smd4_synth.cpp src/acfa_mesh_cache.cpp src/acfa_mission_presets.cpp)

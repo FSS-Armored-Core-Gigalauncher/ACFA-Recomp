@@ -14,11 +14,11 @@
 #include "acfa_mission_presets.h"
 #include "acfa_save_paths.h"
 #include "acfa_workbench_ipc.h"
-#include "generated/default/acfa_init.h"
+#include "generated/acfa_init.h"
 
 class AcfaApp : public rex::app::TitleApp {
  public:
-  AcfaApp() : TitleApp("acfa", GetRecompiledModule()) {}
+  AcfaApp() : TitleApp("acfa", GetRecompiledModules()) {}
 
  protected:
   [[nodiscard]] rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {

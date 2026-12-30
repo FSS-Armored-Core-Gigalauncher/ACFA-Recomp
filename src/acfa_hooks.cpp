@@ -3,7 +3,8 @@
 #include "acfa_lod_state.h"
 #include "acfa_mesh_cache.h"
 #include "acfa_smd4_synth.h"
-#include "generated/default/acfa_funcs.h"
+#include "acfa_addresses.h"
+#include "acfa_funcs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -84,7 +85,7 @@ SkySunAlignState& GetSkySunAlignState() {
 
 }  // namespace acfa
 
-REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 light_dir)) {
+REX_DETOUR(AcfaShadowMgrUpdate, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 light_dir)) {
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
   constexpr rex::u32 kCascadeSplitsOffset = 0xC530;
   constexpr rex::u32 kFadeOffset = 0xC548;  // 0xC548 = fade_start, 0xC54C = fade_range (meters)
@@ -395,7 +396,7 @@ REX_DETOUR(sub_82717A98, void, (rex::u32 shadow_mgr, rex::u32 camera, rex::u32 l
   }
 }
 
-REX_DETOUR(sub_82716258, rex::u32, (rex::u32 shadow_mgr, rex::u32 cascade_idx)) {
+REX_DETOUR(AcfaShadowCascadeQuery, rex::u32, (rex::u32 shadow_mgr, rex::u32 cascade_idx)) {
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   if (bridge && cascade_idx <= 3u) {
     bridge->shadow_single_cascade_calls.fetch_add(1u, std::memory_order_relaxed);
@@ -407,7 +408,7 @@ REX_DETOUR(sub_82716258, rex::u32, (rex::u32 shadow_mgr, rex::u32 cascade_idx)) 
   return original(shadow_mgr, cascade_idx);
 }
 
-REX_DETOUR(sub_827119A8, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
+REX_DETOUR(AcfaShadowFrustumCull, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   if (bridge && bridge->shadow_disable_caster_cull.load(std::memory_order_relaxed) != 0) {
     return 1u;
@@ -419,7 +420,7 @@ REX_DETOUR(sub_827119A8, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
   return res;
 }
 
-REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
+REX_DETOUR(AcfaShadowGlobalConstUpload, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
   original(shadow_mgr, mode);
 
   if (mode == 0xFFFFFFFFu) {
@@ -433,9 +434,9 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
   }
 
   rex::u8* base = frame->base;
-  // sub_8263EB60() returns 0x82D7F550; sub_82716FE8 adds +16 -> 0x82D7F560.
-  constexpr rex::u32 kGlobalShadowConstBase = 0x82D7F560u;
-  if (!acfa::IsGuestSpanReadable(base, kGlobalShadowConstBase, 400u, 4u)) {
+  // Resolved per variant via [addresses] (USA: 0x82D7F560, JP: 0x82D6E8F0).
+  const rex::u32 shadow_const_base = rex::ppc::AddressOf(kGlobalShadowConstBase);
+  if (!acfa::IsGuestSpanReadable(base, shadow_const_base, 400u, 4u)) {
     return;
   }
 
@@ -446,15 +447,15 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
   float rects[4 * 4];
 
   for (rex::u32 i = 0; i < 64u; ++i) {
-    rows[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 16u + i * 4u);
+    rows[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_const_base + 16u + i * 4u);
     if (!std::isfinite(rows[i])) {
       return;
     }
   }
   for (rex::u32 i = 0; i < 4u; ++i) {
-    c73[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 272u + i * 4u);
-    c74[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 288u + i * 4u);
-    splits[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 320u + i * 4u);
+    c73[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_const_base + 272u + i * 4u);
+    c74[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_const_base + 288u + i * 4u);
+    splits[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_const_base + 320u + i * 4u);
     if (!std::isfinite(c73[i]) || !std::isfinite(c74[i]) || !std::isfinite(splits[i])) {
       return;
     }
@@ -463,7 +464,7 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
     return;
   }
   for (rex::u32 i = 0; i < 16u; ++i) {
-    rects[i] = rex::memory::load_and_swap<rex::f32>(base + kGlobalShadowConstBase + 336u + i * 4u);
+    rects[i] = rex::memory::load_and_swap<rex::f32>(base + shadow_const_base + 336u + i * 4u);
     if (!std::isfinite(rects[i])) {
       return;
     }
@@ -490,7 +491,7 @@ REX_DETOUR(sub_82716FE8, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
 // sub_82640718(tiling_mgr, r4, r5) runs each frame before queueing BeginSceneTiling/EndSceneTiling
 // and before sub_82640798(tiling_mgr) queries *(entry + 48). When *(entry + 48) == 0, AC:FA uses
 // its built-in untiled 1x MSAA scene path (1280x720 = 1440 tiles <= 2048 EDRAM limit).
-REX_DETOUR(sub_82640718, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg2)) {
+REX_DETOUR(AcfaTilingMgrUpdate, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg2)) {
   {
     auto& lod_state = acfa::GetMeshLodState();
     lod_state.main_override_last_frame.store(
@@ -545,7 +546,7 @@ REX_DETOUR(sub_82640718, void, (rex::u32 tiling_mgr, rex::u32 arg1, rex::u32 arg
 }
 
 // Telemetry-only detour on XDK D3DDevice::BeginTiling (sub_82750D08) to verify remaining tiled passes.
-REX_DETOUR(sub_82750D08, void, (PPCContext& ctx)) {
+REX_DETOUR(AcfaD3DBeginTiling, void, (PPCContext& ctx)) {
   if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
     bridge->perf_begin_tiling_calls.fetch_add(1u, std::memory_order_relaxed);
     const rex::u32 num_rects = ctx.r5.u32;
@@ -576,7 +577,7 @@ REX_DETOUR(sub_82750D08, void, (PPCContext& ctx)) {
 // with w=512, h=288. Upgrading guest size -> 640x360 ensures EVERY ocean/water planar reflection
 // runs at exact half internal rendering resolution at every host scale (960x540 @ 1080p,
 // 1280x720 @ 1440p, 1920x1080 @ 4K) while staying well inside the 2048-tile EDRAM budget (720 tiles).
-REX_DETOUR(sub_82710220, void, (PPCContext& ctx)) {
+REX_DETOUR(AcfaCreateRenderTarget, void, (PPCContext& ctx)) {
   const bool is_planar_rt =
       (ctx.r6.u32 == 93u || ctx.r6.u32 == 57u) && ctx.r7.u32 == 2u &&
       ctx.r4.u32 >= 128u && ctx.r4.u32 <= 512u && ctx.r5.u32 >= 72u && ctx.r5.u32 <= 288u;
@@ -640,8 +641,8 @@ bool ResolveHighestDetailDrawable(const rex::u8* base, rex::u32 model_inst, rex:
 // 2. Callers sub_8254F5D0/sub_8254F460 rely on sub_8254EDF8 preserving r4/r6, and sub_8254F148
 //    relies on sub_8254EF80 preserving r4/r7; updating only ctx.r3.u64 preserves all registers.
 // 3. Avoids per-model RunDetour/DetourScope overhead on the hot visibility loop.
-REX_EXTERN(__imp__sub_8254EDF8);
-REX_HOOK_RAW(sub_8254EDF8) {
+REX_EXTERN(__imp__AcfaSelectMeshLodIndex);
+REX_HOOK_RAW(AcfaSelectMeshLodIndex) {
   const rex::u32 slot = ctx.r6.u32;
   auto& lod_state = acfa::GetMeshLodState();
   const bool is_shadow = (slot == 3u);
@@ -650,7 +651,7 @@ REX_HOOK_RAW(sub_8254EDF8) {
       (is_shadow && lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u) ||
       (is_main_or_refl && lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u);
   if (!enabled) {
-    __imp__sub_8254EDF8(ctx, base);
+    __imp__AcfaSelectMeshLodIndex(ctx, base);
     return;
   }
 
@@ -658,7 +659,7 @@ REX_HOOK_RAW(sub_8254EDF8) {
   rex::u32 best_drawable = 0u;
   if (!ResolveHighestDetailDrawable(base, ctx.r3.u32, 4u, slot, lod_state, best_lod,
                                     best_drawable)) {
-    __imp__sub_8254EDF8(ctx, base);
+    __imp__AcfaSelectMeshLodIndex(ctx, base);
     return;
   }
 
@@ -670,8 +671,8 @@ REX_HOOK_RAW(sub_8254EDF8) {
   ctx.r3.u64 = best_lod;
 }
 
-REX_EXTERN(__imp__sub_8254EF80);
-REX_HOOK_RAW(sub_8254EF80) {
+REX_EXTERN(__imp__AcfaSelectMeshLodDrawable);
+REX_HOOK_RAW(AcfaSelectMeshLodDrawable) {
   const rex::u32 slot = ctx.r6.u32;
   auto& lod_state = acfa::GetMeshLodState();
   const bool is_shadow = (slot == 3u);
@@ -680,7 +681,7 @@ REX_HOOK_RAW(sub_8254EF80) {
       (is_shadow && lod_state.disable_shadow_lod.load(std::memory_order_relaxed) != 0u) ||
       (is_main_or_refl && lod_state.disable_mesh_lod.load(std::memory_order_relaxed) != 0u);
   if (!enabled) {
-    __imp__sub_8254EF80(ctx, base);
+    __imp__AcfaSelectMeshLodDrawable(ctx, base);
     return;
   }
 
@@ -688,7 +689,7 @@ REX_HOOK_RAW(sub_8254EF80) {
   rex::u32 best_drawable = 0u;
   if (!ResolveHighestDetailDrawable(base, ctx.r3.u32, ctx.r7.u32, slot, lod_state, best_lod,
                                     best_drawable)) {
-    __imp__sub_8254EF80(ctx, base);
+    __imp__AcfaSelectMeshLodDrawable(ctx, base);
     return;
   }
 
@@ -753,7 +754,7 @@ bool TryReadRetailSmd4TriCount(const rex::u8* base, rex::u32 slot3_res,
 // Bit 5 (0x0020) = IsShadowDest, Bit 6 (0x0040) = IsShadowSrc,
 // Bit 13 (0x2000) = IsReflectiveSurface (water plane itself),
 // Bits 14..15 (0xC000) = backdrop/skybox.
-REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
+REX_DETOUR(AcfaMsbUnpackDrawInfo, void, (rex::u32 draw_info, rex::u32 msb_part)) {
   original(draw_info, msb_part);
 
   rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
@@ -836,14 +837,14 @@ REX_DETOUR(sub_822B0AB8, void, (rex::u32 draw_info, rex::u32 msb_part)) {
 // Real heap scene object registration for Unified Mesh Cache (DXR 1.1 / Phase 2 VSM).
 // sub_8229DBB8(obj, model_inst) binds obj+260 = model_inst at spawn time (for ALL objects,
 // including 10+ km off-screen MapPieces/Objects); sub_8229DC30(obj) destroys it on unload.
-REX_DETOUR(sub_8229DBB8, void, (rex::u32 obj, rex::u32 model_inst)) {
+REX_DETOUR(AcfaSceneObjBindModel, void, (rex::u32 obj, rex::u32 model_inst)) {
   original(obj, model_inst);
   if (obj >= 0x10000u && obj <= 0xFFFFFE00u && model_inst >= 0x10000u) {
     acfa::RegisterSceneObjectByPtr(obj);
   }
 }
 
-REX_DETOUR(sub_8229DC30, void, (rex::u32 obj)) {
+REX_DETOUR(AcfaSceneObjDestroy, void, (rex::u32 obj)) {
   if (obj >= 0x10000u && obj <= 0xFFFFFE00u) {
     acfa::UnregisterSceneObjectForShadows(obj);
   }
@@ -855,7 +856,7 @@ REX_DETOUR(sub_8229DC30, void, (rex::u32 obj)) {
 // sub_8254E328. When bits change on a live scene object during gameplay, notify AcfaMeshCache so
 // partially-broken Objects hand off from the intact static CPU BLAS (Track A) to live GPU draws
 // (Track B) without stale ghost RT shadows or RTAO.
-REX_DETOUR(sub_8254E9E0, rex::u32,
+REX_DETOUR(AcfaModelInstSetSubmeshVis, rex::u32,
            (rex::u32 model_inst, rex::u32 state, rex::u32 arg2, rex::u32 val0, rex::u32 val1)) {
   const rex::u32 changed = original(model_inst, state, arg2, val0, val1);
   if (changed > 0u && model_inst >= 0x10000u && model_inst <= 0xFFFFFE00u) {
@@ -867,8 +868,8 @@ REX_DETOUR(sub_8254E9E0, rex::u32,
 // Live A/B toggle for Gate 1 promoted shadow casters (pass_type == 3) and promoted
 // planar reflection MapPieces (pass_type == 2):
 // When both are enabled (default), tail-calls original with ~1ns overhead.
-REX_EXTERN(__imp__sub_8229CD10);
-REX_HOOK_RAW(sub_8229CD10) {
+REX_EXTERN(__imp__AcfaSceneObjCheckPassVis);
+REX_HOOK_RAW(AcfaSceneObjCheckPassVis) {
   auto& ms = acfa::GetMapShadowState();
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
   const bool allow_promoted_shadows =
@@ -876,13 +877,13 @@ REX_HOOK_RAW(sub_8229CD10) {
   const bool allow_promoted_planar =
       !bridge || (bridge->planar_reflect_all_mappieces.load(std::memory_order_relaxed) != 0u);
   if (allow_promoted_shadows && allow_promoted_planar) {
-    __imp__sub_8229CD10(ctx, base);
+    __imp__AcfaSceneObjCheckPassVis(ctx, base);
     return;
   }
 
   const rex::u32 obj = ctx.r3.u32;
   const rex::u32 render_ctx = ctx.r4.u32;
-  __imp__sub_8229CD10(ctx, base);
+  __imp__AcfaSceneObjCheckPassVis(ctx, base);
   if (ctx.r3.u32 == 0u || !acfa::IsGuestSpanReadable(base, obj, 328u, 4u) ||
       !acfa::IsGuestSpanReadable(base, render_ctx, 4u, 4u)) {
     return;
@@ -905,7 +906,7 @@ REX_HOOK_RAW(sub_8229CD10) {
     return;
   }
 
-  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, sub_821B45D0, render_ctx);
+  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, AcfaGetRenderPassInfo, render_ctx);
   if (acfa::IsGuestSpanReadable(base, pass_info, 16u, 4u)) {
     const rex::u32 pass_type = rex::memory::load_and_swap<rex::u32>(base + pass_info + 12u);
     if ((suppress_shadow && pass_type == 3u) || (suppress_planar && pass_type == 2u)) {
@@ -921,13 +922,13 @@ REX_HOOK_RAW(sub_8229CD10) {
 // sub_8254F1F0/sub_8254F148 ever run. When pass_type == 2 fails solely because slot 1 is NULL,
 // temporarily run AC:FA's own pass_type == 1 path (loc_8254F774) against the mirrored reflection
 // camera frustum in render_ctx+1024 to select slot 0 and cache (+388 drawable, +392 lod, +396 slot=0).
-REX_EXTERN(__imp__sub_8254F5D0);
-REX_HOOK_RAW(sub_8254F5D0) {
+REX_EXTERN(__imp__AcfaModelInstCheckVis);
+REX_HOOK_RAW(AcfaModelInstCheckVis) {
   const rex::u32 model_inst = ctx.r3.u32;
   const rex::u32 render_ctx = ctx.r4.u32;
   const rex::u32 xform = ctx.r5.u32;
 
-  __imp__sub_8254F5D0(ctx, base);
+  __imp__AcfaModelInstCheckVis(ctx, base);
   if (ctx.r3.u32 != 0u || !acfa::IsGuestSpanReadable(base, model_inst, 292u, 4u) ||
       !acfa::IsGuestSpanReadable(base, render_ctx, 4u, 4u)) {
     return;
@@ -938,7 +939,7 @@ REX_HOOK_RAW(sub_8254F5D0) {
     return;
   }
 
-  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, sub_821B45D0, render_ctx);
+  const rex::u32 pass_info = rex::ppc::Call<rex::u32>(ctx, base, AcfaGetRenderPassInfo, render_ctx);
   if (!acfa::IsGuestSpanReadable(base, pass_info, 16u, 4u)) {
     ctx.r3.u64 = 0u;
     return;
@@ -966,7 +967,7 @@ REX_HOOK_RAW(sub_8254F5D0) {
   ctx.r3.u64 = model_inst;
   ctx.r4.u64 = render_ctx;
   ctx.r5.u64 = xform;
-  __imp__sub_8254F5D0(ctx, base);
+  __imp__AcfaModelInstCheckVis(ctx, base);
   rex::memory::store_and_swap<rex::u32>(base + pass_info + 12u, 2u);
 }
 
@@ -993,7 +994,7 @@ bool ShouldSynthesizeGuestSmd4() noexcept {
 }
 }  // namespace
 
-REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u32 arg2)) {
+REX_DETOUR(AcfaLoadFlver0Resource, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u32 arg2)) {
   PendingSynthSmd pending{};
   bool have_pending = false;
   acfa::HostMeshExtractResult host_mesh{};
@@ -1043,7 +1044,7 @@ REX_DETOUR(sub_825327F8, rex::u32, (rex::u32 raw_flv_ptr, rex::u32 arg1, rex::u3
 
 // Gate 2B: Populate missing (or optionally sparse retail) slot 3 SMD4 shadow drawables
 // on every loaded model resource right after sub_825529B0 finishes loading its MLB files.
-REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
+REX_DETOUR(AcfaLoadModelResource, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
   ModelLoadScope scope{};
   const rex::u32 ret = original(model_res, loader_ctx);
 
@@ -1132,56 +1133,56 @@ REX_DETOUR(sub_825529B0, rex::u32, (rex::u32 model_res, rex::u32 loader_ctx)) {
       }
 
       // Allocate 128-byte SMD4 resource wrapper + temporary guest buffer on heap 0.
-      const rex::u32 heap0 = rex::ppc::HostToGuestCall<rex::u32>(&sub_821D0240, 0u);
+      const rex::u32 heap0 = rex::ppc::HostToGuestCall<rex::u32>(&AcfaGetGuestHeap, 0u);
       if (heap0 == 0u) {
         REXSYS_WARN("AcfaMapShadows: heap0 null");
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
       }
       const rex::u32 smd_raw =
-          rex::ppc::HostToGuestCall<rex::u32>(&sub_821D05F8, heap0, 128u, 0u, 0u);
+          rex::ppc::HostToGuestCall<rex::u32>(&AcfaHeapAlloc, heap0, 128u, 0u, 0u);
       if (smd_raw == 0u) {
         REXSYS_WARN("AcfaMapShadows: heap0 OOM allocating 128B smd_obj");
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
       }
-      const rex::u32 smd_obj = rex::ppc::HostToGuestCall<rex::u32>(&sub_8255B3F8, smd_raw);
+      const rex::u32 smd_obj = rex::ppc::HostToGuestCall<rex::u32>(&AcfaSmd4WrapperCtor, smd_raw);
       if (smd_obj == 0u) {
-        rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_raw);
+        rex::ppc::HostToGuestCall<void>(&AcfaHeapFree, smd_raw);
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
       }
 
       const rex::u32 smd_size = static_cast<rex::u32>(synth.smd_bytes.size());
       const rex::u32 smd_buf =
-          rex::ppc::HostToGuestCall<rex::u32>(&sub_821D0600, heap0, smd_size, 16u, 0u, 0u);
+          rex::ppc::HostToGuestCall<rex::u32>(&AcfaHeapAllocAligned, heap0, smd_size, 16u, 0u, 0u);
       if (smd_buf == 0u || !acfa::IsGuestSpanReadable(base, smd_buf, smd_size, 1u)) {
         REXSYS_WARN("AcfaMapShadows: heap0 OOM/invalid smd_buf=0x{:08X} ({}B)", smd_buf, smd_size);
         if (smd_buf != 0u) {
-          rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_buf);
+          rex::ppc::HostToGuestCall<void>(&AcfaHeapFree, smd_buf);
         }
-        rex::ppc::HostToGuestCall<void>(&sub_8255B540, smd_obj, 1u);
+        rex::ppc::HostToGuestCall<void>(&AcfaSmd4WrapperDtor, smd_obj, 1u);
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
       }
 
       std::memcpy(base + smd_buf, synth.smd_bytes.data(), smd_size);
       const rex::u32 parse_ok =
-          rex::ppc::HostToGuestCall<rex::u32>(&sub_82720EF0, smd_obj + 16u, smd_buf, 0u, 0u);
-      rex::ppc::HostToGuestCall<void>(&sub_821D0388, smd_buf);
+          rex::ppc::HostToGuestCall<rex::u32>(&AcfaSmd4Parse, smd_obj + 16u, smd_buf, 0u, 0u);
+      rex::ppc::HostToGuestCall<void>(&AcfaHeapFree, smd_buf);
 
       if ((parse_ok & 0xFFu) == 0u) {
-        REXSYS_WARN("AcfaMapShadows: sub_82720EF0 failed ({}B, {} meshes, {} bones)", smd_size,
+        REXSYS_WARN("AcfaMapShadows: AcfaSmd4Parse failed ({}B, {} meshes, {} bones)", smd_size,
                     synth.mesh_count, synth.bone_count);
-        rex::ppc::HostToGuestCall<void>(&sub_8255B540, smd_obj, 1u);
+        rex::ppc::HostToGuestCall<void>(&AcfaSmd4WrapperDtor, smd_obj, 1u);
         ms.synth_failures.fetch_add(1u, std::memory_order_relaxed);
         continue;
       }
 
-      rex::ppc::HostToGuestCall<void>(&sub_825389C8, smd_obj);
+      rex::ppc::HostToGuestCall<void>(&AcfaSmd4Finalize, smd_obj);
       // sub_825511F0 safely destroys any existing non-shared slot 3 before attaching smd_obj and
       // copying the 8-byte mlb_entry from slot0_res + 4 (44B sub_82532BC8 wrapper).
-      rex::ppc::HostToGuestCall<void>(&sub_825511F0, lod_ptr, 3u, smd_obj, slot0_res + 4u);
+      rex::ppc::HostToGuestCall<void>(&AcfaLodAttachSlotResource, lod_ptr, 3u, smd_obj, slot0_res + 4u);
 
       // Copy slot 0 LOD distance -> slot 3 LOD distance on state 0 (matches sub_825529B0).
       if (state == 0u && lod < 4u) {
@@ -1234,7 +1235,7 @@ namespace {
 thread_local int t_in_guest_shadow_pass_depth = 0;
 }
 
-REX_DETOUR(sub_82203CD8, void, (rex::u32 r3, rex::u32 r4, rex::u32 r5)) {
+REX_DETOUR(AcfaRenderShadowPass, void, (rex::u32 r3, rex::u32 r4, rex::u32 r5)) {
   struct Guard {
     Guard() noexcept { ++t_in_guest_shadow_pass_depth; }
     ~Guard() noexcept { --t_in_guest_shadow_pass_depth; }
@@ -1242,8 +1243,8 @@ REX_DETOUR(sub_82203CD8, void, (rex::u32 r3, rex::u32 r4, rex::u32 r5)) {
   original(r3, r4, r5);
 }
 
-REX_EXTERN(__imp__sub_822033D8);
-REX_HOOK_RAW(sub_822033D8) {
+REX_EXTERN(__imp__AcfaDrawShadowCascades);
+REX_HOOK_RAW(AcfaDrawShadowCascades) {
   if (t_in_guest_shadow_pass_depth > 0) {
     if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
       const bool mode_wants_bypass =
@@ -1257,7 +1258,7 @@ REX_HOOK_RAW(sub_822033D8) {
       bridge->rt_guest_csm_bypassed.store(0u, std::memory_order_relaxed);
     }
   }
-  __imp__sub_822033D8(ctx, base);
+  __imp__AcfaDrawShadowCascades(ctx, base);
 }
 
 // ============================================================================
@@ -1316,7 +1317,7 @@ bool SafeGuestStrEq(const char* a, const char* b) noexcept {
 #endif
 }  // namespace
 
-REX_HOOK_RAW(sub_82556868) {
+REX_HOOK_RAW(AcfaFindBoneName) {
   const rex::u64 begin_iter = ctx.r4.u64;
   const rex::u32 container = static_cast<rex::u32>(begin_iter >> 32);
   rex::u32 cur = static_cast<rex::u32>(begin_iter & 0xFFFFFFFFull);
@@ -1419,7 +1420,7 @@ REX_HOOK_RAW(sub_82556868) {
 // computes `r5 = *(skeleton_syncer + 12) + (idx << 6)` without checking `idx < 0`. Any miss
 // (idx == -1) stores `bone_array - 64` (heap allocator / adjacent object pointers) as a 4x4
 // bone matrix, stretching a building mesh into a multi-kilometer plane across the map.
-REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
+REX_DETOUR(AcfaBuildRenderBoneTable, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
   const rex::u32 table = original(helper, drawable);
   if (table < 0x10000u || table > 0xFFCFFF00u || helper < 0x10000u || helper > 0xFFCFFF00u) {
     return table;
@@ -1431,7 +1432,7 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
   }
   rex::u8* base = frame->base;
 
-  constexpr rex::u32 kIdentityMatAddr = 0x82BB85A0u;
+  const rex::u32 identity_mat_addr = rex::ppc::AddressOf(identity_mat_addr);
   const rex::u32 skel = rex::memory::load_and_swap<rex::u32>(base + helper + 4u);
   const rex::u32 syncer = rex::memory::load_and_swap<rex::u32>(base + helper + 12u);
   const rex::u32 bone_cnt = acfa::IsGuestSpanReadable(base, skel, 8u, 4u)
@@ -1454,7 +1455,7 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
 
   for (rex::u32 i = 0u; i < tbl_cnt; ++i) {
     const rex::u32 ptr = rex::memory::load_and_swap<rex::u32>(base + tbl_ptrs + i * 4u);
-    if (ptr == kIdentityMatAddr) {
+    if (ptr == identity_mat_addr) {
       continue;
     }
     bool in_bounds = false;
@@ -1472,13 +1473,13 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
                     (ptr >= bone_array && ((ptr - bone_array) & 63u) == 0u)));
     }
     if (!in_bounds) {
-      rex::memory::store_and_swap<rex::u32>(base + tbl_ptrs + i * 4u, kIdentityMatAddr);
+      rex::memory::store_and_swap<rex::u32>(base + tbl_ptrs + i * 4u, identity_mat_addr);
       const uint32_t n = s_fix_logs.fetch_add(1u, std::memory_order_relaxed);
       if (n < 16u) {
         REXSYS_WARN(
-            "AcfaBoneGuard: fixed OOB sub_82551030 bone[{}]=0x{:08X} (bone_array=0x{:08X}, "
+            "AcfaBoneGuard: fixed OOB AcfaBuildRenderBoneTable bone[{}]=0x{:08X} (bone_array=0x{:08X}, "
             "bone_cnt={}, tbl_cnt={}) -> identity 0x{:08X}",
-            i, ptr, bone_array, bone_cnt, tbl_cnt, kIdentityMatAddr);
+            i, ptr, bone_array, bone_cnt, tbl_cnt, identity_mat_addr);
       }
     }
   }
@@ -1494,7 +1495,7 @@ REX_DETOUR(sub_82551030, rex::u32, (rex::u32 helper, rex::u32 drawable)) {
 // the directional sun light (c64 from sub_82717A98) and rotate both the lens flare and the
 // flags & 0x8000 skybox dome (drawn via sub_82202728 -> sub_8229D760) around +Y so that the
 // painted skybox sun, lens flare, building shadows, VolFog, and GGX water specular all align.
-REX_DETOUR(sub_82630E40, void, (rex::u32 flare_mgr, rex::u32 camera, rex::u32 flare_inst)) {
+REX_DETOUR(AcfaUpdateSunFlarePos, void, (rex::u32 flare_mgr, rex::u32 camera, rex::u32 flare_inst)) {
   original(flare_mgr, camera, flare_inst);
 
   // Only align the global skybox sun lens flare (r5 == r3 + 32 from sub_826316C0 / sub_826312B8).
@@ -1586,7 +1587,7 @@ REX_DETOUR(sub_82630E40, void, (rex::u32 flare_mgr, rex::u32 camera, rex::u32 fl
   }
 }
 
-REX_DETOUR(sub_82202728, void, (rex::u32 scene_renderer, rex::u32 render_ctx, rex::u32 obj)) {
+REX_DETOUR(AcfaDrawSceneObject, void, (rex::u32 scene_renderer, rex::u32 render_ctx, rex::u32 obj)) {
   auto& sky = acfa::GetSkySunAlignState();
   if (sky.align_skybox_to_sun.load(std::memory_order_relaxed) == 0u ||
       sky.active.load(std::memory_order_relaxed) == 0u || obj < 0x10000u || obj > 0xFFFFFE00u) {

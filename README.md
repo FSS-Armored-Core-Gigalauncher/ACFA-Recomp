@@ -73,7 +73,8 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
 - **OS:** Windows 10 or Windows 11 (64-bit)
 - **GPU:** DirectX 12 capable GPU (recommended) or Vulkan 1.2+ GPU
 - **Runtime:** [Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-- **Game Data:** Your own legally obtained Xbox 360 copy of *Armored Core: For Answer* (`.iso`, `.xiso`, or extracted folder containing `default.xex`)
+- **Game Data:** Your own legally obtained Xbox 360 copy of *Armored Core: For Answer* (`.iso`, `.xiso`, or extracted folder containing `default.xex`).
+  - **Supported Regions:** USA (NTSC-U / PAL matching XEX) is the primary supported release. **Initial support for the Japanese ROM** is now included via multi-variant auto-detection, though there could still be issues that I will need to investigate through your `acfa_*.log` files (found in the `logs/` folder) when reported.
 
 ---
 
@@ -110,7 +111,7 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
    git -C thirdparty/rexglue-sdk checkout v0.15.0
    git -C thirdparty/rexglue-sdk apply "patches/rexglue-sdk-v0.15.0-acfa.patch"
    ```
-3. Place your legally obtained extracted game files (including `default.xex`) into `assets/`.
+3. Place your legally obtained extracted USA game files (including `default.xex`) into `assets/`, and your legally obtained Japanese `default.xex` into `assets/jp/` (both variants are compiled into `acfa.exe`).
 4. Run codegen, configure, and build `acfa.exe` (Release):
    ```powershell
    .\scripts\build.ps1 -Action all -Config Release

@@ -1,0 +1,48 @@
+# Armored Core: For Answer — Japan Retail Variant (Title ID 465307DA, Media ID 4CAD08E0)
+
+setjmp_address = 0x82A2FD80
+longjmp_address = 0x82A2D6E0
+
+[addresses]
+kGlobalShadowConstBase = 0x82D6E8F0
+kIdentityMatAddr = 0x82BA83F0
+
+[functions]
+# Hooked engine functions (src/acfa_hooks.cpp)
+0x8270BCB8 = { name = "AcfaShadowMgrUpdate" }
+0x8270A478 = { name = "AcfaShadowCascadeQuery" }
+0x82705BC8 = { name = "AcfaShadowFrustumCull" }
+0x821DE238 = { name = "AcfaMainFrustumCull" }
+0x8270B208 = { name = "AcfaShadowGlobalConstUpload" }
+0x82638188 = { name = "AcfaTilingMgrUpdate" }
+0x82744CC8 = { name = "AcfaD3DBeginTiling" }
+0x82704440 = { name = "AcfaCreateRenderTarget" }
+0x82546BB8 = { name = "AcfaSelectMeshLodIndex" }
+0x82546D40 = { name = "AcfaSelectMeshLodDrawable" }
+0x822AFF48 = { name = "AcfaMsbUnpackDrawInfo" }
+0x8229D1B0 = { name = "AcfaSceneObjBindModel" }
+0x8229D228 = { name = "AcfaSceneObjDestroy" }
+0x825467A0 = { name = "AcfaModelInstSetSubmeshVis" }
+0x8229C308 = { name = "AcfaSceneObjCheckPassVis" }
+0x82547390 = { name = "AcfaModelInstCheckVis" }
+0x8252A1E8 = { name = "AcfaLoadFlver0Resource" }
+0x8254A770 = { name = "AcfaLoadModelResource" }
+0x822040F0 = { name = "AcfaRenderShadowPass" }
+0x822037F0 = { name = "AcfaDrawShadowCascades" }
+0x8254E648 = { name = "AcfaFindBoneName" }
+0x82548DF0 = { name = "AcfaBuildRenderBoneTable" }
+0x82628730 = { name = "AcfaUpdateSunFlarePos" }
+0x82202B40 = { name = "AcfaDrawSceneObject" }
+0x82202D00 = { name = "AcfaSubmitSceneCamera" }
+
+# Guest helper functions invoked directly from hooks
+0x821B42D8 = { name = "AcfaGetRenderPassInfo" }
+0x821D07C8 = { name = "AcfaGetGuestHeap" }
+0x821D0B80 = { name = "AcfaHeapAlloc" }
+0x821D0B88 = { name = "AcfaHeapAllocAligned" }
+0x821D0910 = { name = "AcfaHeapFree" }
+0x82553A50 = { name = "AcfaSmd4WrapperCtor" }
+0x82553B98 = { name = "AcfaSmd4WrapperDtor" }
+0x827150B0 = { name = "AcfaSmd4Parse" }
+0x82530508 = { name = "AcfaSmd4Finalize" }
+0x82548FB0 = { name = "AcfaLodAttachSlotResource" }
