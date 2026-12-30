@@ -28,6 +28,7 @@ config/acfa_f6_settings.ini
 config/pins/
 config/crashes/
 config/last_verify.json
+config/last_launch.json
 config/cubemaps/*.acfacube
 config/cubemaps/*/*.acfacube
 
