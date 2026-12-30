@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <vector>
 
+#include <rex/gpu/acfa_foundation_bridge.h>
+
 namespace acfa {
 
 struct HostMeshExtractResult {
@@ -11,6 +13,8 @@ struct HostMeshExtractResult {
   uint32_t flags = 0;  // bit0=has_alpha_test, bit1=multibone_rigid
   std::vector<float> positions_xyz;  // 3 floats per vertex (model-local bind-pose space)
   std::vector<uint32_t> indices;     // 3 uint32s per triangle (triangle list)
+  std::vector<rex::gpu::AcfaRtSurfVertex> surf_verts;       // 12 B/vert: oct16x2 N, RGBA8 col, half2 UV
+  std::vector<rex::gpu::AcfaRtSubmeshRange> submesh_ranges; // per-submesh tri ranges + diffuse tex hash
   float aabb_min[3]{};
   float aabb_max[3]{};
 };

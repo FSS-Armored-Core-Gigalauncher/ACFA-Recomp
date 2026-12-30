@@ -1,4 +1,5 @@
 #include "acfa_material_studio.h"
+#include "acfa_cubemaps.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -229,7 +230,7 @@ bool AcfaMaterialStudioManager::LoadFromPathLocked(const std::filesystem::path& 
     } else if (k == "refl_mode") {
       uint32_t rm = 0u;
       if (ParseU32Safe(v, rm)) {
-        cur.entry.refl_mode = static_cast<uint8_t>(rm <= 3u ? rm : 0u);
+        cur.entry.refl_mode = static_cast<uint8_t>(rm <= 5u ? rm : 0u);
       }
     } else if (k == "refl_intensity") {
       ParseFloatSafe(v, cur.entry.refl_intensity);
@@ -251,6 +252,15 @@ bool AcfaMaterialStudioManager::LoadFromPathLocked(const std::filesystem::path& 
       ParseFloatSafe(v, cur.entry.refl_normal_flatten);
     } else if (k == "refl_ssr_thickness") {
       ParseFloatSafe(v, cur.entry.refl_ssr_thickness);
+    } else if (k == "cubemap_name") {
+      cur.cubemap_name = v;
+    } else if (k == "cubemap_mode") {
+      uint32_t cm = 0u;
+      if (ParseU32Safe(v, cm)) {
+        cur.entry.cubemap_mode = static_cast<uint8_t>(cm ? 1u : 0u);
+      }
+    } else if (k == "cubemap_strength") {
+      ParseFloatSafe(v, cur.entry.cubemap_strength);
     }
   }
   flush_cur();
@@ -323,7 +333,13 @@ bool AcfaMaterialStudioManager::SaveToDisk(std::filesystem::path* out_path) {
       out << "refl_albedo_darken=" << e.refl_albedo_darken << "\n";
       out << "refl_tint_override=" << e.refl_tint_override << "\n";
       out << "refl_normal_flatten=" << e.refl_normal_flatten << "\n";
-      out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n\n";
+      out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n";
+      if (!m.cubemap_name.empty()) {
+        out << "cubemap_name=" << m.cubemap_name << "\n";
+        out << "cubemap_mode=" << static_cast<uint32_t>(e.cubemap_mode) << "\n";
+        out << "cubemap_strength=" << e.cubemap_strength << "\n";
+      }
+      out << "\n";
     }
     out.flush();
     if (!out.good()) {
@@ -359,12 +375,21 @@ void AcfaMaterialStudioManager::PublishToBridge(rex::gpu::AcfaFoundationBridge* 
 
 void AcfaMaterialStudioManager::PublishLocked(rex::gpu::AcfaFoundationBridge* bridge) {
   if (!bridge) return;
+  auto& cube_mgr = AcfaCubemapManager::Get();
+  cube_mgr.EnsureLoaded(bridge);
   rex::gpu::AcfaMaterialOverrideSnapshot snap{};
   const size_t n = std::min<size_t>(entries_.size(),
                                     rex::gpu::AcfaMaterialOverrideSnapshot::kMaxMaterials);
   snap.count = static_cast<uint32_t>(n);
   for (size_t i = 0; i < n; ++i) {
-    snap.entries[i] = entries_[i].entry;
+    auto entry_copy = entries_[i].entry;
+    if (!entries_[i].cubemap_name.empty()) {
+      entry_copy.cubemap_slot = cube_mgr.ResolveOrLoadSlot(entries_[i].cubemap_name, bridge);
+    } else {
+      entry_copy.cubemap_slot = 0u;
+    }
+    entries_[i].entry.cubemap_slot = entry_copy.cubemap_slot;
+    snap.entries[i] = entry_copy;
   }
   bridge->PublishMaterialOverrides(snap);
 }

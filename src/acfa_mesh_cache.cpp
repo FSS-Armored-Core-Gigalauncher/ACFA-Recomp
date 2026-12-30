@@ -114,9 +114,16 @@ struct MaterialLayoutInfo {
   MtdClass mtd_class = MtdClass::kOpaque;
   bool is_explicit_terrain_mtd = false;
   bool is_architectural_mat = false;
+  bool is_emissive = false;
   uint8_t biome_hint = 0;  // 0=Earth/Rock, 1=Desert/Sand, 2=Snow, 3=Grass/Hills
   int pos_off = 0;
+  int normal_off = -1;
+  uint32_t normal_type = 0x12u;
+  int color_off = -1;
+  int uv_off = -1;
+  uint32_t uv_type = 0x15u;
   int rigid_bone_byte_off = -1;
+  uint64_t diffuse_tex_hash = 0;
   std::string mat_name;
   std::string mtd_base;
 };
@@ -200,11 +207,97 @@ uint64_t HashTerrainVbPrefix256(const uint8_t* raw_be_vb, uint32_t avail_bytes) 
   return h ? h : 1ull;
 }
 
-inline void DecodeFlverNormalS8x4(const uint8_t* sv, float out_n[3]) noexcept {
-  // FLVER0 raw BE bytes at +12..+15 are [pad, nz, ny, nx] (X360 k8in32 k_8_8_8_8 swaps to LE [nx, ny, nz, pad]).
-  const float nx = static_cast<float>(static_cast<int8_t>(sv[15])) * (1.0f / 127.0f);
-  const float ny = static_cast<float>(static_cast<int8_t>(sv[14])) * (1.0f / 127.0f);
-  const float nz = static_cast<float>(static_cast<int8_t>(sv[13])) * (1.0f / 127.0f);
+uint64_t HashSubmeshVbSig128(const uint8_t* raw_be_vb, uint32_t avail_bytes) noexcept {
+  if (!raw_be_vb || avail_bytes < 12u) {
+    return 0ull;
+  }
+  const uint32_t n = std::min(avail_bytes, 128u);
+  uint64_t h = 14695981039346656037ull;
+  for (uint32_t i = 0u; i < n; ++i) {
+    h ^= static_cast<uint64_t>(raw_be_vb[i]);
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1ull;
+}
+
+uint64_t HashLowerBasename(std::string_view path) noexcept {
+  if (path.empty()) return 0ull;
+  const size_t slash = path.find_last_of("/\\");
+  std::string_view base = (slash == std::string_view::npos) ? path : path.substr(slash + 1u);
+  const size_t dot = base.find_last_of('.');
+  if (dot != std::string_view::npos) {
+    base = base.substr(0u, dot);
+  }
+  if (base.empty()) return 0ull;
+  uint64_t h = 14695981039346656037ull;
+  for (char c : base) {
+    h ^= static_cast<uint64_t>(static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(c))));
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1ull;
+}
+
+inline uint32_t PackOct16x2(float nx, float ny, float nz) noexcept {
+  const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+  if (!std::isfinite(len) || len < 1e-5f) {
+    nx = 0.0f; ny = 1.0f; nz = 0.0f;
+  } else {
+    const float inv = 1.0f / len;
+    nx *= inv; ny *= inv; nz *= inv;
+  }
+  const float inv_l1 = 1.0f / std::max(std::fabs(nx) + std::fabs(ny) + std::fabs(nz), 1e-6f);
+  float ox = nx * inv_l1;
+  float oy = ny * inv_l1;
+  if (nz < 0.0f) {
+    const float ax = (1.0f - std::fabs(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+    const float ay = (1.0f - std::fabs(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+    ox = ax;
+    oy = ay;
+  }
+  const int16_t ix = static_cast<int16_t>(std::lround(std::clamp(ox, -1.0f, 1.0f) * 32767.0f));
+  const int16_t iy = static_cast<int16_t>(std::lround(std::clamp(oy, -1.0f, 1.0f) * 32767.0f));
+  return static_cast<uint32_t>(static_cast<uint16_t>(ix)) |
+         (static_cast<uint32_t>(static_cast<uint16_t>(iy)) << 16u);
+}
+
+inline uint16_t FloatToHalfBits(float v) noexcept {
+  if (!std::isfinite(v)) return 0u;
+  v = std::clamp(v, -65000.0f, 65000.0f);
+  uint32_t x = 0u;
+  std::memcpy(&x, &v, sizeof(x));
+  const uint32_t sign = (x >> 16u) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((x >> 23u) & 0xFFu) - 127 + 15;
+  uint32_t mant = x & 0x007FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10) return static_cast<uint16_t>(sign);
+    mant = (mant | 0x00800000u) >> (1 - exp);
+    return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13u));
+  }
+  if (exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7BFFu);
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) |
+                               ((mant + 0x00001000u) >> 13u));
+}
+
+inline uint32_t PackHalf2(float u, float v) noexcept {
+  return static_cast<uint32_t>(FloatToHalfBits(u)) |
+         (static_cast<uint32_t>(FloatToHalfBits(v)) << 16u);
+}
+
+inline void DecodeFlverNormalAt(const uint8_t* sv, int off, uint32_t ntype,
+                                float out_n[3]) noexcept {
+  // FLVER0 raw BE bytes at off+0..+3 are [bone_slot, nz, ny, nx] (X360 k8in32 k_8_8_8_8).
+  float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+  if (ntype == 0x13u) {
+    nx = (static_cast<float>(sv[off + 3]) - 127.0f) * (1.0f / 127.0f);
+    ny = (static_cast<float>(sv[off + 2]) - 127.0f) * (1.0f / 127.0f);
+    nz = (static_cast<float>(sv[off + 1]) - 127.0f) * (1.0f / 127.0f);
+  } else {
+    nx = static_cast<float>(static_cast<int8_t>(sv[off + 3])) * (1.0f / 127.0f);
+    ny = static_cast<float>(static_cast<int8_t>(sv[off + 2])) * (1.0f / 127.0f);
+    nz = static_cast<float>(static_cast<int8_t>(sv[off + 1])) * (1.0f / 127.0f);
+  }
   const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
   if (len > 1e-4f) {
     const float inv = 1.0f / len;
@@ -216,6 +309,10 @@ inline void DecodeFlverNormalS8x4(const uint8_t* sv, float out_n[3]) noexcept {
     out_n[1] = 1.0f;
     out_n[2] = 0.0f;
   }
+}
+
+inline void DecodeFlverNormalS8x4(const uint8_t* sv, float out_n[3]) noexcept {
+  DecodeFlverNormalAt(sv, 12, 0x12u, out_n);
 }
 
 MaterialLayoutInfo ParseMaterialInfo(const uint8_t* flv, uint32_t data_off, uint32_t mat_off) {
@@ -234,9 +331,62 @@ MaterialLayoutInfo ParseMaterialInfo(const uint8_t* flv, uint32_t data_off, uint
     info.mtd_base = (slash == std::string::npos) ? mtd : mtd.substr(slash + 1);
     info.mtd_class = ClassifyMtd(mtd);
     ClassifyTerrainMtd(mtd, info.is_explicit_terrain_mtd, info.biome_hint);
+    std::string mlow;
+    mlow.reserve(info.mtd_base.size());
+    for (char c : info.mtd_base) {
+      mlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (mlow.find("emissive") != std::string::npos || mlow.find("glow") != std::string::npos ||
+        mlow.find("neon") != std::string::npos || mlow.find("selfillum") != std::string::npos) {
+      info.is_emissive = true;
+    }
   }
   info.is_architectural_mat =
       IsArchitecturalName(info.mat_name) || IsArchitecturalName(info.mtd_base);
+
+  // Parse FLVER0 Material Texture Table at mat+0x08 (16B header: u8 tex_cnt, then 16B entries).
+  const uint32_t tex_hdr_off = ReadBE32(flv + mat_off + 0x08u);
+  if (tex_hdr_off > 0u && tex_hdr_off + 16u <= data_off) {
+    const uint32_t tex_cnt = flv[tex_hdr_off];
+    if (tex_cnt > 0u && tex_cnt <= 16u &&
+        tex_hdr_off + 16u + tex_cnt * 16u <= data_off) {
+      uint64_t first_tex_hash = 0ull;
+      for (uint32_t ti = 0u; ti < tex_cnt; ++ti) {
+        const uint32_t to = tex_hdr_off + 16u + ti * 16u;
+        const uint32_t path_off = ReadBE32(flv + to + 0u);
+        const uint32_t type_off = ReadBE32(flv + to + 4u);
+        const std::string tpath = ReadCStringBounded(flv, data_off, path_off, 160);
+        const std::string ttype = ReadCStringBounded(flv, data_off, type_off, 64);
+        std::string tlow;
+        tlow.reserve(ttype.size());
+        for (char c : ttype) {
+          tlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        if (tlow.find("emissive") != std::string::npos) {
+          info.is_emissive = true;
+        }
+        const uint64_t h = HashLowerBasename(tpath);
+        if (h != 0ull) {
+          if (first_tex_hash == 0ull && tlow.find("bump") == std::string::npos &&
+              tlow.find("normal") == std::string::npos && tlow.find("spec") == std::string::npos) {
+            first_tex_hash = h;
+          }
+          if (info.diffuse_tex_hash == 0ull &&
+              (tlow.find("diffuse") != std::string::npos || tlow == "g_albedo")) {
+            info.diffuse_tex_hash = h;
+          }
+        }
+      }
+      if (info.diffuse_tex_hash == 0ull) {
+        info.diffuse_tex_hash = first_tex_hash;
+      }
+    }
+  }
+  if (info.diffuse_tex_hash == 0ull && !info.mat_name.empty()) {
+    info.diffuse_tex_hash = HashLowerBasename(info.mat_name);
+  }
+
+  // Parse FLVER0 Vertex Layout (20-byte elements: unk, struct_off, type, sem, index).
   const uint32_t lhdr_off = ReadBE32(flv + mat_off + 0x14u);
   if (lhdr_off > 0 && lhdr_off + 8u <= data_off) {
     const uint32_t lcnt = ReadBE32(flv + lhdr_off + 0u);
@@ -246,19 +396,30 @@ MaterialLayoutInfo ParseMaterialInfo(const uint8_t* flv, uint32_t data_off, uint
       if (layout_off > 0 && layout_off + 16u <= data_off) {
         const uint16_t elem_cnt = ReadBE16(flv + layout_off + 0u);
         const uint32_t elems_base = layout_off + 16u;
-        if (elem_cnt <= 32u && elems_base + static_cast<uint32_t>(elem_cnt) * 16u <= data_off) {
+        if (elem_cnt <= 32u && elems_base + static_cast<uint32_t>(elem_cnt) * 20u <= data_off) {
           for (uint16_t ei = 0; ei < elem_cnt; ++ei) {
-            const uint8_t* e = flv + elems_base + static_cast<uint32_t>(ei) * 16u;
+            const uint8_t* e = flv + elems_base + static_cast<uint32_t>(ei) * 20u;
             const uint32_t struct_off = ReadBE32(e + 0x04u);
             const uint32_t type = ReadBE32(e + 0x08u);
             const uint32_t sem = ReadBE32(e + 0x0Cu);
+            const uint32_t sem_idx = ReadBE32(e + 0x10u);
             if (sem == 0u && type == 2u) {
               info.pos_off = static_cast<int>(struct_off);
             } else if (sem == 2u) {
               info.rigid_bone_byte_off = static_cast<int>(struct_off);
-            } else if (sem == 3u && (type == 0x12u || type == 0x13u) &&
-                       info.rigid_bone_byte_off < 0) {
-              info.rigid_bone_byte_off = static_cast<int>(struct_off);
+            } else if (sem == 3u && (type == 0x12u || type == 0x13u)) {
+              if (info.normal_off < 0) {
+                info.normal_off = static_cast<int>(struct_off);
+                info.normal_type = type;
+              }
+              if (info.rigid_bone_byte_off < 0) {
+                info.rigid_bone_byte_off = static_cast<int>(struct_off);
+              }
+            } else if (sem == 10u && info.color_off < 0) {
+              info.color_off = static_cast<int>(struct_off);
+            } else if (sem == 5u && sem_idx == 0u && info.uv_off < 0) {
+              info.uv_off = static_cast<int>(struct_off);
+              info.uv_type = type;
             }
           }
         }
@@ -343,6 +504,36 @@ inline void TransformPointRowVec(const Mat4& m, const float in[3], float out[3])
   out[0] = in[0] * m.m[0] + in[1] * m.m[4] + in[2] * m.m[8] + m.m[12];
   out[1] = in[0] * m.m[1] + in[1] * m.m[5] + in[2] * m.m[9] + m.m[13];
   out[2] = in[0] * m.m[2] + in[1] * m.m[6] + in[2] * m.m[10] + m.m[14];
+}
+
+// Transforms a row-vector normal by the cofactor (inverse-transpose) of upper-3x3 of `m`.
+inline void TransformNormalRowVec(const Mat4& m, const float in[3], float out[3]) noexcept {
+  const float a00 = m.m[0], a01 = m.m[1], a02 = m.m[2];
+  const float a10 = m.m[4], a11 = m.m[5], a12 = m.m[6];
+  const float a20 = m.m[8], a21 = m.m[9], a22 = m.m[10];
+  const float c00 = a11 * a22 - a12 * a21;
+  const float c01 = -(a10 * a22 - a12 * a20);
+  const float c02 = a10 * a21 - a11 * a20;
+  const float c10 = -(a01 * a22 - a02 * a21);
+  const float c11 = a00 * a22 - a02 * a20;
+  const float c12 = -(a00 * a21 - a01 * a20);
+  const float c20 = a01 * a12 - a02 * a11;
+  const float c21 = -(a00 * a12 - a02 * a10);
+  const float c22 = a00 * a11 - a01 * a10;
+  const float ox = in[0] * c00 + in[1] * c10 + in[2] * c20;
+  const float oy = in[0] * c01 + in[1] * c11 + in[2] * c21;
+  const float oz = in[0] * c02 + in[1] * c12 + in[2] * c22;
+  const float len = std::sqrt(ox * ox + oy * oy + oz * oz);
+  if (std::isfinite(len) && len > 1e-6f) {
+    const float inv = 1.0f / len;
+    out[0] = ox * inv;
+    out[1] = oy * inv;
+    out[2] = oz * inv;
+  } else {
+    out[0] = in[0];
+    out[1] = in[1];
+    out[2] = in[2];
+  }
 }
 
 #ifdef _WIN32
@@ -788,10 +979,21 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
 
     const uint32_t base_vertex = static_cast<uint32_t>(out.positions_xyz.size() / 3u);
     out.positions_xyz.reserve(out.positions_xyz.size() + static_cast<size_t>(vcnt) * 3u);
+    out.surf_verts.reserve(out.surf_verts.size() + static_cast<size_t>(vcnt));
 
     const uint8_t* src_vb = flv + data_off + vb_off;
     const bool read_vtx_bone = is_multibone && active_bones > 1u && rigid_bone_byte_off >= 0 &&
                                static_cast<uint32_t>(rigid_bone_byte_off) < stride;
+    const int nrm_off = (mat_idx < mat_cnt) ? materials[mat_idx].normal_off : -1;
+    const uint32_t nrm_type = (mat_idx < mat_cnt) ? materials[mat_idx].normal_type : 0x12u;
+    const bool has_vtx_nrm = (nrm_off >= 0 && static_cast<uint32_t>(nrm_off) + 4u <= stride);
+    const int col_off = (mat_idx < mat_cnt) ? materials[mat_idx].color_off : -1;
+    const bool has_vtx_col = (col_off >= 0 && static_cast<uint32_t>(col_off) + 4u <= stride);
+    const int uv_off = (mat_idx < mat_cnt) ? materials[mat_idx].uv_off : -1;
+    const uint32_t uv_type = (mat_idx < mat_cnt) ? materials[mat_idx].uv_type : 0x15u;
+    const uint32_t uv_bytes = (uv_type == 0x01u || uv_type == 0x16u) ? 8u : 4u;
+    const bool has_vtx_uv = (uv_off >= 0 && static_cast<uint32_t>(uv_off) + uv_bytes <= stride);
+
     const bool map_is_pure_structure = IsPureStructureMap(GetLiveMissionSnapshot().map_id);
     const bool can_classify_terrain =
         !map_is_pure_structure && !is_multibone &&
@@ -831,6 +1033,46 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
       out.positions_xyz.push_back(p[0]);
       out.positions_xyz.push_back(p[1]);
       out.positions_xyz.push_back(p[2]);
+
+      float n_raw[3] = {0.0f, 1.0f, 0.0f};
+      if (has_vtx_nrm) {
+        DecodeFlverNormalAt(sv, nrm_off, nrm_type, n_raw);
+      } else if (stride >= 16u) {
+        DecodeFlverNormalS8x4(sv, n_raw);
+      }
+      float n_tr[3];
+      if (b_idx < bone_world.size()) {
+        TransformNormalRowVec(bone_world[b_idx], n_raw, n_tr);
+      } else {
+        n_tr[0] = n_raw[0]; n_tr[1] = n_raw[1]; n_tr[2] = n_raw[2];
+      }
+      uint32_t packed_col = 0xFFFFFFFFu;
+      if (has_vtx_col) {
+        // X360 BE UBYTE4N COLOR is [a, b, g, r] or [r, g, b, a]; in FLVER0 X360 D3DCOLOR is ARGB BE:
+        // byte0=A, byte1=R, byte2=G, byte3=B -> pack LE RGBA8 (R | G<<8 | B<<16 | A<<24).
+        const uint8_t ca = sv[col_off + 0];
+        const uint8_t cr = sv[col_off + 1];
+        const uint8_t cg = sv[col_off + 2];
+        const uint8_t cb = sv[col_off + 3];
+        packed_col = static_cast<uint32_t>(cr) | (static_cast<uint32_t>(cg) << 8u) |
+                     (static_cast<uint32_t>(cb) << 16u) | (static_cast<uint32_t>(ca) << 24u);
+      }
+      float uv0 = 0.0f, uv1 = 0.0f;
+      if (has_vtx_uv) {
+        if (uv_type == 0x01u) {
+          uv0 = ReadBEF32(sv + uv_off + 0);
+          uv1 = ReadBEF32(sv + uv_off + 4);
+        } else {
+          uv0 = static_cast<float>(ReadBES16(sv + uv_off + 0)) * (1.0f / 1024.0f);
+          uv1 = static_cast<float>(ReadBES16(sv + uv_off + 2)) * (1.0f / 1024.0f);
+        }
+      }
+      rex::gpu::AcfaRtSurfVertex sv_out{};
+      sv_out.packed_nrm = PackOct16x2(n_tr[0], n_tr[1], n_tr[2]);
+      sv_out.packed_color = packed_col;
+      sv_out.packed_uv = PackHalf2(uv0, uv1);
+      out.surf_verts.push_back(sv_out);
+
       for (int c = 0; c < 3; ++c) {
         bmin[c] = std::min(bmin[c], p[c]);
         bmax[c] = std::max(bmax[c], p[c]);
@@ -838,7 +1080,7 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
         sbmax[c] = std::max(sbmax[c], p[c]);
       }
       if (can_classify_terrain) {
-        DecodeFlverNormalS8x4(sv, sub_nrms[vi].data());
+        sub_nrms[vi] = {n_tr[0], n_tr[1], n_tr[2]};
       }
     }
 
@@ -1014,6 +1256,9 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
             out.positions_xyz.push_back(px);
             out.positions_xyz.push_back(py);
             out.positions_xyz.push_back(pz);
+            rex::gpu::AcfaRtSurfVertex msv = out.surf_verts[lo];
+            msv.packed_nrm = PackOct16x2(na[0] + nb[0], na[1] + nb[1], na[2] + nb[2]);
+            out.surf_verts.push_back(msv);
             for (int c = 0; c < 3; ++c) {
               const float v = (c == 0) ? px : ((c == 1) ? py : pz);
               bmin[c] = std::min(bmin[c], v);
@@ -1073,6 +1318,7 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
                 out.positions_xyz.push_back(mx);
                 out.positions_xyz.push_back(my);
                 out.positions_xyz.push_back(mz);
+                out.surf_verts.push_back(out.surf_verts[lo]);
                 edge_mid_cache.emplace(ekey, mid_idx);
                 return mid_idx;
               }
@@ -1095,6 +1341,18 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
           }
         }
       }
+    }
+
+    const size_t sub_idx_end = out.indices.size();
+    if (sub_idx_end > sub_idx_start) {
+      rex::gpu::AcfaRtSubmeshRange rng{};
+      rng.first_tri = static_cast<uint32_t>(sub_idx_start / 3u);
+      rng.tri_count = static_cast<uint32_t>((sub_idx_end - sub_idx_start) / 3u);
+      rng.diffuse_tex_hash = (mat_idx < mat_cnt) ? materials[mat_idx].diffuse_tex_hash : 0ull;
+      rng.vb_sig_hash = HashSubmeshVbSig128(src_vb, vb_sz);
+      rng.flags = ((mat_idx < mat_cnt && materials[mat_idx].is_emissive) ? 1u : 0u) |
+                  (has_vtx_col ? 2u : 0u);
+      out.submesh_ranges.push_back(rng);
     }
   }
 
@@ -1124,6 +1382,13 @@ void SubmitHostMeshToRenderer(uint32_t guest_slot0_res, const HostMeshExtractRes
   desc.flags = mesh.flags;
   desc.positions_xyz = mesh.positions_xyz.data();
   desc.indices = mesh.indices.data();
+  if (mesh.surf_verts.size() == desc.vertex_count) {
+    desc.surf_verts = mesh.surf_verts.data();
+  }
+  if (!mesh.submesh_ranges.empty()) {
+    desc.submesh_ranges = mesh.submesh_ranges.data();
+    desc.submesh_range_count = static_cast<uint32_t>(mesh.submesh_ranges.size());
+  }
   std::memcpy(desc.aabb_min, mesh.aabb_min, sizeof(desc.aabb_min));
   std::memcpy(desc.aabb_max, mesh.aabb_max, sizeof(desc.aabb_max));
   InvokeSubmitHostMesh(desc);

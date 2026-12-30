@@ -163,6 +163,34 @@ bool AcfaPointLightManager::LoadFromPathLocked(const std::filesystem::path& path
       cur.volfog_amount = std::clamp(fv, 0.0f, 10.0f);
     } else if (key == "enabled") {
       cur.enabled = (val != "0" && val != "false" && val != "False");
+    } else if (key == "cast_shadows") {
+      cur.cast_shadows = (val != "0" && val != "false" && val != "False");
+    } else if (key == "shadow_radius" && ParseFloatSafe(val, fv)) {
+      cur.shadow_source_radius = std::clamp(fv, 0.02f, 5.0f);
+    } else if (key == "shadow_bias" && ParseFloatSafe(val, fv)) {
+      cur.shadow_bias = std::clamp(fv, 0.01f, 2.0f);
+    } else if (key == "shadow_darkness" && ParseFloatSafe(val, fv)) {
+      cur.shadow_darkness = std::clamp(fv, 0.0f, 2.0f);
+    } else if (key == "shadow_max_dist" && ParseFloatSafe(val, fv)) {
+      cur.shadow_max_dist = std::clamp(fv, 0.0f, 1000.0f);
+    } else if (key == "anim_mode" && ParseFloatSafe(val, fv)) {
+      cur.anim_mode = static_cast<uint32_t>(std::clamp(std::round(fv), 0.0f, 3.0f));
+    } else if (key == "anim_speed" && ParseFloatSafe(val, fv)) {
+      cur.anim_speed = std::clamp(fv, 0.05f, 25.0f);
+    } else if (key == "anim_depth" && ParseFloatSafe(val, fv)) {
+      cur.anim_depth = std::clamp(fv, 0.0f, 1.0f);
+    } else if (key == "anim_roughness" && ParseFloatSafe(val, fv)) {
+      cur.anim_roughness = std::clamp(fv, 0.0f, 1.0f);
+    } else if (key == "anim_phase" && ParseFloatSafe(val, fv)) {
+      cur.anim_phase = std::clamp(fv, 0.0f, 1.0f);
+    } else if (key == "overrides_native") {
+      cur.overrides_native = (val != "0" && val != "false" && val != "False");
+    } else if (key == "native_x" && ParseFloatSafe(val, fv)) {
+      cur.native_origin[0] = fv;
+    } else if (key == "native_y" && ParseFloatSafe(val, fv)) {
+      cur.native_origin[1] = fv;
+    } else if (key == "native_z" && ParseFloatSafe(val, fv)) {
+      cur.native_origin[2] = fv;
     }
   }
   flush_cur();
@@ -176,11 +204,22 @@ void AcfaPointLightManager::PublishLocked(rex::gpu::AcfaFoundationBridge* bridge
   rex::gpu::AcfaPointLightSnapshot snap{};
   uint32_t count = 0u;
   uint32_t any_vf = 0u;
+  uint32_t suppressed_cnt = 0u;
   auto srgb_to_linear = [](float c) -> float {
     c = std::clamp(c, 0.0f, 1.0f);
     return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
   };
   for (const auto& l : lights_) {
+    // Always suppress the original native light slot even if this override is toggled off
+    // (deleting or clicking Restore Native removes the suppression).
+    if (l.overrides_native &&
+        suppressed_cnt < rex::gpu::AcfaPointLightSnapshot::kMaxSuppressedNatives) {
+      snap.suppressed_native_pos[suppressed_cnt][0] = l.native_origin[0];
+      snap.suppressed_native_pos[suppressed_cnt][1] = l.native_origin[1];
+      snap.suppressed_native_pos[suppressed_cnt][2] = l.native_origin[2];
+      snap.suppressed_native_pos[suppressed_cnt][3] = 16.0f;  // 4.0m world match radius^2
+      ++suppressed_cnt;
+    }
     if (!l.enabled || l.intensity <= 1e-4f || l.radius <= 0.05f) {
       continue;
     }
@@ -202,6 +241,21 @@ void AcfaPointLightManager::PublishLocked(rex::gpu::AcfaFoundationBridge* bridge
     e.params[1] = std::clamp(l.volfog_amount, 0.0f, 10.0f);
     e.params[2] = 1.0f;
     e.params[3] = 0.0f;
+
+    e.shadow_params[0] = l.cast_shadows ? 1.0f : 0.0f;
+    e.shadow_params[1] = std::clamp(l.shadow_source_radius, 0.02f, 5.0f);
+    e.shadow_params[2] = std::clamp(l.shadow_bias, 0.01f, 2.0f);
+    e.shadow_params[3] = std::clamp(l.shadow_darkness, 0.0f, 2.0f);
+
+    e.anim_params[0] = static_cast<float>(std::min(l.anim_mode, 3u));
+    e.anim_params[1] = std::clamp(l.anim_speed, 0.05f, 25.0f);
+    e.anim_params[2] = std::clamp(l.anim_depth, 0.0f, 1.0f);
+    e.anim_params[3] = std::clamp(l.anim_roughness, 0.0f, 1.0f);
+
+    e.extra_params[0] = std::clamp(l.shadow_max_dist, 0.0f, 1000.0f);
+    e.extra_params[1] = std::clamp(l.anim_phase, 0.0f, 1.0f);
+    e.extra_params[2] = 0.0f;
+    e.extra_params[3] = 0.0f;
     if (e.params[1] > 1e-4f) {
       any_vf = 1u;
     }
@@ -209,6 +263,7 @@ void AcfaPointLightManager::PublishLocked(rex::gpu::AcfaFoundationBridge* bridge
   snap.light_count = count;
   snap.custom_light_count = count;
   snap.has_any_volfog = any_vf;
+  snap.suppressed_native_count = suppressed_cnt;
   bridge->PublishCustomPointLights(snap);
 }
 
@@ -284,7 +339,24 @@ bool AcfaPointLightManager::SaveActiveMap(std::filesystem::path* out_path) {
       out << "radius=" << l.radius << "\n";
       out << "falloff=" << l.falloff_exp << "\n";
       out << "volfog=" << l.volfog_amount << "\n";
-      out << "enabled=" << (l.enabled ? 1 : 0) << "\n\n";
+      out << "enabled=" << (l.enabled ? 1 : 0) << "\n";
+      out << "cast_shadows=" << (l.cast_shadows ? 1 : 0) << "\n";
+      out << "shadow_radius=" << l.shadow_source_radius << "\n";
+      out << "shadow_bias=" << l.shadow_bias << "\n";
+      out << "shadow_darkness=" << l.shadow_darkness << "\n";
+      out << "shadow_max_dist=" << l.shadow_max_dist << "\n";
+      out << "anim_mode=" << l.anim_mode << "\n";
+      out << "anim_speed=" << l.anim_speed << "\n";
+      out << "anim_depth=" << l.anim_depth << "\n";
+      out << "anim_roughness=" << l.anim_roughness << "\n";
+      out << "anim_phase=" << l.anim_phase << "\n";
+      if (l.overrides_native) {
+        out << "overrides_native=1\n";
+        out << "native_x=" << l.native_origin[0] << "\n";
+        out << "native_y=" << l.native_origin[1] << "\n";
+        out << "native_z=" << l.native_origin[2] << "\n";
+      }
+      out << "\n";
     }
     out.flush();
     if (!out.good()) {
@@ -391,6 +463,7 @@ size_t AcfaPointLightManager::DuplicateLight(size_t index, rex::gpu::AcfaFoundat
   CustomPointLight copy = lights_[index];
   copy.name = "Pointlight " + std::to_string(lights_.size() + 1);
   copy.pos[0] += 3.0f;
+  copy.overrides_native = false;
   lights_.push_back(std::move(copy));
   dirty_ = true;
   PublishLocked(bridge);

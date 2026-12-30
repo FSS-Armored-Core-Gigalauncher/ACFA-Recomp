@@ -1,4 +1,5 @@
 #include "acfa_debug_ui.h"
+#include "acfa_cubemaps.h"
 #include "acfa_lod_state.h"
 #include "acfa_material_studio.h"
 #include "acfa_mission_presets.h"
@@ -828,6 +829,18 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
   out << "fplus_falloff_smooth=" << bridge.fplus_falloff_smooth.load(std::memory_order_relaxed)
       << '\n';
   out << "fplus_volfog_gain=" << bridge.fplus_volfog_gain.load(std::memory_order_relaxed) << '\n';
+  out << "disable_native_fill_light="
+      << bridge.disable_native_fill_light.load(std::memory_order_relaxed) << '\n';
+  out << "native_fill_light_scale="
+      << bridge.native_fill_light_scale.load(std::memory_order_relaxed) << '\n';
+  out << "disable_native_point_lights="
+      << bridge.disable_native_point_lights.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_shadow_samples="
+      << bridge.fplus_shadow_samples.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_shadow_blur_enabled="
+      << bridge.fplus_shadow_blur_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "fplus_shadow_volfog="
+      << bridge.fplus_shadow_volfog.load(std::memory_order_relaxed) << '\n';
 
   if (!visual_only) {
     out << "\n[ui]\n";
@@ -1703,6 +1716,18 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.fplus_falloff_smooth);
     } else if (key == "fplus_volfog_gain") {
       ParseAndStoreFloat(val, 0.0f, 4.0f, bridge.fplus_volfog_gain);
+    } else if (key == "disable_native_fill_light") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.disable_native_fill_light);
+    } else if (key == "native_fill_light_scale") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.native_fill_light_scale);
+    } else if (key == "disable_native_point_lights") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.disable_native_point_lights);
+    } else if (key == "fplus_shadow_samples") {
+      ParseAndStoreUint(val, 1u, 4u, bridge.fplus_shadow_samples);
+    } else if (key == "fplus_shadow_blur_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.fplus_shadow_blur_enabled);
+    } else if (key == "fplus_shadow_volfog") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.fplus_shadow_volfog);
     } else if (key == "ui_dev_mode") {
       if (!visual_only) {
         ParseAndStoreUint(val, 0u, 1u, g_ui_dev_mode);
@@ -2475,6 +2500,22 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
                                  std::memory_order_relaxed);
   bridge.fplus_debug_mode.store(defaults.fplus_debug_mode.load(std::memory_order_relaxed),
                                 std::memory_order_relaxed);
+  bridge.disable_native_fill_light.store(
+      defaults.disable_native_fill_light.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.native_fill_light_scale.store(
+      defaults.native_fill_light_scale.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.disable_native_point_lights.store(
+      defaults.disable_native_point_lights.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.fplus_shadow_samples.store(
+      defaults.fplus_shadow_samples.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.fplus_shadow_blur_enabled.store(
+      defaults.fplus_shadow_blur_enabled.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.fplus_shadow_volfog.store(
+      defaults.fplus_shadow_volfog.load(std::memory_order_relaxed), std::memory_order_relaxed);
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -2693,6 +2734,8 @@ PresetLoadTier ApplyVisualPresetFor(std::string_view mission_id, std::string_vie
   AcfaPointLightManager::Get().OnActiveMapChanged(
       map_id.empty() ? "garage" : map_id,
       map_info ? map_info->map_name : (map_id.empty() ? "Garage / Menu" : map_id), bridge);
+  AcfaCubemapManager::Get().EnsureLoaded(bridge);
+  AcfaMaterialStudioManager::Get().PublishToBridge(bridge);
   return tier;
 }
 
@@ -4943,6 +4986,82 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
 
       // ==================== LIGHTING & AO ====================
       if (ImGui::BeginTabItem("Lighting & AO")) {
+        if (ImGui::CollapsingHeader("Native Scene Fill & Point Lights (Guest Shader)",
+                                    ImGuiTreeNodeFlags_DefaultOpen)) {
+          ImGui::PushID("native_scene_lights");
+          const bool fill_valid =
+              bridge->native_fill_light_valid.load(std::memory_order_relaxed) != 0u;
+          if (fill_valid) {
+            const float fdx = bridge->native_fill_dir_x.load(std::memory_order_relaxed);
+            const float fdy = bridge->native_fill_dir_y.load(std::memory_order_relaxed);
+            const float fdz = bridge->native_fill_dir_z.load(std::memory_order_relaxed);
+            const float fcr = bridge->native_fill_color_r.load(std::memory_order_relaxed);
+            const float fcg = bridge->native_fill_color_g.load(std::memory_order_relaxed);
+            const float fcb = bridge->native_fill_color_b.load(std::memory_order_relaxed);
+            ImGui::ColorButton("##native_fill_swatch",
+                               ImVec4(std::clamp(fcr, 0.0f, 1.0f), std::clamp(fcg, 0.0f, 1.0f),
+                                      std::clamp(fcb, 0.0f, 1.0f), 1.0f),
+                               ImGuiColorEditFlags_NoTooltip, ImVec2(16.0f, 16.0f));
+            ImGui::SameLine();
+            ImGui::Text("Directional Fill (PS c65/c68): RGB (%.2f, %.2f, %.2f)  Dir (%.2f, %.2f, %.2f)",
+                        fcr, fcg, fcb, fdx, fdy, fdz);
+          } else {
+            ImGui::TextDisabled("Directional Fill (PS c65/c68): Not active on current frame");
+          }
+
+          bool dis_fill =
+              bridge->disable_native_fill_light.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Native Fill Light (PS c68)", &dis_fill)) {
+            bridge->disable_native_fill_light.store(dis_fill ? 1u : 0u,
+                                                    std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Zeroes the unshadowed opposite-direction directional fill light (PS c68) in guest "
+              "pixel shaders so RT shadows and GI control shadow-side illumination cleanly.");
+
+          ImGui::BeginDisabled(dis_fill);
+          SliderFloatWithRevert("Native Fill Light Scale", bridge->native_fill_light_scale,
+                                defs.native_fill_light_scale.load(std::memory_order_relaxed), 0.0f,
+                                2.0f);
+          ImGui::EndDisabled();
+
+          bool dis_nat_pt =
+              bridge->disable_native_point_lights.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Disable Native Point Lights in Shader (PS b128..b135)",
+                              &dis_nat_pt)) {
+            bridge->disable_native_point_lights.store(dis_nat_pt ? 1u : 0u,
+                                                      std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Masks out the game's built-in unshadowed pixel-shader point lights (PS b128..b135 / "
+              "c2..c13) so you can inspect or replace them with Forward+ lights.");
+
+          bool show_globes =
+              bridge->show_pointlight_globes.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Show 3D Green Wireframe Pointlight Globes in Game", &show_globes)) {
+            bridge->show_pointlight_globes.store(show_globes ? 1u : 0u,
+                                                 std::memory_order_relaxed);
+            ui_.ShowOverlay("acfa_pointlight_globes", show_globes);
+          }
+          ImGui::SetItemTooltip(
+              "Displays 3D projected green wireframe globes in Z-space for all custom and native "
+              "scene pointlights even while flying with the editor closed.");
+
+          rex::gpu::AcfaPointLightSnapshot nat_snap{};
+          if (bridge->TryReadNativePointLights(nat_snap) && nat_snap.light_count > 0u) {
+            ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.65f, 1.0f),
+                               "Native Scene Point Lights Harvested: %u%s", nat_snap.light_count,
+                               dis_nat_pt ? " (DISABLED in shader)" : "");
+          } else if (show_globes ||
+                     bridge->fplus_capture_native_lights.load(std::memory_order_relaxed) != 0u) {
+            ImGui::TextDisabled("Native Scene Point Lights Harvested: 0 in current view");
+          } else {
+            ImGui::TextDisabled(
+                "Enable 3D Globes or open Pointlight Editor to visualize native scene point lights.");
+          }
+          ImGui::PopID();
+        }
+
         if (ImGui::CollapsingHeader("Forward+ Dynamic Point Lights",
                                     ImGuiTreeNodeFlags_DefaultOpen)) {
           ImGui::PushID("fplus_lights");
@@ -4989,6 +5108,29 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                                            std::memory_order_relaxed);
           }
 
+          {
+            const uint32_t cur_spp = bridge->fplus_shadow_samples.load(std::memory_order_relaxed);
+            int sh_q = (cur_spp <= 1u) ? 0 : ((cur_spp <= 2u) ? 1 : 2);
+            const char* sh_q_items[] = {"Fast (1 Ray/px)", "Balanced (2 Rays/px)",
+                                        "Ultra (4 Rays/px)"};
+            if (ImGui::Combo("Local Pointlight Shadow Quality", &sh_q, sh_q_items, 3)) {
+              const uint32_t spp_vals[3] = {1u, 2u, 4u};
+              bridge->fplus_shadow_samples.store(spp_vals[sh_q], std::memory_order_relaxed);
+            }
+            bool sh_blur = bridge->fplus_shadow_blur_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Local Shadow Soft Penumbra Filter", &sh_blur)) {
+              bridge->fplus_shadow_blur_enabled.store(sh_blur ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            bool sh_vf = bridge->fplus_shadow_volfog.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Shadowed VolFog Shafts", &sh_vf)) {
+              bridge->fplus_shadow_volfog.store(sh_vf ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SetItemTooltip(
+                "Traces DXR 1.1 local pointlight shadows inside Froxel volumetric fog for real "
+                "shadowed light beams around pillars and NEXTs.");
+          }
+
           auto& pl_mgr = AcfaPointLightManager::Get();
           const std::string map_name = pl_mgr.GetActiveMapName();
           const std::string map_id = pl_mgr.GetActiveMapId();
@@ -5024,12 +5166,15 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
               bridge->fplus_custom_lights_active.load(std::memory_order_relaxed);
           const uint32_t act_nat =
               bridge->fplus_native_lights_active.load(std::memory_order_relaxed);
+          const uint32_t act_sh =
+              bridge->fplus_shadow_lights_active.load(std::memory_order_relaxed);
           const uint32_t tx = bridge->fplus_tiles_x.load(std::memory_order_relaxed);
           const uint32_t ty = bridge->fplus_tiles_y.load(std::memory_order_relaxed);
           if (act_tot > 0u) {
-            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.55f, 1.0f),
-                               "Forward+ Active: %u lights (%u custom, %u native) | Grid %ux%u",
-                               act_tot, act_cus, act_nat, tx, ty);
+            ImGui::TextColored(
+                ImVec4(0.35f, 1.0f, 0.55f, 1.0f),
+                "Forward+ Active: %u lights (%u custom, %u native, %u shadowed) | Grid %ux%u",
+                act_tot, act_cus, act_nat, act_sh, tx, ty);
           } else {
             ImGui::TextDisabled("Forward+: Standby (0 active lights)");
           }
@@ -5212,11 +5357,32 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           const uint32_t rw = bridge->refl_width.load(std::memory_order_relaxed);
           const uint32_t rh = bridge->refl_height.load(std::memory_order_relaxed);
           if (refl_active) {
+            const uint32_t alb_ready =
+                bridge->rtr_albedo_slices_ready.load(std::memory_order_relaxed);
+            const uint32_t alb_total =
+                bridge->rtr_albedo_slices_total.load(std::memory_order_relaxed);
             ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, 1.0f),
-                               "Reflections: Active (%ux%u, %s)", rw, rh,
-                               refl_mode == 2 ? "DXR RTR" : "Stochastic Hi-Z SSR");
+                               "Reflections: Active (%ux%u, %s | RT Albedo Slices: %u/%u)", rw, rh,
+                               refl_mode == 2 ? "DXR RTR" : "Stochastic Hi-Z SSR", alb_ready,
+                               alb_total);
           } else {
             ImGui::TextDisabled("Reflections: Idle");
+          }
+          if (refl_mode == 2) {
+            static const char* kRtrDbgNames[] = {
+                "Normal (Tier 1 + 3D Textured Tier 2)",
+                "Calibrate: Force Tier 2 Everywhere",
+                "Debug: Tier 2 World Normal",
+                "Debug: Tier 2 Textured Albedo",
+                "Debug: Tier Split (Grn=T1, Cyn=T2Tex, Yel=T2Fb, Blu=Sky)"};
+            int rtr_dbg = static_cast<int>(
+                std::min<uint32_t>(bridge->rtr_debug_mode.load(std::memory_order_relaxed), 4u));
+            if (ImGui::Combo("RTR Calibration View", &rtr_dbg, kRtrDbgNames, 5)) {
+              bridge->rtr_debug_mode.store(static_cast<uint32_t>(rtr_dbg),
+                                           std::memory_order_relaxed);
+            }
+            ImGui::SetItemTooltip(
+                "Compare Phase B off-screen 3D textured+lit Tier 2 shading directly against Tier 1.");
           }
           ImGui::PopID();
         }
@@ -7864,6 +8030,322 @@ class AcfaPinArtifactOverlay final : public rex::ui::DialogBase {
   char note_buf_[256]{};
 };
 
+void DrawClippedSegment3D(ImDrawList* fg, const rex::gpu::AcfaLiveCameraSnapshot& cam,
+                          const ImVec2& disp, const float a[3], const float b[3], ImU32 col,
+                          float thickness) {
+  float ax = cam.vp[0] * a[0] + cam.vp[1] * a[1] + cam.vp[2] * a[2] + cam.vp[3];
+  float ay = cam.vp[4] * a[0] + cam.vp[5] * a[1] + cam.vp[6] * a[2] + cam.vp[7];
+  float aw = cam.vp[12] * a[0] + cam.vp[13] * a[1] + cam.vp[14] * a[2] + cam.vp[15];
+
+  float bx = cam.vp[0] * b[0] + cam.vp[1] * b[1] + cam.vp[2] * b[2] + cam.vp[3];
+  float by = cam.vp[4] * b[0] + cam.vp[5] * b[1] + cam.vp[6] * b[2] + cam.vp[7];
+  float bw = cam.vp[12] * b[0] + cam.vp[13] * b[1] + cam.vp[14] * b[2] + cam.vp[15];
+
+  constexpr float kNearW = 0.15f;
+  if (aw < kNearW && bw < kNearW) {
+    return;
+  }
+  if (aw < kNearW) {
+    const float denom = bw - aw;
+    if (std::abs(denom) <= 1e-6f) return;
+    const float t = (kNearW - aw) / denom;
+    ax += (bx - ax) * t;
+    ay += (by - ay) * t;
+    aw = kNearW;
+  } else if (bw < kNearW) {
+    const float denom = aw - bw;
+    if (std::abs(denom) <= 1e-6f) return;
+    const float t = (kNearW - bw) / denom;
+    bx += (ax - bx) * t;
+    by += (ay - by) * t;
+    bw = kNearW;
+  }
+
+  const ImVec2 p0((ax / aw * 0.5f + 0.5f) * disp.x, (0.5f - ay / aw * 0.5f) * disp.y);
+  const ImVec2 p1((bx / bw * 0.5f + 0.5f) * disp.x, (0.5f - by / bw * 0.5f) * disp.y);
+  const float max_x = disp.x * 4.0f;
+  const float max_y = disp.y * 4.0f;
+  if (!std::isfinite(p0.x) || !std::isfinite(p0.y) || !std::isfinite(p1.x) ||
+      !std::isfinite(p1.y)) {
+    return;
+  }
+  if ((p0.x < -max_x && p1.x < -max_x) || (p0.x > disp.x + max_x && p1.x > disp.x + max_x) ||
+      (p0.y < -max_y && p1.y < -max_y) || (p0.y > disp.y + max_y && p1.y > disp.y + max_y)) {
+    return;
+  }
+  fg->AddLine(p0, p1, col, thickness);
+}
+
+void DrawWireframeGlobe3D(ImDrawList* fg, const rex::gpu::AcfaLiveCameraSnapshot& cam,
+                          const ImVec2& disp, const float center[3], float radius,
+                          ImU32 col_equator, ImU32 col_rings, float thickness, int lat_bands,
+                          int lon_meridians, int circle_segs) {
+  if (radius <= 1e-3f || disp.x <= 1.0f || disp.y <= 1.0f) {
+    return;
+  }
+  constexpr float kPi = 3.14159265359f;
+  constexpr float kTwoPi = 6.28318530718f;
+
+  // Latitude rings (equator + symmetric north/south parallels)
+  for (int b = -lat_bands; b <= lat_bands; ++b) {
+    const float phi = (static_cast<float>(b) / static_cast<float>(lat_bands + 1)) * (kPi * 0.5f);
+    const float y = center[1] + radius * std::sin(phi);
+    const float r_ring = radius * std::cos(phi);
+    const bool is_eq = (b == 0);
+    const ImU32 col = is_eq ? col_equator : col_rings;
+    const float thick = is_eq ? (thickness * 1.25f) : thickness;
+    float prev[3] = {center[0] + r_ring, y, center[2]};
+    for (int s = 1; s <= circle_segs; ++s) {
+      const float th = (static_cast<float>(s) / static_cast<float>(circle_segs)) * kTwoPi;
+      const float cur[3] = {center[0] + r_ring * std::cos(th), y,
+                            center[2] + r_ring * std::sin(th)};
+      DrawClippedSegment3D(fg, cam, disp, prev, cur, col, thick);
+      prev[0] = cur[0];
+      prev[1] = cur[1];
+      prev[2] = cur[2];
+    }
+  }
+
+  // Full great-circle longitude meridians
+  for (int m = 0; m < lon_meridians; ++m) {
+    const float az = (static_cast<float>(m) / static_cast<float>(lon_meridians)) * kPi;
+    const float cos_az = std::cos(az);
+    const float sin_az = std::sin(az);
+    float prev[3] = {center[0] + radius * cos_az, center[1], center[2] + radius * sin_az};
+    for (int s = 1; s <= circle_segs; ++s) {
+      const float ang = (static_cast<float>(s) / static_cast<float>(circle_segs)) * kTwoPi;
+      const float c = std::cos(ang);
+      const float sn = std::sin(ang);
+      const float cur[3] = {center[0] + radius * c * cos_az, center[1] + radius * sn,
+                            center[2] + radius * c * sin_az};
+      DrawClippedSegment3D(fg, cam, disp, prev, cur, col_rings, thickness);
+      prev[0] = cur[0];
+      prev[1] = cur[1];
+      prev[2] = cur[2];
+    }
+  }
+}
+
+bool ProjectWorldPoint3D(const rex::gpu::AcfaLiveCameraSnapshot& cam, const ImVec2& disp,
+                         const float w[3], ImVec2& out_px, float& out_depth) {
+  if (!cam.valid || disp.x <= 1.0f || disp.y <= 1.0f) {
+    return false;
+  }
+  const float cx = cam.vp[0] * w[0] + cam.vp[1] * w[1] + cam.vp[2] * w[2] + cam.vp[3];
+  const float cy = cam.vp[4] * w[0] + cam.vp[5] * w[1] + cam.vp[6] * w[2] + cam.vp[7];
+  const float cw = cam.vp[12] * w[0] + cam.vp[13] * w[1] + cam.vp[14] * w[2] + cam.vp[15];
+  if (cw <= 0.1f) {
+    return false;
+  }
+  out_px.x = (cx / cw * 0.5f + 0.5f) * disp.x;
+  out_px.y = (0.5f - cy / cw * 0.5f) * disp.y;
+  out_depth = cw;
+  return true;
+}
+
+void DrawWireframeBox3D(ImDrawList* fg, const rex::gpu::AcfaLiveCameraSnapshot& cam,
+                        const ImVec2& disp, const float center[3], const float extents[3],
+                        float yaw_deg, ImU32 col, float thickness = 1.4f) {
+  if (!cam.valid || disp.x <= 1.0f || disp.y <= 1.0f) {
+    return;
+  }
+  const float rad = yaw_deg * (3.14159265358979323846f / 180.0f);
+  const float c = std::cos(rad);
+  const float s = std::sin(rad);
+  ImVec2 pts[8]{};
+  bool vis[8]{};
+  for (int i = 0; i < 8; ++i) {
+    const float lx = ((i & 1) ? 1.0f : -1.0f) * extents[0];
+    const float ly = ((i & 2) ? 1.0f : -1.0f) * extents[1];
+    const float lz = ((i & 4) ? 1.0f : -1.0f) * extents[2];
+    const float w[3] = {
+        center[0] + lx * c + lz * s,
+        center[1] + ly,
+        center[2] - lx * s + lz * c,
+    };
+    float d = 0.0f;
+    vis[i] = ProjectWorldPoint3D(cam, disp, w, pts[i], d);
+  }
+  static constexpr int kEdges[12][2] = {
+      {0, 1}, {2, 3}, {4, 5}, {6, 7},
+      {0, 2}, {1, 3}, {4, 6}, {5, 7},
+      {0, 4}, {1, 5}, {2, 6}, {3, 7},
+  };
+  for (const auto& e : kEdges) {
+    if (vis[e[0]] && vis[e[1]]) {
+      fg->AddLine(pts[e[0]], pts[e[1]], col, thickness);
+    }
+  }
+}
+
+void DrawAllPointLightGlobes3D(ImDrawList* fg, const rex::gpu::AcfaLiveCameraSnapshot& cam,
+                               const ImVec2& disp, const std::vector<CustomPointLight>& custom_lights,
+                               size_t selected_idx, bool has_selection,
+                               const rex::gpu::AcfaPointLightSnapshot* native_snap,
+                               bool show_outer_all, bool show_native, bool native_disabled,
+                               std::vector<ImVec2>* out_screen_pts,
+                               std::vector<bool>* out_screen_vis,
+                               std::vector<ImVec2>* out_native_pts = nullptr,
+                               std::vector<bool>* out_native_vis = nullptr,
+                               bool in_editor = false) {
+  if (!cam.valid || disp.x <= 1.0f || disp.y <= 1.0f) {
+    return;
+  }
+
+  // 1. Custom map pointlights: 3D green wireframe core globe + outer attenuation wireframe globe.
+  for (size_t i = 0; i < custom_lights.size(); ++i) {
+    const auto& l = custom_lights[i];
+    const bool is_sel = has_selection && (i == selected_idx);
+    const float core_r = std::clamp(l.radius * 0.06f, 0.75f, 3.0f);
+
+    if (l.enabled) {
+      if (is_sel) {
+        // Outer attenuation-radius 3D green wireframe globe for selected light
+        DrawWireframeGlobe3D(fg, cam, disp, l.pos, l.radius, IM_COL32(95, 255, 145, 150),
+                             IM_COL32(55, 235, 105, 88), 1.0f, 2, 4, 28);
+        // Bright neon green core 3D wireframe globe
+        DrawWireframeGlobe3D(fg, cam, disp, l.pos, core_r, IM_COL32(115, 255, 150, 255),
+                             IM_COL32(60, 245, 110, 215), 1.55f, 2, 5, 22);
+      } else {
+        if (show_outer_all) {
+          DrawWireframeGlobe3D(fg, cam, disp, l.pos, l.radius, IM_COL32(65, 230, 110, 95),
+                               IM_COL32(45, 200, 90, 58), 0.9f, 1, 3, 22);
+        }
+        DrawWireframeGlobe3D(fg, cam, disp, l.pos, core_r, IM_COL32(65, 235, 112, 225),
+                             IM_COL32(42, 200, 88, 175), 1.15f, 2, 4, 18);
+      }
+    } else {
+      DrawWireframeGlobe3D(fg, cam, disp, l.pos, core_r, IM_COL32(95, 145, 105, 110),
+                           IM_COL32(70, 115, 80, 75), 1.0f, 1, 3, 14);
+    }
+
+    ImVec2 pt{};
+    float d = 0.0f;
+    if (ProjectWorldPoint3D(cam, disp, l.pos, pt, d)) {
+      if (out_screen_pts && i < out_screen_pts->size()) (*out_screen_pts)[i] = pt;
+      if (out_screen_vis && i < out_screen_vis->size()) (*out_screen_vis)[i] = true;
+
+      // Tiny inner emitter color dot so the user can see the light's tint inside the green globe
+      const ImU32 emit_col = IM_COL32(
+          static_cast<int>(std::clamp(l.color[0] * 255.0f, 0.0f, 255.0f)),
+          static_cast<int>(std::clamp(l.color[1] * 255.0f, 0.0f, 255.0f)),
+          static_cast<int>(std::clamp(l.color[2] * 255.0f, 0.0f, 255.0f)),
+          l.enabled ? 245 : 90);
+      fg->AddCircleFilled(pt, is_sel ? 4.5f : 3.2f, emit_col, 14);
+      if (is_sel) {
+        fg->AddLine(ImVec2(pt.x - 10.0f, pt.y), ImVec2(pt.x + 10.0f, pt.y),
+                    IM_COL32(140, 255, 165, 220), 1.2f);
+        fg->AddLine(ImVec2(pt.x, pt.y - 10.0f), ImVec2(pt.x, pt.y + 10.0f),
+                    IM_COL32(140, 255, 165, 220), 1.2f);
+      }
+      static const char* kAnimBadges[] = {"", " [SlowPulse]", " [FastPulse]", " [Flicker]"};
+      const char* anim_tag = kAnimBadges[std::min(l.anim_mode, 3u)];
+      char lbl[140];
+      std::snprintf(lbl, sizeof(lbl), "#%zu%s (%.1fm, R=%.0fm)%s%s%s", i + 1,
+                    l.overrides_native ? " [Native Ovr]" : "", d, l.radius,
+                    l.cast_shadows ? " [S]" : "", anim_tag, l.enabled ? "" : " [Off]");
+      fg->AddText(ImVec2(pt.x + 12.0f, pt.y - 8.0f),
+                  is_sel ? IM_COL32(165, 255, 185, 255) : IM_COL32(195, 250, 210, 225), lbl);
+    }
+  }
+
+  // 2. Harvested native in-game scene pointlights: emerald/mint-green 3D wireframe globes.
+  if (show_native && native_snap && native_snap->light_count > 0u) {
+    const uint32_t cnt =
+        std::min(native_snap->light_count, rex::gpu::AcfaPointLightSnapshot::kMaxLights);
+    for (uint32_t i = 0; i < cnt; ++i) {
+      const auto& nl = native_snap->lights[i];
+      const float pos[3] = {nl.pos_inv_range[0], nl.pos_inv_range[1], nl.pos_inv_range[2]};
+
+      // Skip drawing duplicate wireframe globe if this native light is already overridden by a custom light.
+      bool is_overridden = false;
+      for (const auto& cl : custom_lights) {
+        if (!cl.overrides_native) continue;
+        const float dx = cl.native_origin[0] - pos[0];
+        const float dy = cl.native_origin[1] - pos[1];
+        const float dz = cl.native_origin[2] - pos[2];
+        if ((dx * dx + dy * dy + dz * dz) <= 4.0f) {
+          is_overridden = true;
+          break;
+        }
+      }
+      if (is_overridden) {
+        continue;
+      }
+
+      const float rad = std::clamp(nl.color_radius[3], 1.0f, 500.0f);
+      const float core_r = std::clamp(rad * 0.055f, 0.75f, 2.75f);
+
+      if (show_outer_all) {
+        DrawWireframeGlobe3D(fg, cam, disp, pos, rad,
+                             native_disabled ? IM_COL32(160, 145, 95, 60)
+                                             : IM_COL32(85, 255, 195, 85),
+                             native_disabled ? IM_COL32(130, 115, 75, 40)
+                                             : IM_COL32(55, 215, 165, 50),
+                             0.85f, 1, 3, 20);
+      }
+      DrawWireframeGlobe3D(fg, cam, disp, pos, core_r,
+                           native_disabled ? IM_COL32(195, 160, 95, 150)
+                                           : IM_COL32(95, 255, 190, 235),
+                           native_disabled ? IM_COL32(155, 125, 75, 110)
+                                           : IM_COL32(55, 225, 155, 180),
+                           1.15f, 2, 4, 18);
+
+      ImVec2 pt{};
+      float d = 0.0f;
+      if (ProjectWorldPoint3D(cam, disp, pos, pt, d)) {
+        if (out_native_pts && i < out_native_pts->size()) (*out_native_pts)[i] = pt;
+        if (out_native_vis && i < out_native_vis->size()) (*out_native_vis)[i] = true;
+        const float max_c =
+            std::max({nl.color_radius[0], nl.color_radius[1], nl.color_radius[2], 1.0f});
+        const ImU32 emit_col = IM_COL32(
+            static_cast<int>(std::clamp((nl.color_radius[0] / max_c) * 255.0f, 0.0f, 255.0f)),
+            static_cast<int>(std::clamp((nl.color_radius[1] / max_c) * 255.0f, 0.0f, 255.0f)),
+            static_cast<int>(std::clamp((nl.color_radius[2] / max_c) * 255.0f, 0.0f, 255.0f)),
+            native_disabled ? 110 : 240);
+        fg->AddCircleFilled(pt, 3.2f, emit_col, 12);
+        char lbl[112];
+        std::snprintf(lbl, sizeof(lbl), "Native #%u (%.1fm, R=%.0fm)%s%s", i + 1u, d, rad,
+                      native_disabled ? " [OFF]" : "",
+                      in_editor ? " [Click to Override]" : "");
+        fg->AddText(ImVec2(pt.x + 10.0f, pt.y - 8.0f),
+                    native_disabled ? IM_COL32(215, 185, 120, 175)
+                                    : IM_COL32(155, 255, 215, 230),
+                    lbl);
+      }
+    }
+  }
+}
+
+class AcfaPointLightGlobesOverlay final : public rex::ui::DialogBase {
+ public:
+  bool WantsExclusiveInput() const override { return false; }
+  bool NeedsContinuousPaint() const override { return true; }
+
+  bool Draw(ImGuiIO& io) override {
+    AcfaFoundationBridge* bridge = GetBridge();
+    if (!bridge || bridge->show_pointlight_globes.load(std::memory_order_relaxed) == 0u) {
+      return false;
+    }
+    if (bridge->pointlight_editor_open.load(std::memory_order_relaxed) != 0u) {
+      return true;  // Pointlight Editor draws the globes itself while open.
+    }
+    rex::gpu::AcfaLiveCameraSnapshot cam{};
+    if (!bridge->TryReadLiveCamera(cam)) {
+      return true;
+    }
+    const auto custom_lights = AcfaPointLightManager::Get().GetLightsCopy();
+    rex::gpu::AcfaPointLightSnapshot nat_snap{};
+    const bool have_nat = bridge->TryReadNativePointLights(nat_snap);
+    const bool nat_disabled =
+        bridge->disable_native_point_lights.load(std::memory_order_relaxed) != 0u;
+    DrawAllPointLightGlobes3D(ImGui::GetForegroundDrawList(), cam, io.DisplaySize, custom_lights,
+                              0, false, have_nat ? &nat_snap : nullptr, false, true, nat_disabled,
+                              nullptr, nullptr);
+    return true;
+  }
+};
+
 class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
  public:
   explicit AcfaPointLightEditorOverlay(rex::ui::IUISystem& ui) : ui_(ui) {}
@@ -7872,14 +8354,22 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
 
   void OnShow() override {
     place_mode_ = true;
+    cubemap_place_mode_ = false;
+    cube_pos_initialized_ = false;
+    cube_capture_req_seq_ = 0;
+    cube_ready_done_seq_ = 0;
+    cube_open_name_modal_ = false;
+    cube_selected_name_.clear();
     dragging_xy_ = false;
     pending_probe_seq_ = 0;
     status_msg_.clear();
     if (auto* bridge = GetBridge()) {
+      bridge->pointlight_editor_open.store(1u, std::memory_order_relaxed);
       const auto snap = GetLiveMissionSnapshot();
       AcfaPointLightManager::Get().OnActiveMapChanged(
           snap.in_mission ? snap.map_id : "garage",
           snap.in_mission ? snap.map_name : "Garage / Menu", bridge);
+      AcfaCubemapManager::Get().EnsureLoaded(bridge);
     }
     const size_t cnt = AcfaPointLightManager::Get().GetLightCount();
     if (selected_idx_ >= cnt) {
@@ -7887,42 +8377,34 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
     }
   }
 
+  void OnClose() override {
+    if (auto* bridge = GetBridge()) {
+      bridge->pointlight_editor_open.store(0u, std::memory_order_relaxed);
+    }
+  }
+
   bool Draw(ImGuiIO& io) override {
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-      ui_.ShowOverlay("acfa_debug", true);
-      return false;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("Name & Save Cubemap")) {
+      if (cubemap_place_mode_ && cube_capture_req_seq_ == 0u) {
+        cubemap_place_mode_ = false;
+        status_msg_.clear();
+      } else if (cube_capture_req_seq_ == 0u) {
+        OnClose();
+        ui_.ShowOverlay("acfa_debug", true);
+        return false;
+      }
     }
 
     AcfaFoundationBridge* bridge = GetBridge();
     if (!bridge) {
       return false;
     }
+    bridge->pointlight_editor_open.store(1u, std::memory_order_relaxed);
 
     auto& mgr = AcfaPointLightManager::Get();
     rex::gpu::AcfaLiveCameraSnapshot cam{};
     const bool have_cam = bridge->TryReadLiveCamera(cam);
     const ImVec2 disp = io.DisplaySize;
-
-    auto project_world = [&](const float w[3], ImVec2& out_px, float& out_depth) -> bool {
-      if (!have_cam || disp.x <= 1.0f || disp.y <= 1.0f) {
-        return false;
-      }
-      const float cx =
-          cam.vp[0] * w[0] + cam.vp[1] * w[1] + cam.vp[2] * w[2] + cam.vp[3];
-      const float cy =
-          cam.vp[4] * w[0] + cam.vp[5] * w[1] + cam.vp[6] * w[2] + cam.vp[7];
-      const float cw =
-          cam.vp[12] * w[0] + cam.vp[13] * w[1] + cam.vp[14] * w[2] + cam.vp[15];
-      if (cw <= 0.1f) {
-        return false;
-      }
-      const float ndc_x = cx / cw;
-      const float ndc_y = cy / cw;
-      out_px.x = (ndc_x * 0.5f + 0.5f) * disp.x;
-      out_px.y = (0.5f - ndc_y * 0.5f) * disp.y;
-      out_depth = cw;
-      return true;
-    };
 
     auto screen_ray_dir = [&](float u, float v, float out_dir[3]) -> bool {
       if (!have_cam) {
@@ -7955,40 +8437,74 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
       return true;
     };
 
-    // Resolve pending 1-frame GPU pixel probe from a viewport click to spawn a new light.
+    // Poll active 6-face GPU cubemap capture; open naming modal as soon as it finishes!
+    if (cube_capture_req_seq_ != 0u) {
+      bool cap_failed = false;
+      if (AcfaCubemapManager::Get().IsCaptureFinished(cube_capture_req_seq_, bridge, cap_failed)) {
+        const uint64_t finished_seq = cube_capture_req_seq_;
+        cube_capture_req_seq_ = 0u;
+        if (cap_failed) {
+          status_ok_ = false;
+          status_msg_ = "Cubemap capture failed on GPU.";
+        } else {
+          cube_ready_done_seq_ = finished_seq;
+          const size_t next_idx = AcfaCubemapManager::Get().GetCount() + 1u;
+          std::snprintf(cube_name_buf_, sizeof(cube_name_buf_), "%s Room %zu",
+                        mgr.GetActiveMapName().c_str(), next_idx);
+          cube_open_name_modal_ = true;
+          status_ok_ = true;
+          status_msg_ = "6-face HDR cubemap captured! Name and Submit to save.";
+        }
+      }
+    }
+
+    // Resolve pending 1-frame GPU pixel probe from a viewport click to spawn a new light or cubemap probe.
     if (pending_probe_seq_ != 0) {
       rex::gpu::AcfaPixelProbeResult pr{};
       if (TryReadLivePixelProbe(pr) && pr.seq >= pending_probe_seq_) {
         pending_probe_seq_ = 0;
-        CustomPointLight nl{};
-        nl.name = "Pointlight " + std::to_string(mgr.GetLightCount() + 1);
+        float hit_pos[3]{};
         if (pr.has_depth && pr.has_world_pos && pr.linear_z > 0.2f && pr.linear_z < 50000.0f) {
           float dx = pr.world_pos[0] - cam.cam_pos[0];
           float dy = pr.world_pos[1] - cam.cam_pos[1];
           float dz = pr.world_pos[2] - cam.cam_pos[2];
           const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
           if (have_cam && dist > 2.5f) {
-            const float pull = std::min(1.5f, dist * 0.15f);
+            const float pull = std::min(cubemap_place_mode_ ? 3.5f : 1.5f, dist * 0.18f);
             const float s = (dist - pull) / dist;
-            nl.pos[0] = cam.cam_pos[0] + dx * s;
-            nl.pos[1] = cam.cam_pos[1] + dy * s;
-            nl.pos[2] = cam.cam_pos[2] + dz * s;
+            hit_pos[0] = cam.cam_pos[0] + dx * s;
+            hit_pos[1] = cam.cam_pos[1] + dy * s;
+            hit_pos[2] = cam.cam_pos[2] + dz * s;
           } else {
-            nl.pos[0] = pr.world_pos[0];
-            nl.pos[1] = pr.world_pos[1];
-            nl.pos[2] = pr.world_pos[2];
+            hit_pos[0] = pr.world_pos[0];
+            hit_pos[1] = pr.world_pos[1];
+            hit_pos[2] = pr.world_pos[2];
           }
         } else {
           float rdir[3] = {cam.cam_forward[0], cam.cam_forward[1], cam.cam_forward[2]};
           screen_ray_dir(pending_click_u_, pending_click_v_, rdir);
-          nl.pos[0] = cam.cam_pos[0] + rdir[0] * 25.0f;
-          nl.pos[1] = cam.cam_pos[1] + rdir[1] * 25.0f;
-          nl.pos[2] = cam.cam_pos[2] + rdir[2] * 25.0f;
+          hit_pos[0] = cam.cam_pos[0] + rdir[0] * 25.0f;
+          hit_pos[1] = cam.cam_pos[1] + rdir[1] * 25.0f;
+          hit_pos[2] = cam.cam_pos[2] + rdir[2] * 25.0f;
         }
-        selected_idx_ = mgr.AddLight(nl, bridge);
-        place_mode_ = false;
-        status_ok_ = true;
-        status_msg_ = "Created " + nl.name + " (Scroll wheel to move in Z space)";
+        if (cubemap_place_mode_) {
+          cube_pos_[0] = hit_pos[0];
+          cube_pos_[1] = hit_pos[1];
+          cube_pos_[2] = hit_pos[2];
+          cube_pos_initialized_ = true;
+          status_ok_ = true;
+          status_msg_ = "Cubemap probe placed (Scroll = Z space, Drag = X/Y, then Generate)";
+        } else {
+          CustomPointLight nl{};
+          nl.name = "Pointlight " + std::to_string(mgr.GetLightCount() + 1);
+          nl.pos[0] = hit_pos[0];
+          nl.pos[1] = hit_pos[1];
+          nl.pos[2] = hit_pos[2];
+          selected_idx_ = mgr.AddLight(nl, bridge);
+          place_mode_ = false;
+          status_ok_ = true;
+          status_msg_ = "Created " + nl.name + " (Scroll wheel to move in Z space)";
+        }
       }
     }
 
@@ -7997,55 +8513,129 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
       selected_idx_ = lights.size() - 1;
     }
 
+    rex::gpu::AcfaPointLightSnapshot native_snap{};
+    const bool have_native = bridge->TryReadNativePointLights(native_snap);
+    const bool native_disabled =
+        bridge->disable_native_point_lights.load(std::memory_order_relaxed) != 0u;
+
     ImDrawList* fg = ImGui::GetForegroundDrawList();
 
     // Subtle editor border & top instruction banner.
     fg->AddRect(ImVec2(2.0f, 2.0f), ImVec2(disp.x - 2.0f, disp.y - 2.0f),
-                place_mode_ ? IM_COL32(255, 196, 64, 210) : IM_COL32(92, 212, 255, 180), 0.0f, 0,
+                place_mode_ ? IM_COL32(255, 196, 64, 210) : IM_COL32(72, 245, 120, 195), 0.0f, 0,
                 2.0f);
+    // Helper: select an existing override for a native light, or clone it into a Forward+
+    // replacement light (surgically suppressing the original native slot in the guest shader).
+    auto select_or_override_native = [&](const rex::gpu::AcfaPointLightEntry& nl,
+                                         uint32_t native_idx) {
+      const float npos[3] = {nl.pos_inv_range[0], nl.pos_inv_range[1], nl.pos_inv_range[2]};
+      for (size_t k = 0; k < lights.size(); ++k) {
+        if (!lights[k].overrides_native) continue;
+        const float dx = lights[k].native_origin[0] - npos[0];
+        const float dy = lights[k].native_origin[1] - npos[1];
+        const float dz = lights[k].native_origin[2] - npos[2];
+        if ((dx * dx + dy * dy + dz * dz) <= 4.0f) {
+          selected_idx_ = k;
+          place_mode_ = false;
+          status_ok_ = true;
+          status_msg_ = "Selected existing override: " + lights[k].name;
+          return;
+        }
+      }
+      auto linear_to_srgb = [](float c) -> float {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+      };
+      const float r_lin = std::max(0.0f, nl.color_radius[0]);
+      const float g_lin = std::max(0.0f, nl.color_radius[1]);
+      const float b_lin = std::max(0.0f, nl.color_radius[2]);
+      const float peak = std::max({r_lin, g_lin, b_lin, 1e-4f});
+
+      CustomPointLight cl{};
+      cl.name = "Native Light #" + std::to_string(native_idx + 1u);
+      cl.pos[0] = npos[0];
+      cl.pos[1] = npos[1];
+      cl.pos[2] = npos[2];
+      cl.color[0] = linear_to_srgb(r_lin / peak);
+      cl.color[1] = linear_to_srgb(g_lin / peak);
+      cl.color[2] = linear_to_srgb(b_lin / peak);
+      cl.intensity = std::clamp(peak * 2.5f, 0.25f, 30.0f);
+      cl.radius = std::clamp(nl.color_radius[3], 1.0f, 500.0f);
+      cl.falloff_exp = 0.35f;  // Wide smooth falloff matching native AC:FA pointlights
+      cl.volfog_amount = 0.0f;
+      cl.enabled = true;
+      cl.cast_shadows = false;
+      cl.anim_mode = 0u;
+      cl.overrides_native = true;
+      cl.native_origin[0] = npos[0];
+      cl.native_origin[1] = npos[1];
+      cl.native_origin[2] = npos[2];
+
+      selected_idx_ = mgr.AddLight(cl, bridge);
+      lights = mgr.GetLightsCopy();
+      place_mode_ = false;
+      status_ok_ = true;
+      status_msg_ = "Overriding " + cl.name + " (Configure Shadows/Pulse/Flicker & Save)";
+    };
+
     const char* banner =
-        place_mode_
-            ? "CREATE POINTLIGHT  |  Left-Click anywhere in 3D scene to place  |  ESC to finish"
-            : "POINTLIGHT EDITOR  |  Scroll Wheel = Move Z Space (Shift=fine, Ctrl=fast)  |  "
-              "Left-Drag = Move X/Y  |  ESC to finish";
+        cubemap_place_mode_
+            ? "CREATE CUBEMAP (BPCEM)  |  Click scene to drop probe  |  Scroll = Z Space  |  "
+              "Left-Drag = Move X/Y  |  Click 'Generate Cubemap Here'"
+            : (place_mode_
+                   ? "CREATE POINTLIGHT  |  Click empty scene to place OR click any green globe to "
+                     "select/override  |  ESC to finish"
+                   : "POINTLIGHT EDITOR  |  Click globe = Select/Override  |  Scroll = Z Space  |  "
+                     "Left-Drag = Move X/Y  |  ESC to finish");
     const ImVec2 txt_sz = ImGui::CalcTextSize(banner);
     const float bx0 = (disp.x - txt_sz.x) * 0.5f - 16.0f;
     const float bx1 = (disp.x + txt_sz.x) * 0.5f + 16.0f;
     fg->AddRectFilled(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f), IM_COL32(12, 16, 22, 232), 5.0f);
     fg->AddRect(ImVec2(bx0, 10.0f), ImVec2(bx1, 38.0f),
-                place_mode_ ? IM_COL32(255, 200, 72, 230) : IM_COL32(92, 212, 255, 220), 5.0f, 0,
-                1.5f);
-    fg->AddText(ImVec2(bx0 + 16.0f, 17.0f), IM_COL32(230, 246, 255, 255), banner);
+                cubemap_place_mode_
+                    ? IM_COL32(64, 232, 255, 240)
+                    : (place_mode_ ? IM_COL32(255, 200, 72, 230) : IM_COL32(72, 245, 120, 220)),
+                5.0f, 0, 1.5f);
+    fg->AddText(ImVec2(bx0 + 16.0f, 17.0f), IM_COL32(230, 255, 238, 255), banner);
 
-    // Draw 3D-projected gizmos for all custom point lights on this map.
+    // Draw 3D-projected green wireframe globes for all custom & native point lights in Z space,
+    // plus cyan 3D probe globe & parallax box when placing or inspecting a cubemap.
     std::vector<ImVec2> screen_pts(lights.size(), ImVec2(-1000.0f, -1000.0f));
     std::vector<bool> screen_vis(lights.size(), false);
-    for (size_t i = 0; i < lights.size(); ++i) {
-      ImVec2 pt{};
-      float d = 0.0f;
-      if (project_world(lights[i].pos, pt, d)) {
-        screen_pts[i] = pt;
-        screen_vis[i] = true;
-        const bool is_sel = (i == selected_idx_);
-        const ImU32 col = IM_COL32(
-            static_cast<int>(std::clamp(lights[i].color[0] * 255.0f, 0.0f, 255.0f)),
-            static_cast<int>(std::clamp(lights[i].color[1] * 255.0f, 0.0f, 255.0f)),
-            static_cast<int>(std::clamp(lights[i].color[2] * 255.0f, 0.0f, 255.0f)),
-            lights[i].enabled ? 235 : 95);
-        const float r_core = is_sel ? 10.0f : 7.0f;
-        fg->AddCircleFilled(pt, r_core, col, 24);
-        fg->AddCircle(pt, r_core + 4.0f,
-                      is_sel ? IM_COL32(255, 235, 95, 255) : IM_COL32(220, 235, 255, 180), 32,
-                      is_sel ? 2.5f : 1.5f);
-        if (is_sel) {
-          fg->AddLine(ImVec2(pt.x - 18.0f, pt.y), ImVec2(pt.x + 18.0f, pt.y),
-                      IM_COL32(255, 235, 95, 200), 1.2f);
-          fg->AddLine(ImVec2(pt.x, pt.y - 18.0f), ImVec2(pt.x, pt.y + 18.0f),
-                      IM_COL32(255, 235, 95, 200), 1.2f);
+    const uint32_t nat_vis_cnt =
+        have_native ? std::min(native_snap.light_count, rex::gpu::AcfaPointLightSnapshot::kMaxLights)
+                    : 0u;
+    std::vector<ImVec2> native_pts(nat_vis_cnt, ImVec2(-1000.0f, -1000.0f));
+    std::vector<bool> native_vis(nat_vis_cnt, false);
+    if (have_cam) {
+      DrawAllPointLightGlobes3D(fg, cam, disp, lights, selected_idx_, !lights.empty(),
+                                have_native ? &native_snap : nullptr, show_outer_all_,
+                                show_native_lights_, native_disabled, &screen_pts, &screen_vis,
+                                &native_pts, &native_vis, true);
+      if (cubemap_place_mode_ && cube_pos_initialized_) {
+        const float box_c[3] = {cube_pos_[0] + cube_box_offset_[0],
+                                cube_pos_[1] + cube_box_offset_[1],
+                                cube_pos_[2] + cube_box_offset_[2]};
+        DrawWireframeBox3D(fg, cam, disp, box_c, cube_box_extents_, cube_box_yaw_deg_,
+                           IM_COL32(72, 235, 255, 165), 1.5f);
+        DrawWireframeGlobe3D(fg, cam, disp, cube_pos_, 1.8f, IM_COL32(95, 248, 255, 255),
+                             IM_COL32(45, 200, 240, 210), 1.8f, 2, 5, 22);
+        ImVec2 cpt{};
+        float cd = 0.0f;
+        if (ProjectWorldPoint3D(cam, disp, cube_pos_, cpt, cd)) {
+          fg->AddCircleFilled(cpt, 5.0f, IM_COL32(120, 255, 255, 255), 16);
+          char clbl[96];
+          std::snprintf(clbl, sizeof(clbl), "CUBEMAP PROBE (%.1fm)", cd);
+          fg->AddText(ImVec2(cpt.x + 12.0f, cpt.y - 8.0f), IM_COL32(150, 250, 255, 255), clbl);
         }
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "#%zu (%.1fm)", i + 1, d);
-        fg->AddText(ImVec2(pt.x + 14.0f, pt.y - 8.0f), IM_COL32(245, 248, 255, 240), lbl);
+      } else if (!cube_selected_name_.empty()) {
+        SavedCubemapEntry sel_cm{};
+        if (AcfaCubemapManager::Get().FindByName(cube_selected_name_, sel_cm)) {
+          DrawWireframeBox3D(fg, cam, disp, sel_cm.box_center, sel_cm.box_extents,
+                             sel_cm.box_yaw_deg, IM_COL32(255, 215, 90, 170), 1.5f);
+          DrawWireframeGlobe3D(fg, cam, disp, sel_cm.probe_pos, 1.5f, IM_COL32(90, 240, 255, 240),
+                               IM_COL32(45, 190, 235, 190), 1.5f, 2, 4, 18);
+        }
       }
     }
 
@@ -8060,53 +8650,117 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
       const bool hovered = ImGui::IsItemHovered();
 
       if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        // Check if clicking an existing light gizmo first.
-        size_t hit_idx = SIZE_MAX;
-        float best_d2 = 22.0f * 22.0f;
-        for (size_t i = 0; i < lights.size(); ++i) {
-          if (!screen_vis[i]) continue;
-          const float dx = io.MousePos.x - screen_pts[i].x;
-          const float dy = io.MousePos.y - screen_pts[i].y;
-          const float d2 = dx * dx + dy * dy;
-          if (d2 < best_d2) {
-            best_d2 = d2;
-            hit_idx = i;
+        if (cubemap_place_mode_) {
+          // Check if clicking near the existing cubemap probe globe to drag X/Y, else drop at scene depth!
+          bool hit_probe = false;
+          if (have_cam && cube_pos_initialized_) {
+            ImVec2 cpt{};
+            float cd = 0.0f;
+            if (ProjectWorldPoint3D(cam, disp, cube_pos_, cpt, cd)) {
+              const float dx = io.MousePos.x - cpt.x;
+              const float dy = io.MousePos.y - cpt.y;
+              if (dx * dx + dy * dy < 36.0f * 36.0f) {
+                hit_probe = true;
+              }
+            }
           }
-        }
-        if (hit_idx != SIZE_MAX && !place_mode_) {
-          selected_idx_ = hit_idx;
-          dragging_xy_ = true;
-        } else if (place_mode_) {
-          pending_click_u_ = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
-          pending_click_v_ = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
-          pending_probe_seq_ = RequestLivePixelProbeUv(pending_click_u_, pending_click_v_);
-        } else if (!lights.empty()) {
-          dragging_xy_ = true;
+          if (hit_probe) {
+            dragging_xy_ = true;
+          } else {
+            pending_click_u_ = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+            pending_click_v_ = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+            pending_probe_seq_ = RequestLivePixelProbeUv(pending_click_u_, pending_click_v_);
+            dragging_xy_ = true;
+          }
+        } else {
+          // 1. Check if clicking an existing custom / overridden pointlight globe first.
+          size_t hit_idx = SIZE_MAX;
+          float best_d2 = 28.0f * 28.0f;
+          for (size_t i = 0; i < lights.size(); ++i) {
+            if (!screen_vis[i]) continue;
+            const float dx = io.MousePos.x - screen_pts[i].x;
+            const float dy = io.MousePos.y - screen_pts[i].y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+              best_d2 = d2;
+              hit_idx = i;
+            }
+          }
+          // 2. Check if clicking an un-overridden native scene pointlight globe.
+          uint32_t hit_native = UINT32_MAX;
+          float best_nat_d2 = 34.0f * 34.0f;
+          if (hit_idx == SIZE_MAX && show_native_lights_ && have_native) {
+            for (uint32_t i = 0u; i < nat_vis_cnt; ++i) {
+              if (!native_vis[i]) continue;
+              const float dx = io.MousePos.x - native_pts[i].x;
+              const float dy = io.MousePos.y - native_pts[i].y;
+              const float d2 = dx * dx + dy * dy;
+              if (d2 < best_nat_d2) {
+                best_nat_d2 = d2;
+                hit_native = i;
+              }
+            }
+          }
+
+          if (hit_idx != SIZE_MAX) {
+            selected_idx_ = hit_idx;
+            place_mode_ = false;
+            dragging_xy_ = true;
+          } else if (hit_native != UINT32_MAX) {
+            select_or_override_native(native_snap.lights[hit_native], hit_native);
+          } else if (place_mode_) {
+            pending_click_u_ = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+            pending_click_v_ = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+            pending_probe_seq_ = RequestLivePixelProbeUv(pending_click_u_, pending_click_v_);
+          } else if (!lights.empty()) {
+            dragging_xy_ = true;
+          }
         }
       }
 
-      // Left-drag repositions the selected light along its current camera Z-depth plane.
-      if (dragging_xy_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && !lights.empty() &&
-          have_cam) {
-        CustomPointLight l = lights[selected_idx_];
-        const float rx = l.pos[0] - cam.cam_pos[0];
-        const float ry = l.pos[1] - cam.cam_pos[1];
-        const float rz = l.pos[2] - cam.cam_pos[2];
-        const float cur_z = std::max(
-            1.0f, rx * cam.cam_forward[0] + ry * cam.cam_forward[1] + rz * cam.cam_forward[2]);
-        const float u = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
-        const float v = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
-        float rdir[3]{};
-        if (screen_ray_dir(u, v, rdir)) {
-          const float denom =
-              rdir[0] * cam.cam_forward[0] + rdir[1] * cam.cam_forward[1] + rdir[2] * cam.cam_forward[2];
-          if (denom > 0.05f) {
-            const float t = cur_z / denom;
-            l.pos[0] = cam.cam_pos[0] + rdir[0] * t;
-            l.pos[1] = cam.cam_pos[1] + rdir[1] * t;
-            l.pos[2] = cam.cam_pos[2] + rdir[2] * t;
-            mgr.UpdateLight(selected_idx_, l, bridge);
-            lights[selected_idx_] = l;
+      // Left-drag repositions the cubemap probe or selected light along its current camera Z-depth plane.
+      if (dragging_xy_ && ImGui::IsMouseDown(ImGuiMouseButton_Left) && have_cam &&
+          pending_probe_seq_ == 0u) {
+        if (cubemap_place_mode_ && cube_pos_initialized_) {
+          const float rx = cube_pos_[0] - cam.cam_pos[0];
+          const float ry = cube_pos_[1] - cam.cam_pos[1];
+          const float rz = cube_pos_[2] - cam.cam_pos[2];
+          const float cur_z = std::max(
+              1.0f, rx * cam.cam_forward[0] + ry * cam.cam_forward[1] + rz * cam.cam_forward[2]);
+          const float u = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+          const float v = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+          float rdir[3]{};
+          if (screen_ray_dir(u, v, rdir)) {
+            const float denom = rdir[0] * cam.cam_forward[0] + rdir[1] * cam.cam_forward[1] +
+                                rdir[2] * cam.cam_forward[2];
+            if (denom > 0.05f) {
+              const float t = cur_z / denom;
+              cube_pos_[0] = cam.cam_pos[0] + rdir[0] * t;
+              cube_pos_[1] = cam.cam_pos[1] + rdir[1] * t;
+              cube_pos_[2] = cam.cam_pos[2] + rdir[2] * t;
+            }
+          }
+        } else if (!cubemap_place_mode_ && !lights.empty()) {
+          CustomPointLight l = lights[selected_idx_];
+          const float rx = l.pos[0] - cam.cam_pos[0];
+          const float ry = l.pos[1] - cam.cam_pos[1];
+          const float rz = l.pos[2] - cam.cam_pos[2];
+          const float cur_z = std::max(
+              1.0f, rx * cam.cam_forward[0] + ry * cam.cam_forward[1] + rz * cam.cam_forward[2]);
+          const float u = (disp.x > 1.0f) ? std::clamp(io.MousePos.x / disp.x, 0.0f, 1.0f) : 0.5f;
+          const float v = (disp.y > 1.0f) ? std::clamp(io.MousePos.y / disp.y, 0.0f, 1.0f) : 0.5f;
+          float rdir[3]{};
+          if (screen_ray_dir(u, v, rdir)) {
+            const float denom =
+                rdir[0] * cam.cam_forward[0] + rdir[1] * cam.cam_forward[1] + rdir[2] * cam.cam_forward[2];
+            if (denom > 0.05f) {
+              const float t = cur_z / denom;
+              l.pos[0] = cam.cam_pos[0] + rdir[0] * t;
+              l.pos[1] = cam.cam_pos[1] + rdir[1] * t;
+              l.pos[2] = cam.cam_pos[2] + rdir[2] * t;
+              mgr.UpdateLight(selected_idx_, l, bridge);
+              lights[selected_idx_] = l;
+            }
           }
         }
       }
@@ -8114,28 +8768,48 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
         dragging_xy_ = false;
       }
 
-      // Mouse wheel moves the selected light smoothly forward/backward in Z space!
-      if (hovered && std::abs(io.MouseWheel) > 1e-4f && !lights.empty() && have_cam) {
-        CustomPointLight l = lights[selected_idx_];
-        float dx = l.pos[0] - cam.cam_pos[0];
-        float dy = l.pos[1] - cam.cam_pos[1];
-        float dz = l.pos[2] - cam.cam_pos[2];
-        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-        float dir_x = cam.cam_forward[0], dir_y = cam.cam_forward[1], dir_z = cam.cam_forward[2];
-        if (dist > 0.25f) {
-          dir_x = dx / dist;
-          dir_y = dy / dist;
-          dir_z = dz / dist;
+      // Mouse wheel moves the cubemap probe or selected light smoothly forward/backward in Z space!
+      if (hovered && std::abs(io.MouseWheel) > 1e-4f && have_cam) {
+        if (cubemap_place_mode_ && cube_pos_initialized_) {
+          float dx = cube_pos_[0] - cam.cam_pos[0];
+          float dy = cube_pos_[1] - cam.cam_pos[1];
+          float dz = cube_pos_[2] - cam.cam_pos[2];
+          const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          float dir_x = cam.cam_forward[0], dir_y = cam.cam_forward[1], dir_z = cam.cam_forward[2];
+          if (dist > 0.25f) {
+            dir_x = dx / dist;
+            dir_y = dy / dist;
+            dir_z = dz / dist;
+          }
+          float step = std::max(0.5f, dist * 0.07f);
+          if (io.KeyShift) step *= 0.25f;
+          if (io.KeyCtrl) step *= 3.0f;
+          const float new_dist = std::clamp(dist + io.MouseWheel * step, 1.0f, 2000.0f);
+          cube_pos_[0] = cam.cam_pos[0] + dir_x * new_dist;
+          cube_pos_[1] = cam.cam_pos[1] + dir_y * new_dist;
+          cube_pos_[2] = cam.cam_pos[2] + dir_z * new_dist;
+        } else if (!cubemap_place_mode_ && !lights.empty()) {
+          CustomPointLight l = lights[selected_idx_];
+          float dx = l.pos[0] - cam.cam_pos[0];
+          float dy = l.pos[1] - cam.cam_pos[1];
+          float dz = l.pos[2] - cam.cam_pos[2];
+          const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+          float dir_x = cam.cam_forward[0], dir_y = cam.cam_forward[1], dir_z = cam.cam_forward[2];
+          if (dist > 0.25f) {
+            dir_x = dx / dist;
+            dir_y = dy / dist;
+            dir_z = dz / dist;
+          }
+          float step = std::max(0.5f, dist * 0.07f);
+          if (io.KeyShift) step *= 0.25f;
+          if (io.KeyCtrl) step *= 3.0f;
+          const float new_dist = std::clamp(dist + io.MouseWheel * step, 1.0f, 2000.0f);
+          l.pos[0] = cam.cam_pos[0] + dir_x * new_dist;
+          l.pos[1] = cam.cam_pos[1] + dir_y * new_dist;
+          l.pos[2] = cam.cam_pos[2] + dir_z * new_dist;
+          mgr.UpdateLight(selected_idx_, l, bridge);
+          lights[selected_idx_] = l;
         }
-        float step = std::max(0.5f, dist * 0.07f);
-        if (io.KeyShift) step *= 0.25f;
-        if (io.KeyCtrl) step *= 3.0f;
-        const float new_dist = std::clamp(dist + io.MouseWheel * step, 1.0f, 2000.0f);
-        l.pos[0] = cam.cam_pos[0] + dir_x * new_dist;
-        l.pos[1] = cam.cam_pos[1] + dir_y * new_dist;
-        l.pos[2] = cam.cam_pos[2] + dir_z * new_dist;
-        mgr.UpdateLight(selected_idx_, l, bridge);
-        lights[selected_idx_] = l;
       }
     }
     ImGui::End();
@@ -8149,24 +8823,114 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
       ImGui::Text("Map: %s (%s)", mgr.GetActiveMapName().c_str(), mgr.GetActiveMapId().c_str());
 
-      if (place_mode_) {
+      if (place_mode_ && !cubemap_place_mode_) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.52f, 0.10f, 1.0f));
-        if (ImGui::Button("Click Scene to Place... (Cancel)")) {
+        if (ImGui::Button("Click Scene... (Cancel)")) {
           place_mode_ = false;
         }
         ImGui::PopStyleColor();
       } else {
-        if (ImGui::Button("+ Create Pointlight (Click Scene)")) {
+        if (ImGui::Button("+ Create Pointlight")) {
           place_mode_ = true;
+          cubemap_place_mode_ = false;
           status_msg_.clear();
         }
+      }
+      ImGui::SameLine();
+      if (cubemap_place_mode_) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.58f, 0.68f, 1.0f));
+        if (ImGui::Button("Cancel Cubemap")) {
+          if (cube_capture_req_seq_ == 0u) cubemap_place_mode_ = false;
+        }
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.44f, 0.58f, 1.0f));
+        if (ImGui::Button("+ Create Cubemap")) {
+          cubemap_place_mode_ = true;
+          place_mode_ = false;
+          cube_selected_name_.clear();
+          if (have_cam) {
+            cube_pos_[0] = cam.cam_pos[0] + cam.cam_forward[0] * 14.0f;
+            cube_pos_[1] = cam.cam_pos[1] + cam.cam_forward[1] * 14.0f;
+            cube_pos_[2] = cam.cam_pos[2] + cam.cam_forward[2] * 14.0f;
+            cube_pos_initialized_ = true;
+          }
+          status_ok_ = true;
+          status_msg_ = "Pick spot in Z-space (Click/Drag/Scroll), then click Generate Cubemap Here.";
+        }
+        ImGui::PopStyleColor();
       }
       ImGui::SameLine();
       if (ImGui::Button("Done (ESC)")) {
         ImGui::End();
         ImGui::PopStyleColor(2);
+        OnClose();
         ui_.ShowOverlay("acfa_debug", true);
         return false;
+      }
+
+      if (cubemap_place_mode_) {
+        ImGui::SeparatorText("Create Parallax Cubemap (BPCEM)");
+        ImGui::TextDisabled("Click scene to drop, Scroll = Z space, Drag = X/Y");
+        if (have_cam && cube_pos_initialized_) {
+          const float cdx = cube_pos_[0] - cam.cam_pos[0];
+          const float cdy = cube_pos_[1] - cam.cam_pos[1];
+          const float cdz = cube_pos_[2] - cam.cam_pos[2];
+          const float cdist = std::sqrt(cdx * cdx + cdy * cdy + cdz * cdz);
+          ImGui::TextColored(cdist > 150.0f ? ImVec4(1.0f, 0.45f, 0.35f, 1.0f)
+                                            : ImVec4(0.42f, 0.94f, 1.0f, 1.0f),
+                             "Distance from camera: %.1f m%s", cdist,
+                             cdist > 150.0f ? " (VERY FAR!)" : "");
+        }
+        if (have_cam) {
+          if (ImGui::SmallButton("Snap to Camera")) {
+            cube_pos_[0] = cam.cam_pos[0];
+            cube_pos_[1] = cam.cam_pos[1];
+            cube_pos_[2] = cam.cam_pos[2];
+            cube_pos_initialized_ = true;
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Snap 12m Ahead")) {
+            cube_pos_[0] = cam.cam_pos[0] + cam.cam_forward[0] * 12.0f;
+            cube_pos_[1] = cam.cam_pos[1] + cam.cam_forward[1] * 12.0f;
+            cube_pos_[2] = cam.cam_pos[2] + cam.cam_forward[2] * 12.0f;
+            cube_pos_initialized_ = true;
+          }
+        }
+        ImGui::DragFloat3("Probe XYZ", cube_pos_, 0.5f, -50000.0f, 50000.0f, "%.1f");
+        ImGui::DragFloat3("Room Half-Size (m)", cube_box_extents_, 1.0f, 5.0f, 500.0f, "%.1f m");
+        ImGui::SetItemTooltip(
+            "Parallax correction room box half-extents (X, Y, Z) matching the surrounding walls.");
+        ImGui::DragFloat3("Box Offset (m)", cube_box_offset_, 0.5f, -200.0f, 200.0f, "%.1f m");
+        ImGui::SliderFloat("Box Yaw (deg)", &cube_box_yaw_deg_, -180.0f, 180.0f, "%.1f deg");
+        ImGui::SliderFloat("Parallax Edge Fade (m)", &cube_edge_fade_, 1.0f, 100.0f, "%.1f m");
+
+        if (cube_capture_req_seq_ != 0u) {
+          const uint32_t f = bridge->cubemap_capture_face.load(std::memory_order_relaxed);
+          ImGui::BeginDisabled();
+          char cap_lbl[64];
+          std::snprintf(cap_lbl, sizeof(cap_lbl), "Capturing 6 HDR Faces (%u/6)...",
+                        std::min(f + 1u, 6u));
+          ImGui::Button(cap_lbl, ImVec2(-1.0f, 0.0f));
+          ImGui::EndDisabled();
+        } else {
+          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.62f, 0.34f, 1.0f));
+          if (ImGui::Button("Generate Cubemap Here (512x512 HDR)", ImVec2(-1.0f, 0.0f))) {
+            cube_capture_req_seq_ =
+                AcfaCubemapManager::Get().StartCaptureAt(cube_pos_, bridge);
+            status_ok_ = true;
+            status_msg_ = "Capturing 6 clean HDR faces (actors hidden)...";
+          }
+          ImGui::PopStyleColor();
+        }
+      }
+
+      ImGui::Checkbox("Show Outer Radius Globes (All)", &show_outer_all_);
+      ImGui::Checkbox("Show Native Scene Pointlights", &show_native_lights_);
+      bool keep_globes = bridge->show_pointlight_globes.load(std::memory_order_relaxed) != 0u;
+      if (ImGui::Checkbox("Keep 3D Globes Visible in Game", &keep_globes)) {
+        bridge->show_pointlight_globes.store(keep_globes ? 1u : 0u, std::memory_order_relaxed);
+        ui_.ShowOverlay("acfa_pointlight_globes", keep_globes);
       }
 
       if (!lights.empty()) {
@@ -8186,6 +8950,12 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
 
         CustomPointLight l = lights[selected_idx_];
         bool changed = false;
+
+        if (l.overrides_native) {
+          ImGui::TextColored(ImVec4(0.35f, 0.96f, 0.72f, 1.0f),
+                             "Overrides Native Light @ (%.0f, %.0f, %.0f)", l.native_origin[0],
+                             l.native_origin[1], l.native_origin[2]);
+        }
 
         char name_buf[64]{};
         std::snprintf(name_buf, sizeof(name_buf), "%s", l.name.c_str());
@@ -8209,7 +8979,8 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
           }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Delete")) {
+        if (ImGui::Button(l.overrides_native ? "Restore Native" : "Delete")) {
+          const bool was_ovr = l.overrides_native;
           mgr.RemoveLight(selected_idx_, bridge);
           lights = mgr.GetLightsCopy();
           if (selected_idx_ >= lights.size() && !lights.empty()) {
@@ -8219,7 +8990,8 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
             l = lights[selected_idx_];
           }
           status_ok_ = true;
-          status_msg_ = "Deleted pointlight (unsaved)";
+          status_msg_ = was_ovr ? "Restored original native pointlight (unsaved)"
+                                : "Deleted pointlight (unsaved)";
           changed = false;
         }
 
@@ -8273,6 +9045,110 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
           ImGui::SetItemTooltip(
               "Controls volumetric fog glow & light scatter injected around this pointlight.");
 
+          // ==================== LOCAL SHADOWS (DXR 1.1) ====================
+          ImGui::SeparatorText("Local Shadows (DXR 1.1)");
+          const bool dxr_ok = bridge->dxr_supported.load(std::memory_order_relaxed) != 0u;
+          ImGui::BeginDisabled(!dxr_ok);
+          if (ImGui::Checkbox("Cast Local Shadows", &l.cast_shadows)) {
+            changed = true;
+          }
+          ImGui::EndDisabled();
+          ImGui::SetItemTooltip(
+              dxr_ok ? "Traces DXR 1.1 local shadows from this pointlight against all static map "
+                       "geometry and dynamic actors (up to 16 shadowed lights per map)."
+                     : "Requires DXR 1.1 hardware raytracing support.");
+          if (l.cast_shadows && dxr_ok) {
+            if (ImGui::SliderFloat("Shadow Softness (m)", &l.shadow_source_radius, 0.02f, 4.0f,
+                                   "%.2f m", ImGuiSliderFlags_Logarithmic)) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Physical light emitter sphere radius: smaller = crisp hard shadows, larger = "
+                "soft contact-hardening penumbras.");
+            if (ImGui::SliderFloat("Shadow Bias (m)", &l.shadow_bias, 0.01f, 1.50f, "%.2f m",
+                                   ImGuiSliderFlags_Logarithmic)) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Surface normal origin bias to prevent self-shadow acne on curved/tessellated surfaces.");
+            if (ImGui::SliderFloat("Shadow Darkness", &l.shadow_darkness, 0.0f, 2.0f, "%.2f")) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "0.00-1.00 = direct light shadow (1.00 = pitch-black direct shadow); "
+                "1.00-2.00 = extra ambient/GI shadow contrast.");
+            if (ImGui::SliderFloat("Shadow Max Dist (m)", &l.shadow_max_dist, 0.0f, 300.0f,
+                                   l.shadow_max_dist < 0.1f ? "Full Radius" : "%.1f m")) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip("0 = trace up to full Falloff Radius, or set a tighter cap.");
+
+            const uint32_t cur_spp = bridge->fplus_shadow_samples.load(std::memory_order_relaxed);
+            int sh_q = (cur_spp <= 1u) ? 0 : ((cur_spp <= 2u) ? 1 : 2);
+            const char* sh_q_items[] = {"Fast (1 Ray)", "Balanced (2 Rays)", "Ultra (4 Rays)"};
+            if (ImGui::Combo("Global Shadow Quality", &sh_q, sh_q_items, 3)) {
+              const uint32_t spp_vals[3] = {1u, 2u, 4u};
+              bridge->fplus_shadow_samples.store(spp_vals[sh_q], std::memory_order_relaxed);
+            }
+            bool sh_blur = bridge->fplus_shadow_blur_enabled.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Soft Penumbra Filter", &sh_blur)) {
+              bridge->fplus_shadow_blur_enabled.store(sh_blur ? 1u : 0u, std::memory_order_relaxed);
+            }
+            ImGui::SameLine();
+            bool sh_vf = bridge->fplus_shadow_volfog.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("VolFog Shadows", &sh_vf)) {
+              bridge->fplus_shadow_volfog.store(sh_vf ? 1u : 0u, std::memory_order_relaxed);
+            }
+          }
+
+          // ==================== LIGHT ANIMATION (PULSE / FLICKER) ====================
+          ImGui::SeparatorText("Light Animation");
+          int anim_mode_i = static_cast<int>(std::min(l.anim_mode, 3u));
+          const char* anim_items[] = {"Steady (Static)", "Slow Pulse", "Fast Pulse", "Flicker"};
+          if (ImGui::Combo("Animation Mode", &anim_mode_i, anim_items, 4)) {
+            l.anim_mode = static_cast<uint32_t>(anim_mode_i);
+            if (l.anim_mode == 1u) {
+              l.anim_speed = 0.45f;
+              l.anim_depth = 0.70f;
+              l.anim_roughness = 0.15f;
+            } else if (l.anim_mode == 2u) {
+              l.anim_speed = 2.60f;
+              l.anim_depth = 0.88f;
+              l.anim_roughness = 0.65f;
+            } else if (l.anim_mode == 3u) {
+              l.anim_speed = 1.60f;
+              l.anim_depth = 0.75f;
+              l.anim_roughness = 0.65f;
+            }
+            changed = true;
+          }
+          if (l.anim_mode != 0u) {
+            const bool is_flicker = (l.anim_mode == 3u);
+            if (ImGui::SliderFloat(is_flicker ? "Flicker Speed" : "Pulse Speed (Hz)",
+                                   &l.anim_speed, 0.05f, 15.0f,
+                                   is_flicker ? "%.2fx" : "%.2f Hz",
+                                   ImGuiSliderFlags_Logarithmic)) {
+              changed = true;
+            }
+            if (ImGui::SliderFloat("Intensity Range (Depth)", &l.anim_depth, 0.0f, 1.0f, "%.2f")) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "0.0 = steady, 0.5 = dips to 50%% brightness, 1.0 = dips all the way to off.");
+            if (ImGui::SliderFloat(is_flicker ? "Flicker Chaos" : "Pulse Shape (Sine->Beacon)",
+                                   &l.anim_roughness, 0.0f, 1.0f, "%.2f")) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip(
+                is_flicker ? "0.0 = gentle candle/arc waver, 0.5 = unstable lamp, 1.0 = dying "
+                             "fluorescent tube with sudden dropouts."
+                           : "0.0 = smooth breathing sine wave, 1.0 = crisp industrial beacon.");
+            if (ImGui::SliderFloat("Phase / Seed Offset", &l.anim_phase, 0.0f, 1.0f, "%.2f")) {
+              changed = true;
+            }
+            ImGui::SetItemTooltip("Offset timing or flicker pattern so nearby lights aren't identical.");
+          }
+
           if (changed) {
             mgr.UpdateLight(selected_idx_, l, bridge);
           }
@@ -8280,6 +9156,143 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
       } else {
         ImGui::TextDisabled("No custom pointlights on this map yet.");
         ImGui::TextDisabled("Click anywhere in the 3D scene to create one!");
+      }
+
+      ImGui::Separator();
+      const uint32_t nat_cnt = have_native ? native_snap.light_count : 0u;
+      char nat_hdr[64];
+      std::snprintf(nat_hdr, sizeof(nat_hdr), "Native Scene Lights (%u Point + Fill)###NatLightsHdr",
+                    nat_cnt);
+      if (ImGui::TreeNode(nat_hdr)) {
+        const bool fill_valid =
+            bridge->native_fill_light_valid.load(std::memory_order_relaxed) != 0u;
+        if (fill_valid) {
+          const float fdx = bridge->native_fill_dir_x.load(std::memory_order_relaxed);
+          const float fdy = bridge->native_fill_dir_y.load(std::memory_order_relaxed);
+          const float fdz = bridge->native_fill_dir_z.load(std::memory_order_relaxed);
+          const float fcr = bridge->native_fill_color_r.load(std::memory_order_relaxed);
+          const float fcg = bridge->native_fill_color_g.load(std::memory_order_relaxed);
+          const float fcb = bridge->native_fill_color_b.load(std::memory_order_relaxed);
+          ImGui::ColorButton("##pl_fill_sw",
+                             ImVec4(std::clamp(fcr, 0.0f, 1.0f), std::clamp(fcg, 0.0f, 1.0f),
+                                    std::clamp(fcb, 0.0f, 1.0f), 1.0f),
+                             ImGuiColorEditFlags_NoTooltip, ImVec2(14.0f, 14.0f));
+          ImGui::SameLine();
+          ImGui::Text("Fill (c68): (%.2f,%.2f,%.2f)", fcr, fcg, fcb);
+          ImGui::TextDisabled("  Dir (c65): (%.2f, %.2f, %.2f)", fdx, fdy, fdz);
+        } else {
+          ImGui::TextDisabled("Directional Fill (c65/c68): None detected");
+        }
+        bool dis_fill = bridge->disable_native_fill_light.load(std::memory_order_relaxed) != 0u;
+        if (ImGui::Checkbox("Disable Native Fill Light", &dis_fill)) {
+          bridge->disable_native_fill_light.store(dis_fill ? 1u : 0u, std::memory_order_relaxed);
+        }
+        if (!dis_fill) {
+          float fscale = bridge->native_fill_light_scale.load(std::memory_order_relaxed);
+          if (ImGui::SliderFloat("Fill Light Scale", &fscale, 0.0f, 2.0f, "%.2f")) {
+            bridge->native_fill_light_scale.store(fscale, std::memory_order_relaxed);
+          }
+        }
+        bool dis_nat_pt =
+            bridge->disable_native_point_lights.load(std::memory_order_relaxed) != 0u;
+        if (ImGui::Checkbox("Disable Native Point Lights", &dis_nat_pt)) {
+          bridge->disable_native_point_lights.store(dis_nat_pt ? 1u : 0u,
+                                                    std::memory_order_relaxed);
+        }
+        if (nat_cnt > 0u) {
+          const uint32_t show_cnt = std::min(nat_cnt, 16u);
+          for (uint32_t i = 0; i < show_cnt; ++i) {
+            const auto& nl = native_snap.lights[i];
+            const float max_c =
+                std::max({nl.color_radius[0], nl.color_radius[1], nl.color_radius[2], 1.0f});
+            bool already_ovr = false;
+            for (const auto& cl : lights) {
+              if (!cl.overrides_native) continue;
+              const float dx = cl.native_origin[0] - nl.pos_inv_range[0];
+              const float dy = cl.native_origin[1] - nl.pos_inv_range[1];
+              const float dz = cl.native_origin[2] - nl.pos_inv_range[2];
+              if ((dx * dx + dy * dy + dz * dz) <= 4.0f) {
+                already_ovr = true;
+                break;
+              }
+            }
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::ColorButton("##nat_pt_sw",
+                               ImVec4(nl.color_radius[0] / max_c, nl.color_radius[1] / max_c,
+                                      nl.color_radius[2] / max_c, 1.0f),
+                               ImGuiColorEditFlags_NoTooltip, ImVec2(12.0f, 12.0f));
+            ImGui::SameLine();
+            char nbtn[96];
+            std::snprintf(nbtn, sizeof(nbtn), "#%u (%.0f,%.0f,%.0f) R=%.0fm [%s]##nat_ovr",
+                          i + 1u, nl.pos_inv_range[0], nl.pos_inv_range[1], nl.pos_inv_range[2],
+                          nl.color_radius[3], already_ovr ? "Edit Override" : "Override");
+            if (ImGui::SmallButton(nbtn)) {
+              select_or_override_native(nl, i);
+            }
+            ImGui::PopID();
+          }
+          if (nat_cnt > show_cnt) {
+            ImGui::TextDisabled("... +%u more native point lights", nat_cnt - show_cnt);
+          }
+        } else {
+          ImGui::TextDisabled("No active native point lights in current view.");
+        }
+        ImGui::TreePop();
+      }
+
+      ImGui::Separator();
+      const auto saved_cubes = AcfaCubemapManager::Get().GetAllSortedByRecency();
+      char cm_hdr[64];
+      std::snprintf(cm_hdr, sizeof(cm_hdr), "Saved Cubemaps (%zu)###SavedCubesHdr",
+                    saved_cubes.size());
+      if (ImGui::TreeNode(cm_hdr)) {
+        if (saved_cubes.empty()) {
+          ImGui::TextDisabled("No cubemaps saved yet. Click '+ Create Cubemap' above!");
+        } else {
+          for (size_t ci = 0; ci < saved_cubes.size(); ++ci) {
+            const auto& cm = saved_cubes[ci];
+            const bool is_sel = (cube_selected_name_ == cm.name);
+            char row[160];
+            std::snprintf(row, sizeof(row), "%s  [%s]##cm_%zu", cm.name.c_str(),
+                          cm.map_id.empty() ? "global" : cm.map_id.c_str(), ci);
+            if (ImGui::Selectable(row, is_sel)) {
+              cube_selected_name_ = is_sel ? std::string() : cm.name;
+            }
+          }
+          if (!cube_selected_name_.empty()) {
+            SavedCubemapEntry edit_cm{};
+            if (AcfaCubemapManager::Get().FindByName(cube_selected_name_, edit_cm)) {
+              ImGui::Separator();
+              ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.0f, 1.0f), "Parallax Box: %s",
+                                 edit_cm.name.c_str());
+              bool cm_changed = false;
+              cm_changed |= ImGui::DragFloat3("Box Center##cm_bc", edit_cm.box_center, 0.5f,
+                                              -50000.0f, 50000.0f, "%.1f");
+              cm_changed |= ImGui::DragFloat3("Half-Extents##cm_be", edit_cm.box_extents, 0.5f,
+                                              2.0f, 500.0f, "%.1f m");
+              cm_changed |= ImGui::SliderFloat("Box Yaw##cm_by", &edit_cm.box_yaw_deg, -180.0f,
+                                               180.0f, "%.1f deg");
+              cm_changed |= ImGui::SliderFloat("Edge Fade (m)##cm_ef", &edit_cm.edge_fade, 1.0f,
+                                               100.0f, "%.1f m");
+              if (cm_changed) {
+                AcfaCubemapManager::Get().UpdateEntryParallax(
+                    edit_cm.name, edit_cm.box_center, edit_cm.box_extents, edit_cm.box_yaw_deg,
+                    edit_cm.edge_fade, bridge);
+              }
+              ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 1.0f));
+              if (ImGui::SmallButton("Delete Cubemap")) {
+                const std::string del_name = edit_cm.name;
+                AcfaCubemapManager::Get().DeleteEntry(del_name, bridge);
+                AcfaMaterialStudioManager::Get().PublishToBridge(bridge);
+                cube_selected_name_.clear();
+                status_ok_ = true;
+                status_msg_ = "Deleted cubemap '" + del_name + "'";
+              }
+              ImGui::PopStyleColor();
+            }
+          }
+        }
+        ImGui::TreePop();
       }
 
       ImGui::Separator();
@@ -8307,18 +9320,87 @@ class AcfaPointLightEditorOverlay final : public rex::ui::DialogBase {
     }
     ImGui::End();
     ImGui::PopStyleColor(2);
+
+    // Modal dialog: Name & Save Cubemap (opens automatically after 6-face GPU capture completes).
+    if (cube_open_name_modal_) {
+      ImGui::OpenPopup("Name & Save Cubemap");
+      cube_open_name_modal_ = false;
+    }
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Appearing,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Name & Save Cubemap", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::TextWrapped(
+          "Enter a name for this 512x512 HDR parallax cubemap. It will be saved to disk and "
+          "available in Material Studio under 'Apply Cubemap'.");
+      ImGui::Spacing();
+      if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+      }
+      bool submit_now = ImGui::InputText("Cubemap Name", cube_name_buf_, sizeof(cube_name_buf_),
+                                         ImGuiInputTextFlags_EnterReturnsTrue);
+      ImGui::Spacing();
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.62f, 0.34f, 1.0f));
+      if (ImGui::Button("Submit", ImVec2(120.0f, 0.0f))) {
+        submit_now = true;
+      }
+      ImGui::PopStyleColor();
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel", ImVec2(100.0f, 0.0f))) {
+        cube_ready_done_seq_ = 0u;
+        ImGui::CloseCurrentPopup();
+      }
+      if (submit_now) {
+        const float box_c[3] = {cube_pos_[0] + cube_box_offset_[0],
+                                cube_pos_[1] + cube_box_offset_[1],
+                                cube_pos_[2] + cube_box_offset_[2]};
+        std::string err;
+        if (AcfaCubemapManager::Get().SaveCapturedCubemap(
+                cube_ready_done_seq_, cube_name_buf_, mgr.GetActiveMapId(), mgr.GetActiveMapName(),
+                cube_pos_, box_c, cube_box_extents_, cube_box_yaw_deg_, cube_edge_fade_, bridge,
+                &err)) {
+          status_ok_ = true;
+          status_msg_ = std::string("Saved cubemap '") + cube_name_buf_ +
+                        "'! Apply it in Material Studio.";
+          cube_selected_name_ = cube_name_buf_;
+          cube_ready_done_seq_ = 0u;
+          cubemap_place_mode_ = false;
+          ImGui::CloseCurrentPopup();
+        } else {
+          status_ok_ = false;
+          status_msg_ = err.empty() ? "Failed to save cubemap." : err;
+        }
+      }
+      ImGui::EndPopup();
+    }
+
     return true;
   }
 
  private:
   rex::ui::IUISystem& ui_;
   bool place_mode_ = true;
+  bool cubemap_place_mode_ = false;
+  bool cube_pos_initialized_ = false;
+  float cube_pos_[3] = {0.0f, 0.0f, 0.0f};
+  float cube_box_offset_[3] = {0.0f, 0.0f, 0.0f};
+  float cube_box_extents_[3] = {120.0f, 60.0f, 120.0f};
+  float cube_box_yaw_deg_ = 0.0f;
+  float cube_edge_fade_ = 15.0f;
+  uint64_t cube_capture_req_seq_ = 0;
+  uint64_t cube_ready_done_seq_ = 0;
+  bool cube_open_name_modal_ = false;
+  char cube_name_buf_[96] = {};
+  std::string cube_selected_name_;
   bool dragging_xy_ = false;
   size_t selected_idx_ = 0;
   uint64_t pending_probe_seq_ = 0;
   float pending_click_u_ = 0.5f;
   float pending_click_v_ = 0.5f;
   bool status_ok_ = true;
+  bool show_outer_all_ = false;
+  bool show_native_lights_ = true;
   std::string status_msg_;
 };
 
@@ -8331,8 +9413,10 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
   void OnShow() override {
     pending_pick_seq_ = 0;
     highlight_enabled_ = true;
+    open_cube_picker_modal_ = false;
     status_msg_.clear();
     if (auto* bridge = GetBridge()) {
+      AcfaCubemapManager::Get().EnsureLoaded(bridge);
       AcfaMaterialStudioManager::Get().EnsureLoaded(bridge);
       SyncHighlightToBridge(bridge);
     }
@@ -8345,7 +9429,7 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
   }
 
   bool Draw(ImGuiIO& io) override {
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsPopupOpen("Apply Cubemap")) {
       OnClose();
       ui_.ShowOverlay("acfa_debug", true);
       return false;
@@ -8627,6 +9711,24 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
               "Enable to narrow to ONLY this specific shader + texture combination.");
         }
 
+        // Per-surface baked vertex color / AO bypass toggle
+        {
+          bool disable_vcol =
+              (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagDisableVertexColorBake) != 0u;
+          if (ImGui::Checkbox("Disable Vertex Color / AO Bake", &disable_vcol)) {
+            if (disable_vcol) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagDisableVertexColorBake;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagDisableVertexColorBake;
+            }
+            changed = true;
+          }
+          ImGui::SetItemTooltip(
+              "Neutralizes FLVER0 per-vertex baked color & ambient occlusion to white (1,1,1) "
+              "on this surface while preserving vertex alpha. Useful for removing baked directional "
+              "shadowing or uneven baked shading on map geometry (e.g. B7 pillars).");
+        }
+
         // One-Click Surface Material Presets
         ImGui::SeparatorText("Quick Material Presets");
         if (ImGui::SmallButton("Reflective Glass")) {
@@ -8766,10 +9868,12 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
             if (ImGui::Button(label)) {
               const uint8_t prev = e.refl_mode;
               e.refl_mode = target_mode;
-              if ((target_mode == 2u || target_mode == 3u) && prev <= 1u &&
-                  e.refl_max_roughness <= 0.001f && e.glass_refl_boost < 0.05f) {
-                // Raise per-material roughness cutoff from Global (often 0.15) so turning SSR/RTR
-                // ON for a surface immediately reveals reflections while staying slider-tunable.
+              if ((target_mode == 2u || target_mode == 3u || target_mode == 4u ||
+                   target_mode == 5u) &&
+                  prev <= 1u && e.refl_max_roughness <= 0.001f && e.glass_refl_boost < 0.05f) {
+                // Raise per-material roughness cutoff from Global (often 0.15) so turning
+                // SSR/RTR/Planar ON for a surface immediately reveals reflections while staying
+                // slider-tunable.
                 e.refl_max_roughness = 0.65f;
               }
               changed = true;
@@ -8781,13 +9885,18 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
           };
 
           mode_btn("Reflection OFF", 1u, ImVec4(0.68f, 0.22f, 0.22f, 1.0f),
-                   "Disable all reflections (both SSR & RTR) for this surface.");
+                   "Disable all reflections (SSR, RTR & Planar) for this surface.");
           ImGui::SameLine();
           mode_btn("SSR ON", 2u, ImVec4(0.14f, 0.52f, 0.68f, 1.0f),
-                   "Screen-Space Reflections ONLY for this surface (can mix with RTR on other surfaces).");
+                   "Screen-Space Reflections ONLY for this surface (can mix with RTR/Planar on other surfaces).");
           ImGui::SameLine();
           mode_btn("RTR ON", 3u, ImVec4(0.16f, 0.62f, 0.34f, 1.0f),
                    "DXR 1.1 Ray-Traced Reflections ONLY for this surface (360 EnvOct + GI; falls back to SSR if DXR unavailable).");
+          mode_btn("Planar 1/2 Res", 4u, ImVec4(0.58f, 0.34f, 0.78f, 1.0f),
+                   "True Multi-Plane Planar Reflections at Half Display Resolution (auto-separates facing walls like left/right hallway windows!).");
+          ImGui::SameLine();
+          mode_btn("Planar 1/4 Up", 5u, ImVec4(0.46f, 0.28f, 0.70f, 1.0f),
+                   "True Multi-Plane Planar Reflections at Quarter Display Resolution with edge-aware bilateral upsample (faster for multi-wall hallways!).");
           if (e.refl_mode != 0u) {
             ImGui::SameLine();
             if (ImGui::SmallButton("Global")) {
@@ -8797,21 +9906,200 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
             ImGui::SetItemTooltip("Revert this surface to inherit the global F6 Reflection Backend.");
           }
 
-          const char* mode_desc = (e.refl_mode == 0u)
-                                      ? (global_refl == 2u
-                                             ? "Inheriting Global (DXR RTR)"
-                                             : (global_refl == 1u ? "Inheriting Global (SSR)"
-                                                                  : "Inheriting Global (OFF)"))
-                                      : (e.refl_mode == 1u
-                                             ? "Per-Material: Reflection OFF"
-                                             : (e.refl_mode == 2u
-                                                    ? "Per-Material: Screen-Space (SSR Only)"
-                                                    : (dxr_ok
-                                                           ? "Per-Material: DXR Ray-Traced (RTR Only)"
-                                                           : "Per-Material: RTR (DXR unavailable -> SSR fallback)")));
+          const char* mode_desc =
+              (e.refl_mode == 0u)
+                  ? (global_refl == 2u
+                         ? "Inheriting Global (DXR RTR)"
+                         : (global_refl == 1u ? "Inheriting Global (SSR)"
+                                              : "Inheriting Global (OFF)"))
+                  : (e.refl_mode == 1u
+                         ? "Per-Material: Reflection OFF"
+                         : (e.refl_mode == 2u
+                                ? "Per-Material: Screen-Space (SSR Only)"
+                                : (e.refl_mode == 4u
+                                       ? "Per-Material: Multi-Plane Planar (Half Display Res)"
+                                       : (e.refl_mode == 5u
+                                              ? "Per-Material: Multi-Plane Planar (Quarter Res + Bilateral Upsample)"
+                                              : (dxr_ok
+                                                     ? "Per-Material: DXR Ray-Traced (RTR Only)"
+                                                     : "Per-Material: RTR (DXR unavailable -> SSR fallback)")))));
           ImGui::TextDisabled("%s", mode_desc);
 
-          if (eff_mode != 1u) {
+          if (e.refl_mode == 4u || e.refl_mode == 5u) {
+            const uint32_t act_planes =
+                bridge->planar_custom_active_planes.load(std::memory_order_relaxed);
+            const uint32_t pw = bridge->planar_custom_w.load(std::memory_order_relaxed);
+            const uint32_t ph = bridge->planar_custom_h.load(std::memory_order_relaxed);
+            const uint32_t pdraws =
+                bridge->planar_custom_draws_last_frame.load(std::memory_order_relaxed);
+            const bool is_static_baked =
+                bridge->planar_custom_static_baked.load(std::memory_order_relaxed) != 0u;
+            bool static_mode =
+                bridge->planar_custom_static_mode.load(std::memory_order_relaxed) != 0u;
+            if (is_static_baked) {
+              ImGui::TextColored(ImVec4(0.35f, 0.95f, 0.65f, 1.0f),
+                                 "Static Frozen: %u plane(s) (%ux%u, 0 replay draws/frame!)",
+                                 act_planes, pw, ph);
+            } else {
+              ImGui::TextColored(ImVec4(0.76f, 0.58f, 1.0f, 1.0f),
+                                 "Active Mirror Planes: %u (%ux%u, %u draws)", act_planes, pw, ph,
+                                 pdraws);
+            }
+            bool planar_cfg_changed = false;
+            if (ImGui::Checkbox("Static Planar (Bake Once — Zero Replay Cost)", &static_mode)) {
+              bridge->planar_custom_static_mode.store(static_mode ? 1u : 0u,
+                                                      std::memory_order_relaxed);
+              bridge->planar_custom_rebake_seq.fetch_add(1u, std::memory_order_release);
+            }
+            ImGui::SetItemTooltip(
+                "Renders the planar reflection ONCE and freezes it in VRAM with world-space "
+                "parallax reprojection (0 replay draws/frame!). Tweaking any slider below "
+                "automatically re-bakes live so you can dial in the exact look first.");
+            if (static_mode) {
+              ImGui::SameLine();
+              if (ImGui::SmallButton("Re-Bake Now")) {
+                bridge->planar_custom_rebake_seq.fetch_add(1u, std::memory_order_release);
+              }
+              float sp_dist =
+                  bridge->planar_custom_static_parallax.load(std::memory_order_relaxed);
+              if (ImGui::SliderFloat("Static Parallax Dist", &sp_dist, 10.0f, 500.0f, "%.0f m")) {
+                bridge->planar_custom_static_parallax.store(sp_dist, std::memory_order_relaxed);
+              }
+              ImGui::SetItemTooltip(
+                  "Controls how strongly the frozen static reflection shifts as you move past "
+                  "the glass.");
+            }
+            int max_pl = static_cast<int>(
+                std::clamp(bridge->planar_custom_max_planes.load(std::memory_order_relaxed), 1u,
+                           4u));
+            if (ImGui::SliderInt("Max Mirror Planes", &max_pl, 1, 4)) {
+              bridge->planar_custom_max_planes.store(static_cast<uint32_t>(max_pl),
+                                                     std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "How many distinct mirror walls/floors to render independently per frame (2+ "
+                "separates left and right hallway windows automatically even under one selection!).");
+            float cbias = bridge->planar_custom_clip_bias.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Planar Clip Bias (m)", &cbias, -1.00f, 1.00f, "%.2f m")) {
+              bridge->planar_custom_clip_bias.store(cbias, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Oblique near-plane offset along the mirror normal to hide geometry behind glass.");
+            float cull_dist = bridge->planar_custom_cull_dist.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Planar Mesh Cull Dist", &cull_dist, 0.0f, 3000.0f,
+                                   cull_dist < 1.0f ? "Main Frustum Only" : "%.0f m")) {
+              bridge->planar_custom_cull_dist.store(cull_dist, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Keeps meshes within this radius un-culled so off-screen/distant geometry never "
+                "pops out in planar reflections (0 = main camera frustum only).");
+            int orient_mode = static_cast<int>(
+                std::min(bridge->planar_custom_orient_mode.load(std::memory_order_relaxed), 2u));
+            const char* kOrientModes[] = {"Auto (Surface Angle)", "Force Vertical Walls",
+                                          "Force Horizontal Floor"};
+            if (ImGui::Combo("Plane Orientation", &orient_mode, kOrientModes, 3)) {
+              bridge->planar_custom_orient_mode.store(static_cast<uint32_t>(orient_mode),
+                                                      std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            ImGui::SetItemTooltip(
+                "Override how mirror planes are oriented (useful for slanted windows or beveled "
+                "glass).");
+            float p_pitch = bridge->planar_custom_pitch_deg.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Plane Pitch / Tilt", &p_pitch, -60.0f, 60.0f, "%.1f deg")) {
+              bridge->planar_custom_pitch_deg.store(p_pitch, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            float p_yaw = bridge->planar_custom_yaw_deg.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Plane Yaw", &p_yaw, -60.0f, 60.0f, "%.1f deg")) {
+              bridge->planar_custom_yaw_deg.store(p_yaw, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            float p_roll = bridge->planar_custom_roll_deg.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Reflection Roll / Orient", &p_roll, -180.0f, 180.0f,
+                                   "%.1f deg")) {
+              bridge->planar_custom_roll_deg.store(p_roll, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            float p_off = bridge->planar_custom_plane_offset.load(std::memory_order_relaxed);
+            if (ImGui::SliderFloat("Plane Depth Offset", &p_off, -20.0f, 20.0f, "%.2f m")) {
+              bridge->planar_custom_plane_offset.store(p_off, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            bool mirror_yaw =
+                bridge->planar_custom_mirror_yaw.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Symmetric Left/Right Yaw & Roll", &mirror_yaw)) {
+              bridge->planar_custom_mirror_yaw.store(mirror_yaw ? 1u : 0u,
+                                                     std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset Angles")) {
+              bridge->planar_custom_orient_mode.store(0u, std::memory_order_relaxed);
+              bridge->planar_custom_pitch_deg.store(0.0f, std::memory_order_relaxed);
+              bridge->planar_custom_yaw_deg.store(0.0f, std::memory_order_relaxed);
+              bridge->planar_custom_roll_deg.store(0.0f, std::memory_order_relaxed);
+              bridge->planar_custom_plane_offset.store(0.0f, std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            bool hide_act =
+                bridge->planar_custom_hide_actors.load(std::memory_order_relaxed) != 0u;
+            if (ImGui::Checkbox("Hide Skinned Mechs in Planar Mirrors", &hide_act)) {
+              bridge->planar_custom_hide_actors.store(hide_act ? 1u : 0u,
+                                                      std::memory_order_relaxed);
+              planar_cfg_changed = true;
+            }
+            if (planar_cfg_changed && static_mode) {
+              bridge->planar_custom_rebake_seq.fetch_add(1u, std::memory_order_release);
+            }
+          }
+
+          // ==================== PARALLAX CUBEMAP (BPCEM) ====================
+          ImGui::SeparatorText("Parallax Cubemap (BPCEM)");
+          if (!active_.cubemap_name.empty()) {
+            ImGui::TextColored(ImVec4(0.42f, 0.94f, 1.0f, 1.0f), "Cubemap: %s",
+                               active_.cubemap_name.c_str());
+          } else {
+            ImGui::TextDisabled("Cubemap: None");
+          }
+          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.12f, 0.48f, 0.62f, 1.0f));
+          if (ImGui::Button("Apply Cubemap")) {
+            cube_picker_list_ = AcfaCubemapManager::Get().GetAllSortedByRecency();
+            cube_picker_sel_idx_ = 0;
+            for (size_t ci = 0; ci < cube_picker_list_.size(); ++ci) {
+              if (cube_picker_list_[ci].name == active_.cubemap_name) {
+                cube_picker_sel_idx_ = ci;
+                break;
+              }
+            }
+            open_cube_picker_modal_ = true;
+          }
+          ImGui::PopStyleColor();
+          ImGui::SetItemTooltip(
+              "Choose a generated high-res parallax cubemap (ordered newest first) to project "
+              "onto this surface.");
+          if (!active_.cubemap_name.empty()) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear##clear_cube")) {
+              active_.cubemap_name.clear();
+              e.cubemap_slot = 0u;
+              changed = true;
+            }
+            int cmode = (e.cubemap_mode != 0u) ? 1 : 0;
+            const char* cmode_items[] = {"Cubemap Only (BPCEM — Clean Glass)",
+                                         "Hybrid (RT Hits -> Cubemap Fallback)"};
+            if (ImGui::Combo("Cubemap Mode", &cmode, cmode_items, 2)) {
+              e.cubemap_mode = static_cast<uint8_t>(cmode);
+              changed = true;
+            }
+            changed |= ImGui::SliderFloat("Cubemap Strength", &e.cubemap_strength, 0.00f, 3.00f,
+                                          "%.2fx");
+          }
+
+          if (eff_mode != 1u || !active_.cubemap_name.empty()) {
             changed |= ImGui::SliderFloat("Reflection Intensity", &e.refl_intensity, 0.00f, 2.50f,
                                           "%.2fx");
             ImGui::SetItemTooltip("Per-material reflection brightness / blend weight multiplier.");
@@ -9079,6 +10367,68 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
     }
     ImGui::End();
 
+    // Modal popup: Select Cubemap (ordered by recency, newest first) -> Submit to apply live!
+    if (open_cube_picker_modal_) {
+      ImGui::OpenPopup("Apply Cubemap");
+      open_cube_picker_modal_ = false;
+    }
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Appearing,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Apply Cubemap", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::TextDisabled("Generated cubemaps (most recent first):");
+      ImGui::Spacing();
+      if (cube_picker_list_.empty()) {
+        ImGui::TextWrapped(
+            "No cubemaps generated yet! Open the Pointlight Editor and click '+ Create Cubemap' "
+            "to capture one first.");
+      } else {
+        ImGui::BeginChild("##cube_picker_list", ImVec2(410.0f, 220.0f), true);
+        for (size_t ci = 0; ci < cube_picker_list_.size(); ++ci) {
+          const auto& cm = cube_picker_list_[ci];
+          const bool is_sel = (ci == cube_picker_sel_idx_);
+          char lbl[200];
+          std::snprintf(lbl, sizeof(lbl), "%s   [%s  |  Box %.0fx%.0fx%.0fm]##cp_%zu",
+                        cm.name.c_str(),
+                        cm.map_name.empty() ? cm.map_id.c_str() : cm.map_name.c_str(),
+                        cm.box_extents[0] * 2.0f, cm.box_extents[1] * 2.0f,
+                        cm.box_extents[2] * 2.0f, ci);
+          if (ImGui::Selectable(lbl, is_sel, ImGuiSelectableFlags_AllowDoubleClick)) {
+            cube_picker_sel_idx_ = ci;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+              active_.cubemap_name = cm.name;
+              if (active_.entry.cubemap_strength <= 0.01f) active_.entry.cubemap_strength = 1.0f;
+              mgr.UpsertEntry(active_, bridge);
+              status_ok_ = true;
+              status_msg_ = "Applied cubemap '" + cm.name + "' (Hit Save Materials to persist)";
+              ImGui::CloseCurrentPopup();
+            }
+          }
+        }
+        ImGui::EndChild();
+      }
+      ImGui::Spacing();
+      ImGui::BeginDisabled(cube_picker_list_.empty() ||
+                           cube_picker_sel_idx_ >= cube_picker_list_.size());
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.62f, 0.34f, 1.0f));
+      if (ImGui::Button("Submit", ImVec2(120.0f, 0.0f))) {
+        const auto& cm = cube_picker_list_[cube_picker_sel_idx_];
+        active_.cubemap_name = cm.name;
+        if (active_.entry.cubemap_strength <= 0.01f) active_.entry.cubemap_strength = 1.0f;
+        mgr.UpsertEntry(active_, bridge);
+        status_ok_ = true;
+        status_msg_ = "Applied cubemap '" + cm.name + "' (Hit Save Materials to persist)";
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::PopStyleColor();
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel", ImVec2(100.0f, 0.0f))) {
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::EndPopup();
+    }
+
     if (!open) {
       OnClose();
       ui_.ShowOverlay("acfa_debug", true);
@@ -9160,6 +10510,9 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
   std::vector<rex::gpu::AcfaPixelHistoryDraw> picked_layers_;
   size_t picked_layer_idx_ = 0u;
   SavedMaterialEntry active_{};
+  std::vector<SavedCubemapEntry> cube_picker_list_;
+  size_t cube_picker_sel_idx_ = 0u;
+  bool open_cube_picker_modal_ = false;
   bool status_ok_ = true;
   std::string status_msg_;
 };
@@ -9170,6 +10523,10 @@ std::unique_ptr<rex::ui::IDialog> CreateAcfaDebugPanelOverlay(rex::ui::IUISystem
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaPointLightEditorOverlay(rex::ui::IUISystem& ui) {
   return std::make_unique<AcfaPointLightEditorOverlay>(ui);
+}
+
+std::unique_ptr<rex::ui::IDialog> CreateAcfaPointLightGlobesOverlay(rex::ui::IUISystem& /*ui*/) {
+  return std::make_unique<AcfaPointLightGlobesOverlay>();
 }
 
 std::unique_ptr<rex::ui::IDialog> CreateAcfaMaterialStudioOverlay(rex::ui::IUISystem& ui) {
@@ -9202,12 +10559,13 @@ void InitializeVisualSettingsAndPresets() {
 
 rex::Result<void> RegisterAcfaDebugOverlays(rex::ui::IUISystem& ui) {
   EnsureF6SettingsLoaded(GetBridge());
-  static constexpr std::array<rex::ui::OverlayConfig, 7> kOverlays = {{
+  static constexpr std::array<rex::ui::OverlayConfig, 8> kOverlays = {{
       {"acfa_debug", {rex::VirtualKey::kF6}, &CreateAcfaDebugPanelOverlay},
       {"acfa_debug_view_cycle", {rex::VirtualKey::kF8}, &CreateAcfaDebugViewCyclerOverlay},
       {"acfa_frame_dump", {rex::VirtualKey::kF9}, &CreateAcfaFrameDumperOverlay},
       {"acfa_pin_artifact", {rex::VirtualKey::kF10}, &CreateAcfaPinArtifactOverlay},
       {"acfa_pointlight_editor", {}, &CreateAcfaPointLightEditorOverlay},
+      {"acfa_pointlight_globes", {}, &CreateAcfaPointLightGlobesOverlay},
       {"acfa_material_studio", {}, &CreateAcfaMaterialStudioOverlay},
       {"acfa_mini_perf_hud", {}, &CreateAcfaMiniPerfHudOverlay},
   }};

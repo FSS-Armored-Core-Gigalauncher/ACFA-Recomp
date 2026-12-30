@@ -183,8 +183,8 @@ cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
     refl_max_roughness    : f32;
     refl_fresnel_boost    : f32;
     refl_max_brightness   : f32;
-    refl_pad0             : u32;
-    refl_pad1             : u32;
+    fplus_fill_size       : u32x2;
+    cam_pos_world         : f32x4;
 }
 
 resources {
@@ -196,6 +196,7 @@ resources {
     import g_GbufNormal      : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
     import g_GbufMat         : Tex2D<R8G8B8A8_UNORM,   Color<LinearHDR>> state(SRV, restore: SRV);
     import g_ReflFinal       : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_FplusShadowFill : Tex2D<R8_UNORM,         Color<LinearHDR>> state(SRV, restore: SRV);
     import g_GtaoBlurH       : Tex2D<RG16F,            Color<LinearHDR>> state(SRV, restore: SRV);
     import g_VolFogHist      : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_VolFogHalfDepth : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
@@ -1201,7 +1202,7 @@ pass GtaoComposite : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
     reads(g_SceneColor, g_GtaoBlurH, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
           g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
-          g_ReflFinal, g_GbufMat);
+          g_ReflFinal, g_GbufMat, g_FplusShadowFill);
     writes(g_Output);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_cs");
@@ -1224,11 +1225,82 @@ static const uint kFlagHasMatReflTable = (1u << 12);
 static const uint kFlagGlobalReflOn = (1u << 13);
 static const uint kFlagRtgiActive = (1u << 14);
 static const uint kFlagRtgiReplaceAmbient = (1u << 15);
+static const uint kFlagHasFplusShadowFill = (1u << 16);
+static const uint kFlagHasCustomCubes = (1u << 17);
 groupshared float2 gs_col[8][24];
 
 cbuffer AcfaMatReflTable : register(b1) {
   float4 g_MatRefl[333];
 };
+
+cbuffer AcfaCubemapProbeTable : register(b2) {
+  float4 g_CubeProbes[64]; // 16 probes x 4 float4s: [0]=probePos+valid, [1]=boxCenter+yaw, [2]=boxExt+fade, [3]=params
+};
+
+TextureCubeArray<float3> g_CustomCubes : register(t13);
+SamplerState sLinearCube : register(s0);
+
+bool SampleBpcemCubemap(uint probeIdx, float3 worldPos, float3 Rw, float rough,
+                        out float3 outCol, out float outFade) {
+  outCol = float3(0.0, 0.0, 0.0);
+  outFade = 0.0;
+  bool ok = false;
+  if (probeIdx < 16u) {
+    float4 p0 = g_CubeProbes[probeIdx * 4u + 0u];
+    if (p0.w >= 0.5) {
+      float4 p1 = g_CubeProbes[probeIdx * 4u + 1u];
+      float4 p2 = g_CubeProbes[probeIdx * 4u + 2u];
+      float4 p3 = g_CubeProbes[probeIdx * 4u + 3u];
+
+      float3 probePos = p0.xyz;
+      float3 boxCenter = p1.xyz;
+      float yaw = p1.w;
+      float3 boxExt = max(p2.xyz, float3(1.0, 1.0, 1.0));
+      float edgeFade = max(p2.w, 1.0);
+
+      float sy, cy;
+      sincos(-yaw, sy, cy);
+      float3 rel = worldPos - boxCenter;
+      float3 localP = float3(rel.x * cy - rel.z * sy, rel.y, rel.x * sy + rel.z * cy);
+      float3 localR = float3(Rw.x * cy - Rw.z * sy, Rw.y, Rw.x * sy + Rw.z * cy);
+
+      float3 over = max(abs(localP) - boxExt, float3(0.0, 0.0, 0.0));
+      float distOut = length(over);
+      float boxW = 1.0 - smoothstep(0.0, max(edgeFade, 2.0), distOut);
+
+      float3 sampleDir = Rw;
+      if (boxW > 0.001) {
+        float3 safeR = float3(abs(localR.x) > 1e-5 ? localR.x : (localR.x >= 0.0 ? 1e-5 : -1e-5),
+                              abs(localR.y) > 1e-5 ? localR.y : (localR.y >= 0.0 ? 1e-5 : -1e-5),
+                              abs(localR.z) > 1e-5 ? localR.z : (localR.z >= 0.0 ? 1e-5 : -1e-5));
+        float3 tPos = (boxExt - localP) / safeR;
+        float3 tNeg = (-boxExt - localP) / safeR;
+        float3 tMax = max(tPos, tNeg);
+        float tHit = max(min(min(tMax.x, tMax.y), tMax.z), 0.05);
+
+        float3 localHit = localP + localR * tHit;
+        float cy2 = cy;
+        float sy2 = -sy;
+        float3 worldHit = boxCenter + float3(localHit.x * cy2 - localHit.z * sy2, localHit.y,
+                                             localHit.x * sy2 + localHit.z * cy2);
+        float3 bpcemDir = worldHit - probePos;
+        float sdLen2 = dot(bpcemDir, bpcemDir);
+        bpcemDir = (sdLen2 > 1e-6) ? (bpcemDir * rsqrt(sdLen2)) : Rw;
+        float3 mixDir = lerp(Rw, bpcemDir, boxW);
+        float mLen2 = dot(mixDir, mixDir);
+        sampleDir = (mLen2 > 1e-6) ? (mixDir * rsqrt(mLen2)) : Rw;
+      }
+
+      float mip = clamp(rough, 0.0, 1.0);
+      mip = mip * mip * 5.0;
+      float3 c = g_CustomCubes.SampleLevel(sLinearCube, float4(sampleDir, float(probeIdx)), mip);
+      outCol = max(all(isfinite(c)) ? c : float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)) * max(p3.x, 0.0);
+      outFade = 1.0;
+      ok = true;
+    }
+  }
+  return ok;
+}
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
   return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
@@ -1329,7 +1401,9 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float linZ = 65000.0;
   bool isSky = false;
-  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive) && depth_size.x > 0u && depth_size.y > 0u;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive ||
+                    ((flags & (kFlagHasCustomCubes | kFlagHasFplusShadowFill)) != 0u)) &&
+                   depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
     linZ = g_LinearZHiz.Load(int3(depthPx, 0));
     isSky = (linZ >= 64000.0);
@@ -1599,9 +1673,20 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
   }
 
+  // Local Pointlight Shadow Darkness > 1.0: energy-weighted indirect/ambient carve (before refl & fog).
+  if ((flags & kFlagHasFplusShadowFill) != 0u && !isSky && fplus_fill_size.x > 0u && fplus_fill_size.y > 0u) {
+    int2 fpPx = ClampTexCoord(int2(uv * float2(fplus_fill_size)), fplus_fill_size);
+    float fpFill = g_FplusShadowFill.Load(int3(fpPx, 0));
+    float lumaFp = dot(max(outRgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+    float protFp = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaFp);
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(fpFill, 1.0, protFp);
+  }
+
   // Water surfaces use AC:FA's native half-res planar reflections (640x360 guest);
-  // SSR and DXR RT Reflections composite exclusively onto solid surfaces (!isWater).
-  if (reflActive && !reflSkipBySplit && !isSky && !isWater && refl_size.x > 0u && refl_size.y > 0u) {
+  // SSR, DXR RT Reflections, and Authorable BPCEM Cubemaps composite onto solid surfaces (!isWater).
+  bool hasCustomCubes = (flags & kFlagHasCustomCubes) != 0u;
+  float3 dbgReflIso = float3(0.0, 0.0, 0.0);
+  if ((reflActive || hasCustomCubes) && !reflSkipBySplit && !isSky && !isWater) {
     float4 matSample = float4(0.72, 0.04, 0.0, 0.0);
     if (hasGbufMat) {
       uint mw = 0u, mh = 0u;
@@ -1623,8 +1708,13 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
     float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
     float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
-    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
-    bool allowReflPx = (matMode == 2u) || (matMode == 3u) || (matMode == 0u && globalReflOn);
+    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR, 4=Planar 1/2, 5=Planar 1/4 Up
+    uint cubePack = hasMatOv ? (uint)round(max(mr2.w, 0.0)) : 0u;
+    uint cubeSlot = cubePack & 31u; // 0=None, 1..16=probeIdx+1
+    uint cubeMode = (cubePack >> 5u) & 1u; // 0=Cubemap Only, 1=Hybrid RT->Cubemap
+    float cubeStr = (cubeSlot > 0u) ? (float(cubePack >> 6u) * 0.01) : 1.0;
+    bool wantCubePx = hasCustomCubes && (cubeSlot >= 1u) && (cubeSlot <= 16u);
+    bool allowReflPx = wantCubePx || (reflActive && ((matMode == 2u) || (matMode == 3u) || (matMode == 4u) || (matMode == 5u) || (matMode == 0u && globalReflOn)));
     rough = clamp(rough + mr1.x, 0.02, 0.99);
     float effMaxRough = (mr0.y > 0.001) ? mr0.y : refl_max_roughness;
     float effIntensity = max(mr1.z, 0.0);
@@ -1633,37 +1723,70 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float effAlbedoDarken = saturate(mr2.y);
     float effTintOv = mr2.z;
 
-    if (allowReflPx && effIntensity > 1e-4 && (rough <= effMaxRough || reflBoost > 0.05)) {
+    if (allowReflPx && effIntensity > 1e-4 && (wantCubePx || rough <= effMaxRough || reflBoost > 0.05)) {
       float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
-      if (refl_size.x == size.x && refl_size.y == size.y) {
-        reflTap = g_ReflFinal.Load(int3(px, 0));
-      } else {
-        float2 rPos = uv * float2(refl_size) - 0.5;
-        int2 basePx = int2(floor(rPos));
-        float2 fPos = rPos - float2(basePx);
-        float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
-        float sumW = 0.0;
-        [unroll]
-        for (int dy = 0; dy <= 1; ++dy) {
+      if (reflActive && refl_size.x > 0u && refl_size.y > 0u && !(wantCubePx && cubeMode == 0u)) {
+        if (refl_size.x == size.x && refl_size.y == size.y) {
+          reflTap = g_ReflFinal.Load(int3(px, 0));
+        } else {
+          float2 rPos = uv * float2(refl_size) - 0.5;
+          int2 basePx = int2(floor(rPos));
+          float2 fPos = rPos - float2(basePx);
+          float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+          float sumW = 0.0;
           [unroll]
-          for (int dx = 0; dx <= 1; ++dx) {
-            int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
-            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
-                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
-            int2 dtp = ClampTexCoord(tp * 2, depth_size);
-            float tz = g_LinearZHiz.Load(int3(dtp, 0));
-            float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
-            float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
-            sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
-            sumW += w;
+          for (int dy = 0; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = 0; dx <= 1; ++dx) {
+              int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
+              float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                         ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+              int2 dtp = ClampTexCoord(tp * 2, depth_size);
+              float tz = g_LinearZHiz.Load(int3(dtp, 0));
+              float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+              float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
+              sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+              sumW += w;
+            }
           }
+          reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
         }
-        reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
       }
 
       float conf = saturate(reflTap.a);
+      float3 reflCol = (conf > 0.002) ? max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0))
+                                      : float3(0.0, 0.0, 0.0);
+
+      float3 Pv = ReconstructViewPos(uv, linZ);
+      float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
+      float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
+      if (wantCubePx) {
+        if (!hasCachedNw) {
+          cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+          hasCachedNw = true;
+        }
+        float3 worldPos = cam_pos_world.xyz + view_row0.xyz * Pv.x + view_row1.xyz * Pv.y + view_row2.xyz * Pv.z;
+        float3 Rw = reflect(-Vw, cachedNw);
+        float3 cubeCol = float3(0.0, 0.0, 0.0);
+        float cubeFade = 0.0;
+        float cubeRough = saturate(rough * (1.0 - reflBoost * 0.85));
+        if (SampleBpcemCubemap(cubeSlot - 1u, worldPos, Rw, cubeRough, cubeCol, cubeFade)) {
+          cubeCol *= cubeStr;
+          if (cubeMode == 0u) {
+            // Cubemap Only (BPCEM): clean zero-ghosting room reflection!
+            reflCol = lerp(reflCol, cubeCol, cubeFade);
+            conf = max(conf * (1.0 - cubeFade), cubeFade);
+          } else {
+            // Hybrid: crisp BPCEM cubemap base enriched with live RT/SSR highlights!
+            float blendT = conf * 0.55;
+            reflCol = lerp(cubeCol, reflCol, blendT);
+            conf = max(conf, cubeFade);
+          }
+        }
+      }
+
       if (conf > 0.002) {
-        float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
+        dbgReflIso = reflCol * conf;
         // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
         // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
         float maxRefl = max(effMaxBright, 0.25);
@@ -1680,9 +1803,6 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
           hasCachedNw = true;
         }
-        float3 Pv = ReconstructViewPos(uv, linZ);
-        float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
-        float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
         float ndv = saturate(dot(cachedNw, Vw));
         float oneMinusNdv = 1.0 - ndv;
         float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
@@ -1697,15 +1817,26 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           F = lerp(F, max(F, fGlass.xxx), reflBoost);
         }
 
-        float roughFade = (reflBoost > 0.05) ? 1.0
+        float roughFade = (reflBoost > 0.05 || wantCubePx) ? 1.0
             : (1.0 - smoothstep(max(effMaxRough * 0.72, 0.05), max(effMaxRough, 0.08), rough));
-        float3 reflWeight = saturate(F * max(refl_strength * effIntensity, 0.0) * conf * roughFade);
+        float baseStr = (wantCubePx && !reflActive) ? 1.0 : max(refl_strength, 0.0);
+        float3 reflWeight = saturate(F * max(baseStr * effIntensity, 0.0) * conf * roughFade);
         outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * effAlbedoDarken) + reflCol * reflWeight;
         if (isUnorm) {
           outRgb = SoftKneeRgb(outRgb);
         }
       }
     }
+  }
+
+  if (debug_view == 38u) {
+    float3 isoOut = isSky ? float3(0.03, 0.04, 0.08)
+                          : max(dbgReflIso, float3(0.0, 0.0, 0.0));
+    if (swapRb) {
+      isoOut = isoOut.bgr;
+    }
+    g_Output[px] = float4(isoOut, src.a);
+    return;
   }
 
   if (volfogActive && volfog_half_size.x > 0u && volfog_half_size.y > 0u) {
@@ -1793,7 +1924,7 @@ pass GtaoCompositeInPlace : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
     reads(g_GtaoBlurH @t1, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
           g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
-          g_ReflFinal, g_GbufMat);
+          g_ReflFinal, g_GbufMat, g_FplusShadowFill);
     writes(g_Output);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_inplace_cs");
@@ -1816,11 +1947,82 @@ static const uint kFlagHasMatReflTable = (1u << 12);
 static const uint kFlagGlobalReflOn = (1u << 13);
 static const uint kFlagRtgiActive = (1u << 14);
 static const uint kFlagRtgiReplaceAmbient = (1u << 15);
+static const uint kFlagHasFplusShadowFill = (1u << 16);
+static const uint kFlagHasCustomCubes = (1u << 17);
 groupshared float2 gs_col[8][24];
 
 cbuffer AcfaMatReflTable : register(b1) {
   float4 g_MatRefl[333];
 };
+
+cbuffer AcfaCubemapProbeTable : register(b2) {
+  float4 g_CubeProbes[64];
+};
+
+TextureCubeArray<float3> g_CustomCubes : register(t13);
+SamplerState sLinearCube : register(s0);
+
+bool SampleBpcemCubemap(uint probeIdx, float3 worldPos, float3 Rw, float rough,
+                        out float3 outCol, out float outFade) {
+  outCol = float3(0.0, 0.0, 0.0);
+  outFade = 0.0;
+  bool ok = false;
+  if (probeIdx < 16u) {
+    float4 p0 = g_CubeProbes[probeIdx * 4u + 0u];
+    if (p0.w >= 0.5) {
+      float4 p1 = g_CubeProbes[probeIdx * 4u + 1u];
+      float4 p2 = g_CubeProbes[probeIdx * 4u + 2u];
+      float4 p3 = g_CubeProbes[probeIdx * 4u + 3u];
+
+      float3 probePos = p0.xyz;
+      float3 boxCenter = p1.xyz;
+      float yaw = p1.w;
+      float3 boxExt = max(p2.xyz, float3(1.0, 1.0, 1.0));
+      float edgeFade = max(p2.w, 1.0);
+
+      float sy, cy;
+      sincos(-yaw, sy, cy);
+      float3 rel = worldPos - boxCenter;
+      float3 localP = float3(rel.x * cy - rel.z * sy, rel.y, rel.x * sy + rel.z * cy);
+      float3 localR = float3(Rw.x * cy - Rw.z * sy, Rw.y, Rw.x * sy + Rw.z * cy);
+
+      float3 over = max(abs(localP) - boxExt, float3(0.0, 0.0, 0.0));
+      float distOut = length(over);
+      float boxW = 1.0 - smoothstep(0.0, max(edgeFade, 2.0), distOut);
+
+      float3 sampleDir = Rw;
+      if (boxW > 0.001) {
+        float3 safeR = float3(abs(localR.x) > 1e-5 ? localR.x : (localR.x >= 0.0 ? 1e-5 : -1e-5),
+                              abs(localR.y) > 1e-5 ? localR.y : (localR.y >= 0.0 ? 1e-5 : -1e-5),
+                              abs(localR.z) > 1e-5 ? localR.z : (localR.z >= 0.0 ? 1e-5 : -1e-5));
+        float3 tPos = (boxExt - localP) / safeR;
+        float3 tNeg = (-boxExt - localP) / safeR;
+        float3 tMax = max(tPos, tNeg);
+        float tHit = max(min(min(tMax.x, tMax.y), tMax.z), 0.05);
+
+        float3 localHit = localP + localR * tHit;
+        float cy2 = cy;
+        float sy2 = -sy;
+        float3 worldHit = boxCenter + float3(localHit.x * cy2 - localHit.z * sy2, localHit.y,
+                                             localHit.x * sy2 + localHit.z * cy2);
+        float3 bpcemDir = worldHit - probePos;
+        float sdLen2 = dot(bpcemDir, bpcemDir);
+        bpcemDir = (sdLen2 > 1e-6) ? (bpcemDir * rsqrt(sdLen2)) : Rw;
+        float3 mixDir = lerp(Rw, bpcemDir, boxW);
+        float mLen2 = dot(mixDir, mixDir);
+        sampleDir = (mLen2 > 1e-6) ? (mixDir * rsqrt(mLen2)) : Rw;
+      }
+
+      float mip = clamp(rough, 0.0, 1.0);
+      mip = mip * mip * 5.0;
+      float3 c = g_CustomCubes.SampleLevel(sLinearCube, float4(sampleDir, float(probeIdx)), mip);
+      outCol = max(all(isfinite(c)) ? c : float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 0.0)) * max(p3.x, 0.0);
+      outFade = 1.0;
+      ok = true;
+    }
+  }
+  return ok;
+}
 
 float3 ReconstructViewPos(float2 uv, float linZ) {
   return float3((uv.x * 2.0 - 1.0) * inv_fx * linZ,
@@ -1920,7 +2122,9 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   int2 depthPx = ClampTexCoord(int2(uv * float2(depth_size)), depth_size);
   float linZ = 65000.0;
   bool isSky = false;
-  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive) && depth_size.x > 0u && depth_size.y > 0u;
+  bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive ||
+                    ((flags & (kFlagHasCustomCubes | kFlagHasFplusShadowFill)) != 0u)) &&
+                   depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
     linZ = g_LinearZHiz.Load(int3(depthPx, 0));
     isSky = (linZ >= 64000.0);
@@ -2190,9 +2394,20 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     }
   }
 
+  // Local Pointlight Shadow Darkness > 1.0: energy-weighted indirect/ambient carve (before refl & fog).
+  if ((flags & kFlagHasFplusShadowFill) != 0u && !isSky && fplus_fill_size.x > 0u && fplus_fill_size.y > 0u) {
+    int2 fpPx = ClampTexCoord(int2(uv * float2(fplus_fill_size)), fplus_fill_size);
+    float fpFill = g_FplusShadowFill.Load(int3(fpPx, 0));
+    float lumaFp = dot(max(outRgb, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+    float protFp = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), lumaFp);
+    outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * lerp(fpFill, 1.0, protFp);
+  }
+
   // Water surfaces use AC:FA's native half-res planar reflections (640x360 guest);
-  // SSR and DXR RT Reflections composite exclusively onto solid surfaces (!isWater).
-  if (reflActive && !reflSkipBySplit && !isSky && !isWater && refl_size.x > 0u && refl_size.y > 0u) {
+  // SSR, DXR RT Reflections, and Authorable BPCEM Cubemaps composite onto solid surfaces (!isWater).
+  bool hasCustomCubes = (flags & kFlagHasCustomCubes) != 0u;
+  float3 dbgReflIso = float3(0.0, 0.0, 0.0);
+  if ((reflActive || hasCustomCubes) && !reflSkipBySplit && !isSky && !isWater) {
     float4 matSample = float4(0.72, 0.04, 0.0, 0.0);
     if (hasGbufMat) {
       uint mw = 0u, mh = 0u;
@@ -2214,8 +2429,13 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
     float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
     float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
-    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
-    bool allowReflPx = (matMode == 2u) || (matMode == 3u) || (matMode == 0u && globalReflOn);
+    uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR, 4=Planar 1/2, 5=Planar 1/4 Up
+    uint cubePack = hasMatOv ? (uint)round(max(mr2.w, 0.0)) : 0u;
+    uint cubeSlot = cubePack & 31u; // 0=None, 1..16=probeIdx+1
+    uint cubeMode = (cubePack >> 5u) & 1u; // 0=Cubemap Only, 1=Hybrid RT->Cubemap
+    float cubeStr = (cubeSlot > 0u) ? (float(cubePack >> 6u) * 0.01) : 1.0;
+    bool wantCubePx = hasCustomCubes && (cubeSlot >= 1u) && (cubeSlot <= 16u);
+    bool allowReflPx = wantCubePx || (reflActive && ((matMode == 2u) || (matMode == 3u) || (matMode == 4u) || (matMode == 5u) || (matMode == 0u && globalReflOn)));
     rough = clamp(rough + mr1.x, 0.02, 0.99);
     float effMaxRough = (mr0.y > 0.001) ? mr0.y : refl_max_roughness;
     float effIntensity = max(mr1.z, 0.0);
@@ -2224,37 +2444,70 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     float effAlbedoDarken = saturate(mr2.y);
     float effTintOv = mr2.z;
 
-    if (allowReflPx && effIntensity > 1e-4 && (rough <= effMaxRough || reflBoost > 0.05)) {
+    if (allowReflPx && effIntensity > 1e-4 && (wantCubePx || rough <= effMaxRough || reflBoost > 0.05)) {
       float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
-      if (refl_size.x == size.x && refl_size.y == size.y) {
-        reflTap = g_ReflFinal.Load(int3(px, 0));
-      } else {
-        float2 rPos = uv * float2(refl_size) - 0.5;
-        int2 basePx = int2(floor(rPos));
-        float2 fPos = rPos - float2(basePx);
-        float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
-        float sumW = 0.0;
-        [unroll]
-        for (int dy = 0; dy <= 1; ++dy) {
+      if (reflActive && refl_size.x > 0u && refl_size.y > 0u && !(wantCubePx && cubeMode == 0u)) {
+        if (refl_size.x == size.x && refl_size.y == size.y) {
+          reflTap = g_ReflFinal.Load(int3(px, 0));
+        } else {
+          float2 rPos = uv * float2(refl_size) - 0.5;
+          int2 basePx = int2(floor(rPos));
+          float2 fPos = rPos - float2(basePx);
+          float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+          float sumW = 0.0;
           [unroll]
-          for (int dx = 0; dx <= 1; ++dx) {
-            int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
-            float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
-                       ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
-            int2 dtp = ClampTexCoord(tp * 2, depth_size);
-            float tz = g_LinearZHiz.Load(int3(dtp, 0));
-            float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
-            float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
-            sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
-            sumW += w;
+          for (int dy = 0; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = 0; dx <= 1; ++dx) {
+              int2 tp = ClampTexCoord(basePx + int2(dx, dy), refl_size);
+              float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                         ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+              int2 dtp = ClampTexCoord(tp * 2, depth_size);
+              float tz = g_LinearZHiz.Load(int3(dtp, 0));
+              float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+              float w = wB * ((tz < 64000.0) ? exp2(-dz * dz * 3.0) : 0.0);
+              sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+              sumW += w;
+            }
           }
+          reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
         }
-        reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(ClampTexCoord(int2(uv * float2(refl_size)), refl_size), 0));
       }
 
       float conf = saturate(reflTap.a);
+      float3 reflCol = (conf > 0.002) ? max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0))
+                                      : float3(0.0, 0.0, 0.0);
+
+      float3 Pv = ReconstructViewPos(uv, linZ);
+      float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
+      float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
+      if (wantCubePx) {
+        if (!hasCachedNw) {
+          cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
+          hasCachedNw = true;
+        }
+        float3 worldPos = cam_pos_world.xyz + view_row0.xyz * Pv.x + view_row1.xyz * Pv.y + view_row2.xyz * Pv.z;
+        float3 Rw = reflect(-Vw, cachedNw);
+        float3 cubeCol = float3(0.0, 0.0, 0.0);
+        float cubeFade = 0.0;
+        float cubeRough = saturate(rough * (1.0 - reflBoost * 0.85));
+        if (SampleBpcemCubemap(cubeSlot - 1u, worldPos, Rw, cubeRough, cubeCol, cubeFade)) {
+          cubeCol *= cubeStr;
+          if (cubeMode == 0u) {
+            // Cubemap Only (BPCEM): clean zero-ghosting room reflection!
+            reflCol = lerp(reflCol, cubeCol, cubeFade);
+            conf = max(conf * (1.0 - cubeFade), cubeFade);
+          } else {
+            // Hybrid: crisp BPCEM cubemap base enriched with live RT/SSR highlights!
+            float blendT = conf * 0.55;
+            reflCol = lerp(cubeCol, reflCol, blendT);
+            conf = max(conf, cubeFade);
+          }
+        }
+      }
+
       if (conf > 0.002) {
-        float3 reflCol = max(reflTap.rgb / max(conf, 1e-4), float3(0.0, 0.0, 0.0));
+        dbgReflIso = reflCol * conf;
         // Linear 1:1 fidelity up to knee (maxRefl * 0.55) so reflected sky & towers match the
         // live skybox 1:1 across the horizon instead of getting darkened 29% by global Reinhard!
         float maxRefl = max(effMaxBright, 0.25);
@@ -2271,9 +2524,6 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           cachedNw = ComputeWorldNormal(uv, depthPx, linZ, hasValidTrueNormal, trueNormalSample);
           hasCachedNw = true;
         }
-        float3 Pv = ReconstructViewPos(uv, linZ);
-        float3 Vv = -Pv * rsqrt(max(dot(Pv, Pv), 1e-8));
-        float3 Vw = normalize(view_row0.xyz * Vv.x + view_row1.xyz * Vv.y + view_row2.xyz * Vv.z);
         float ndv = saturate(dot(cachedNw, Vw));
         float oneMinusNdv = 1.0 - ndv;
         float fresnel5 = oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv * oneMinusNdv;
@@ -2288,15 +2538,26 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
           F = lerp(F, max(F, fGlass.xxx), reflBoost);
         }
 
-        float roughFade = (reflBoost > 0.05) ? 1.0
+        float roughFade = (reflBoost > 0.05 || wantCubePx) ? 1.0
             : (1.0 - smoothstep(max(effMaxRough * 0.72, 0.05), max(effMaxRough, 0.08), rough));
-        float3 reflWeight = saturate(F * max(refl_strength * effIntensity, 0.0) * conf * roughFade);
+        float baseStr = (wantCubePx && !reflActive) ? 1.0 : max(refl_strength, 0.0);
+        float3 reflWeight = saturate(F * max(baseStr * effIntensity, 0.0) * conf * roughFade);
         outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * (1.0 - reflWeight * effAlbedoDarken) + reflCol * reflWeight;
         if (isUnorm) {
           outRgb = SoftKneeRgb(outRgb);
         }
       }
     }
+  }
+
+  if (debug_view == 38u) {
+    float3 isoOut = isSky ? float3(0.03, 0.04, 0.08)
+                          : max(dbgReflIso, float3(0.0, 0.0, 0.0));
+    if (swapRb) {
+      isoOut = isoOut.bgr;
+    }
+    g_Output[px] = float4(isoOut, src.a);
+    return;
   }
 
   if (volfogActive && volfog_half_size.x > 0u && volfog_half_size.y > 0u) {

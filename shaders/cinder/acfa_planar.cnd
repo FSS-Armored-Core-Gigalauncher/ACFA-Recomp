@@ -1,0 +1,689 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Multi-Plane Planar Reflections Cartridge
+// Passes:
+//   1. PlanarDiscover (cs_5_1): Auto-discovers up to 4 distinct mirror planes (N, d)
+//      from Material Studio planar-tagged pixels (separates left/right hallway walls!)
+//   2. PlanarResolve  (cs_5_1): Matches each planar pixel to its mirror plane (0..3),
+//      applies Half-Res direct or Quarter-Res edge-aware bilateral upsample + roughness blur
+// ============================================================================
+
+effect AcfaPlanar
+    targets(dx12_sm51)
+    profile("acfa")
+
+cbuffer AcfaPlanarDiscoverConstants layout(cbuffer16) {
+    depth_size    : u32x2;
+    gbuf_size     : u32x2;
+    max_planes    : u32;
+    flags         : u32; // bit0=hasGbuf, bit1=hasMatTable
+    inv_fx        : f32;
+    inv_fy        : f32;
+    cur_jitter_px : f32x2;
+    pad0          : u32x2;
+    cam_pos_world : f32x4;
+    view_row0     : f32x4;
+    view_row1     : f32x4;
+    view_row2     : f32x4;
+}
+
+cbuffer AcfaPlanarResolveConstants layout(cbuffer16) {
+    out_size             : u32x2;
+    depth_size           : u32x2;
+    gbuf_size            : u32x2;
+    plane_count          : u32;
+    flags                : u32; // bit0=swapRb, bit1=preserveExisting, bit2=hasGbuf, bit3=hasMatTable, bit4=hasEnvOct, bit5=isStaticFrozen
+    inv_fx               : f32;
+    inv_fy               : f32;
+    cur_jitter_px        : f32x2;
+    cam_pos_world        : f32x4;
+    view_row0            : f32x4;
+    view_row1            : f32x4;
+    view_row2            : f32x4;
+    plane_nd0            : f32x4; // xyz=raw geometric N, w=d
+    plane_nd1            : f32x4;
+    plane_nd2            : f32x4;
+    plane_nd3            : f32x4;
+    plane_meta0          : f32x4; // x=rt_w, y=rt_h, z=is_quarter, w=active
+    plane_meta1          : f32x4;
+    plane_meta2          : f32x4;
+    plane_meta3          : f32x4;
+    plane_eff_n0         : f32x4; // xyz=oriented N (for static parallax ray), w=static_parallax_dist
+    plane_eff_n1         : f32x4;
+    plane_eff_n2         : f32x4;
+    plane_eff_n3         : f32x4;
+    plane_vp_virt0       : f32x4x4; // VP_cap * M_refl_oriented for static frozen reprojection
+    plane_vp_virt1       : f32x4x4;
+    plane_vp_virt2       : f32x4x4;
+    plane_vp_virt3       : f32x4x4;
+}
+
+resources {
+    import g_LinearZHiz : Tex2D<R32F, Depth<LinearZ>> state(SRV, restore: SRV);
+    import g_GbufNormal : Tex2D<RGBA16F, Normal<World>> state(SRV, restore: SRV);
+    import g_GbufMat    : Tex2D<RGBA8, Generic> state(SRV, restore: SRV);
+}
+
+pass PlanarDiscover : compute(16, 16, 1) {
+    cbuf(AcfaPlanarDiscoverConstants);
+    reads(g_LinearZHiz @t0, g_GbufNormal @t1, g_GbufMat @t2);
+    dispatch(1, 1, 1);
+    ipc_slot("acfa_planar_discover_cs");
+    bytecode_sym("kAcfaPlanarDiscoverCS");
+    bytecode_file("acfa_planar_discover_cs.h");
+
+    preamble_hlsl {
+RWByteAddressBuffer g_PlaneOut : register(u0);
+
+cbuffer AcfaMatReflTable : register(b1) {
+  float4 g_MatRefl[333];
+};
+
+groupshared float4 gs_PlaneNd[256];
+groupshared float4 gs_PlanePos[256];
+groupshared uint   gs_PlaneMeta[256]; // low16=sampleCount, high16=resTier (4=Half, 5=Quarter)
+
+int2 ClampPxPd(int2 p, uint2 sz) {
+  return clamp(p, int2(0, 0), int2(int(max(1u, sz.x)) - 1, int(max(1u, sz.y)) - 1));
+}
+
+float3 ReconstructWorldPd(float2 uv, float linZ) {
+  float2 invD = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvUnj = uv - cur_jitter_px * invD;
+  float2 ndc = float2(uvUnj.x * 2.0 - 1.0, 1.0 - uvUnj.y * 2.0);
+  float3 pv = float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+  return cam_pos_world.xyz + view_row0.xyz * pv.x + view_row1.xyz * pv.y + view_row2.xyz * pv.z;
+}
+
+float3 EstimateFlatNormalPd(int2 dpx, float2 uv, float zC, float3 pC, float3 fallbackN) {
+  float3 result = fallbackN;
+  int2 pL = ClampPxPd(dpx + int2(-2, 0), depth_size);
+  int2 pR = ClampPxPd(dpx + int2( 2, 0), depth_size);
+  int2 pU = ClampPxPd(dpx + int2(0, -2), depth_size);
+  int2 pD = ClampPxPd(dpx + int2(0,  2), depth_size);
+  float zL = g_LinearZHiz.Load(int3(pL, 0));
+  float zR = g_LinearZHiz.Load(int3(pR, 0));
+  float zU = g_LinearZHiz.Load(int3(pU, 0));
+  float zD = g_LinearZHiz.Load(int3(pD, 0));
+  float tol = max(zC * 0.03, 0.25);
+  bool okL = (zL < 64000.0 && abs(zL - zC) < tol);
+  bool okR = (zR < 64000.0 && abs(zR - zC) < tol);
+  bool okU = (zU < 64000.0 && abs(zU - zC) < tol);
+  bool okD = (zD < 64000.0 && abs(zD - zC) < tol);
+  float2 invD = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float3 dX = float3(0.0, 0.0, 0.0);
+  float3 dY = float3(0.0, 0.0, 0.0);
+  bool hasX = false;
+  bool hasY = false;
+  if (okL && okR) {
+    dX = ReconstructWorldPd((float2(pR) + 0.5) * invD, zR) - ReconstructWorldPd((float2(pL) + 0.5) * invD, zL);
+    hasX = true;
+  } else if (okR) {
+    dX = ReconstructWorldPd((float2(pR) + 0.5) * invD, zR) - pC;
+    hasX = true;
+  } else if (okL) {
+    dX = pC - ReconstructWorldPd((float2(pL) + 0.5) * invD, zL);
+    hasX = true;
+  }
+  if (okU && okD) {
+    dY = ReconstructWorldPd((float2(pD) + 0.5) * invD, zD) - ReconstructWorldPd((float2(pU) + 0.5) * invD, zU);
+    hasY = true;
+  } else if (okD) {
+    dY = ReconstructWorldPd((float2(pD) + 0.5) * invD, zD) - pC;
+    hasY = true;
+  } else if (okU) {
+    dY = pC - ReconstructWorldPd((float2(pU) + 0.5) * invD, zU);
+    hasY = true;
+  }
+  if (hasX && hasY) {
+    float3 ng = cross(dY, dX);
+    float l2 = dot(ng, ng);
+    if (l2 > 1e-8) {
+      ng *= rsqrt(l2);
+      float3 toCam = cam_pos_world.xyz - pC;
+      if (dot(ng, toCam) < 0.0) {
+        ng = -ng;
+      }
+      result = ng;
+    }
+  }
+  return result;
+}
+    }
+
+    raw_hlsl {
+  uint tid = group_thread_id.y * 16u + group_thread_id.x;
+  gs_PlaneNd[tid] = float4(0.0, 0.0, 0.0, 0.0);
+  gs_PlanePos[tid] = float4(0.0, 0.0, 0.0, 0.0);
+  gs_PlaneMeta[tid] = 0u;
+
+  bool hasGbuf = (flags & 1u) != 0u;
+  bool hasMatTable = (flags & 2u) != 0u;
+
+  if (hasGbuf && hasMatTable && depth_size.x > 0u && depth_size.y > 0u && gbuf_size.x > 0u && gbuf_size.y > 0u) {
+    // Each of 256 threads scans a 3x3 subgrid -> 48x48 = 2,304 evenly spaced screen probes!
+    float3 accN = float3(0.0, 0.0, 0.0);
+    float3 accP = float3(0.0, 0.0, 0.0);
+    float accD = 0.0;
+    uint accCnt = 0u;
+    uint accTier = 0u;
+
+    [unroll]
+    for (uint sy = 0u; sy < 3u; ++sy) {
+      [unroll]
+      for (uint sx = 0u; sx < 3u; ++sx) {
+        float2 uv = (float2(group_thread_id.x * 3u + sx, group_thread_id.y * 3u + sy) + 0.5) / 48.0;
+        int2 gpx = ClampPxPd(int2(uv * float2(gbuf_size)), gbuf_size);
+        float4 matS = g_GbufMat.Load(int3(gpx, 0));
+        uint matA8 = (uint)round(saturate(matS.a) * 255.0);
+        if (matA8 < 144u || matA8 >= 255u) {
+          continue;
+        }
+        uint matSlot = matA8 - 144u;
+        uint matMode = (uint)round(g_MatRefl[matSlot * 3u + 0u].x);
+        if (matMode != 4u && matMode != 5u) {
+          continue;
+        }
+        int2 dpx = ClampPxPd(int2(uv * float2(depth_size)), depth_size);
+        float linZ = g_LinearZHiz.Load(int3(dpx, 0));
+        if (linZ <= 0.1 || linZ >= 2500.0) {
+          continue;
+        }
+        float3 pW = ReconstructWorldPd(uv, linZ);
+        float4 gnS = g_GbufNormal.Load(int3(gpx, 0));
+        float3 fbN = float3(0.0, 1.0, 0.0);
+        if (gnS.a > 0.15) {
+          float3 dec = gnS.xyz * 2.0 - 1.0;
+          float dl2 = dot(dec, dec);
+          if (dl2 > 1e-4) {
+            fbN = dec * rsqrt(dl2);
+          }
+        }
+        float3 nW = EstimateFlatNormalPd(dpx, uv, linZ, pW, fbN);
+        float dVal = dot(nW, pW);
+        if (!all(isfinite(nW)) || !isfinite(dVal)) {
+          continue;
+        }
+        if (accCnt == 0u) {
+          accN = nW;
+          accP = pW;
+          accD = dVal;
+          accCnt = 1u;
+          accTier = matMode;
+        } else {
+          float3 curN = normalize(accN);
+          float3 curP = accP / float(accCnt);
+          // Centroid-relative coplanarity (immune to 3000-5000m world-origin lever-arm error!).
+          if (dot(curN, nW) > 0.90 && abs(dot(curN, pW - curP)) < 2.5) {
+            accN += nW;
+            accP += pW;
+            accD += dVal;
+            accCnt += 1u;
+            if (matMode == 4u) {
+              accTier = 4u; // Half-Res takes precedence over Quarter-Res on same plane
+            }
+          }
+        }
+      }
+    }
+
+    if (accCnt > 0u) {
+      float nl2 = dot(accN, accN);
+      if (nl2 > 1e-6) {
+        float3 avgN = accN * rsqrt(nl2);
+        float3 avgP = accP / float(accCnt);
+        float avgD = dot(avgN, avgP);
+        gs_PlaneNd[tid] = float4(avgN, avgD);
+        gs_PlanePos[tid] = float4(avgP, 1.0);
+        gs_PlaneMeta[tid] = (accCnt & 0xFFFFu) | ((accTier & 0xFFFFu) << 16u);
+      }
+    }
+  }
+
+  GroupMemoryBarrierWithGroupSync();
+
+  if (tid == 0u) {
+    float3 cN[4];
+    float3 cP[4];
+    float  cD[4];
+    uint   cCnt[4];
+    uint   cTier[4];
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k) {
+      cN[k] = float3(0.0, 0.0, 0.0);
+      cP[k] = float3(0.0, 0.0, 0.0);
+      cD[k] = 0.0;
+      cCnt[k] = 0u;
+      cTier[k] = 0u;
+    }
+    uint numClusters = 0u;
+    uint totalSamples = 0u;
+
+    // Greedy plane clustering across all 256 tile votes (automatically separates opposite
+    // left/right hallway walls, floors, ceilings, and offset windows sharing one material!).
+    [loop]
+    for (uint i = 0u; i < 256u; ++i) {
+      uint meta = gs_PlaneMeta[i];
+      uint cnt = meta & 0xFFFFu;
+      if (cnt == 0u) {
+        continue;
+      }
+      uint tier = (meta >> 16u) & 0xFFFFu;
+      float4 nd = gs_PlaneNd[i];
+      float3 pos = gs_PlanePos[i].xyz;
+      totalSamples += cnt;
+
+      int bestK = -1;
+      float bestDot = 0.88;
+      [unroll]
+      for (uint k = 0u; k < 4u; ++k) {
+        if (k >= numClusters) {
+          break;
+        }
+        float3 refN = normalize(cN[k]);
+        float3 refP = cP[k] / max(float(cCnt[k]), 1.0);
+        float dn = dot(refN, nd.xyz);
+        if (dn > bestDot && abs(dot(refN, pos - refP)) < 3.5) {
+          bestDot = dn;
+          bestK = int(k);
+        }
+      }
+      if (bestK >= 0) {
+        uint bk = uint(bestK);
+        cN[bk] += nd.xyz * float(cnt);
+        cP[bk] += pos * float(cnt);
+        cD[bk] += nd.w * float(cnt);
+        cCnt[bk] += cnt;
+        if (tier == 4u) {
+          cTier[bk] = 4u;
+        }
+      } else if (numClusters < 4u) {
+        cN[numClusters] = nd.xyz * float(cnt);
+        cP[numClusters] = pos * float(cnt);
+        cD[numClusters] = nd.w * float(cnt);
+        cCnt[numClusters] = cnt;
+        cTier[numClusters] = tier;
+        numClusters += 1u;
+      }
+    }
+
+    // Sort clusters descending by sample count (small 4-element insertion/bubble sort).
+    [unroll]
+    for (uint a = 0u; a < 3u; ++a) {
+      [unroll]
+      for (uint b = a + 1u; b < 4u; ++b) {
+        if (cCnt[b] > cCnt[a]) {
+          float3 tn = cN[a]; cN[a] = cN[b]; cN[b] = tn;
+          float3 tp = cP[a]; cP[a] = cP[b]; cP[b] = tp;
+          float  td = cD[a]; cD[a] = cD[b]; cD[b] = td;
+          uint   tc = cCnt[a]; cCnt[a] = cCnt[b]; cCnt[b] = tc;
+          uint   tt = cTier[a]; cTier[a] = cTier[b]; cTier[b] = tt;
+        }
+      }
+    }
+
+    uint limit = clamp(max_planes, 1u, 4u);
+    uint outCount = 0u;
+    [unroll]
+    for (uint p = 0u; p < 4u; ++p) {
+      uint baseOff = 16u + p * 48u;
+      if (p < limit && cCnt[p] >= 3u) {
+        float3 fn = normalize(cN[p]);
+        float3 fp = cP[p] / float(cCnt[p]);
+        float fd = dot(fn, fp);
+        g_PlaneOut.Store4(baseOff + 0u, uint4(asuint(fn.x), asuint(fn.y), asuint(fn.z), asuint(fd)));
+        g_PlaneOut.Store4(baseOff + 16u, uint4(cCnt[p], cTier[p], 0u, 0u));
+        g_PlaneOut.Store4(baseOff + 32u, uint4(asuint(fp.x), asuint(fp.y), asuint(fp.z), 0u));
+        outCount += 1u;
+      } else {
+        g_PlaneOut.Store4(baseOff + 0u, uint4(0u, 0u, 0u, 0u));
+        g_PlaneOut.Store4(baseOff + 16u, uint4(0u, 0u, 0u, 0u));
+        g_PlaneOut.Store4(baseOff + 32u, uint4(0u, 0u, 0u, 0u));
+      }
+    }
+    g_PlaneOut.Store4(0u, uint4(outCount, totalSamples, 0u, 0u));
+  }
+    }
+}
+
+pass PlanarResolve : compute(8, 8, 1) {
+    cbuf(AcfaPlanarResolveConstants);
+    reads(g_LinearZHiz @t0, g_GbufNormal @t1, g_GbufMat @t2);
+    dispatch(160, 90, 1);
+    ipc_slot("acfa_planar_resolve_cs");
+    bytecode_sym("kAcfaPlanarResolveCS");
+    bytecode_file("acfa_planar_resolve_cs.h");
+
+    preamble_hlsl {
+RWTexture2D<float4> g_ReflOut : register(u0);
+Texture2D<float4> g_Planar0 : register(t3);
+Texture2D<float4> g_Planar1 : register(t4);
+Texture2D<float4> g_Planar2 : register(t5);
+Texture2D<float4> g_Planar3 : register(t6);
+Texture2D<float4> g_EnvOct  : register(t7);
+SamplerState sClampLinear : register(s0);
+
+cbuffer AcfaMatReflTable : register(b1) {
+  float4 g_MatRefl[333];
+};
+
+int2 ClampPxPr(int2 p, uint2 sz) {
+  return clamp(p, int2(0, 0), int2(int(max(1u, sz.x)) - 1, int(max(1u, sz.y)) - 1));
+}
+
+float3 SanitizePlanarRgb(float3 c) {
+  float3 res = float3(0.0, 0.0, 0.0);
+  if (all(isfinite(c))) {
+    res = max(c, float3(0.0, 0.0, 0.0));
+    float peak = max(res.r, max(res.g, res.b));
+    if (peak > 16.0) {
+      float comp = 16.0 + (peak - 16.0) / (1.0 + (peak - 16.0) * 0.15);
+      res *= (comp / peak);
+    }
+  }
+  return res;
+}
+
+float2 OctEncodeZenithPr(float3 d) {
+  float3 n = float3(d.x, d.z, d.y);
+  float invL1 = 1.0 / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+  float2 p = n.xy * invL1;
+  if (n.z < 0.0) {
+    float2 s = float2((p.x >= 0.0) ? 1.0 : -1.0, (p.y >= 0.0) ? 1.0 : -1.0);
+    p = (1.0 - abs(p.yx)) * s;
+  }
+  return p * 0.5 + 0.5;
+}
+
+float3 ReconstructWorldPr(float2 uv, float linZ) {
+  float2 invD = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float2 uvUnj = uv - cur_jitter_px * invD;
+  float2 ndc = float2(uvUnj.x * 2.0 - 1.0, 1.0 - uvUnj.y * 2.0);
+  float3 pv = float3(ndc.x * inv_fx * linZ, ndc.y * inv_fy * linZ, linZ);
+  return cam_pos_world.xyz + view_row0.xyz * pv.x + view_row1.xyz * pv.y + view_row2.xyz * pv.z;
+}
+
+float3 EstimateFlatNormalPr(int2 dpx, float zC, float3 pC, float3 fallbackN) {
+  float3 result = fallbackN;
+  int2 pL = ClampPxPr(dpx + int2(-2, 0), depth_size);
+  int2 pR = ClampPxPr(dpx + int2( 2, 0), depth_size);
+  int2 pU = ClampPxPr(dpx + int2(0, -2), depth_size);
+  int2 pD = ClampPxPr(dpx + int2(0,  2), depth_size);
+  float zL = g_LinearZHiz.Load(int3(pL, 0));
+  float zR = g_LinearZHiz.Load(int3(pR, 0));
+  float zU = g_LinearZHiz.Load(int3(pU, 0));
+  float zD = g_LinearZHiz.Load(int3(pD, 0));
+  float tol = max(zC * 0.03, 0.25);
+  bool okL = (zL < 64000.0 && abs(zL - zC) < tol);
+  bool okR = (zR < 64000.0 && abs(zR - zC) < tol);
+  bool okU = (zU < 64000.0 && abs(zU - zC) < tol);
+  bool okD = (zD < 64000.0 && abs(zD - zC) < tol);
+  float2 invD = 1.0 / max(float2(1.0, 1.0), float2(depth_size));
+  float3 dX = float3(0.0, 0.0, 0.0);
+  float3 dY = float3(0.0, 0.0, 0.0);
+  bool hasX = false;
+  bool hasY = false;
+  if (okL && okR) {
+    dX = ReconstructWorldPr((float2(pR) + 0.5) * invD, zR) - ReconstructWorldPr((float2(pL) + 0.5) * invD, zL);
+    hasX = true;
+  } else if (okR) {
+    dX = ReconstructWorldPr((float2(pR) + 0.5) * invD, zR) - pC;
+    hasX = true;
+  } else if (okL) {
+    dX = pC - ReconstructWorldPr((float2(pL) + 0.5) * invD, zL);
+    hasX = true;
+  }
+  if (okU && okD) {
+    dY = ReconstructWorldPr((float2(pD) + 0.5) * invD, zD) - ReconstructWorldPr((float2(pU) + 0.5) * invD, zU);
+    hasY = true;
+  } else if (okD) {
+    dY = ReconstructWorldPr((float2(pD) + 0.5) * invD, zD) - pC;
+    hasY = true;
+  } else if (okU) {
+    dY = pC - ReconstructWorldPr((float2(pU) + 0.5) * invD, zU);
+    hasY = true;
+  }
+  if (hasX && hasY) {
+    float3 ng = cross(dY, dX);
+    float l2 = dot(ng, ng);
+    if (l2 > 1e-8) {
+      ng *= rsqrt(l2);
+      float3 toCam = cam_pos_world.xyz - pC;
+      if (dot(ng, toCam) < 0.0) {
+        ng = -ng;
+      }
+      result = ng;
+    }
+  }
+  return result;
+}
+
+float4 SamplePlanarSlot(uint idx, float2 uv) {
+  float2 suv = saturate(uv);
+  float4 res = float4(0.0, 0.0, 0.0, 0.0);
+  if (idx == 0u)      res = g_Planar0.SampleLevel(sClampLinear, suv, 0.0);
+  else if (idx == 1u) res = g_Planar1.SampleLevel(sClampLinear, suv, 0.0);
+  else if (idx == 2u) res = g_Planar2.SampleLevel(sClampLinear, suv, 0.0);
+  else                res = g_Planar3.SampleLevel(sClampLinear, suv, 0.0);
+  return res;
+}
+
+float4 LoadPlanarSlot(uint idx, int2 p, uint2 rtSz) {
+  int2 cp = ClampPxPr(p, rtSz);
+  float4 res = float4(0.0, 0.0, 0.0, 0.0);
+  if (idx == 0u)      res = g_Planar0.Load(int3(cp, 0));
+  else if (idx == 1u) res = g_Planar1.Load(int3(cp, 0));
+  else if (idx == 2u) res = g_Planar2.Load(int3(cp, 0));
+  else                res = g_Planar3.Load(int3(cp, 0));
+  return res;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= out_size.x || dispatch_id.y >= out_size.y) {
+    return;
+  }
+  int2 px = int2(dispatch_id.xy);
+  bool swapRb = (flags & 1u) != 0u;
+  bool preserveExisting = (flags & 2u) != 0u;
+  bool hasGbuf = (flags & 4u) != 0u;
+  bool hasMatTable = (flags & 8u) != 0u;
+  bool hasEnvOct = (flags & 16u) != 0u;
+  bool isStaticFrozen = (flags & 32u) != 0u;
+
+  if (!hasGbuf || !hasMatTable || depth_size.x == 0u || depth_size.y == 0u ||
+      gbuf_size.x == 0u || gbuf_size.y == 0u) {
+    if (!preserveExisting) {
+      g_ReflOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(out_size));
+  float2 uv = (float2(dispatch_id.xy) + 0.5) * invOut;
+  int2 gpx = ClampPxPr(int2(uv * float2(gbuf_size)), gbuf_size);
+  float4 matS = g_GbufMat.Load(int3(gpx, 0));
+  uint matA8 = (uint)round(saturate(matS.a) * 255.0);
+  if (matA8 < 144u || matA8 >= 255u) {
+    if (!preserveExisting) {
+      g_ReflOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+  uint matSlot = matA8 - 144u;
+  float4 mr0 = g_MatRefl[matSlot * 3u + 0u];
+  float4 mr1 = g_MatRefl[matSlot * 3u + 1u];
+  uint matMode = (uint)round(mr0.x);
+  if (matMode != 4u && matMode != 5u) {
+    if (!preserveExisting) {
+      g_ReflOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return;
+  }
+
+  int2 dpx = ClampPxPr(int2(uv * float2(depth_size)), depth_size);
+  float linZ = g_LinearZHiz.Load(int3(dpx, 0));
+  if (linZ <= 0.05 || linZ >= 64000.0) {
+    g_ReflOut[px] = float4(0.0, 0.0, 0.0, 0.0);
+    return;
+  }
+
+  float3 pW = ReconstructWorldPr(uv, linZ);
+  float4 gnS = g_GbufNormal.Load(int3(gpx, 0));
+  float3 nBump = float3(0.0, 1.0, 0.0);
+  if (gnS.a > 0.15) {
+    float3 dec = gnS.xyz * 2.0 - 1.0;
+    float dl2 = dot(dec, dec);
+    if (dl2 > 1e-4) {
+      nBump = dec * rsqrt(dl2);
+    }
+  }
+  float3 nFlat = EstimateFlatNormalPr(dpx, linZ, pW, nBump);
+
+  float4 pNd[4] = { plane_nd0, plane_nd1, plane_nd2, plane_nd3 };
+  float4 pMeta[4] = { plane_meta0, plane_meta1, plane_meta2, plane_meta3 };
+
+  int bestSlot = -1;
+  float bestScore = -1e30;
+  [unroll]
+  for (uint k = 0u; k < 4u; ++k) {
+    if (k >= plane_count || pMeta[k].w < 0.5) {
+      continue;
+    }
+    float dn = dot(nFlat, pNd[k].xyz);
+    float distToPlane = abs(dot(pNd[k].xyz, pW) - pNd[k].w);
+    if (dn > 0.70) {
+      float score = dn * 3.0 - min(distToPlane, 40.0) * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSlot = int(k);
+      }
+    }
+  }
+
+  float rough = clamp(matS.r + mr1.x, 0.02, 0.99);
+  float nFlatten = saturate(mr0.w);
+
+  if (bestSlot < 0) {
+    // Graceful fallback if more than max_planes angled mirrors are visible at once.
+    float3 fbRgb = float3(0.0, 0.0, 0.0);
+    float fbConf = 0.0;
+    if (hasEnvOct) {
+      float3 Vw = normalize(cam_pos_world.xyz - pW);
+      float3 Rw = reflect(-Vw, nFlat);
+      float4 tap = g_EnvOct.SampleLevel(sClampLinear, OctEncodeZenithPr(Rw), clamp(rough * 4.0, 0.0, 5.0));
+      if (tap.a > 0.05) {
+        fbRgb = SanitizePlanarRgb(tap.rgb / max(tap.a, 1e-4));
+        fbConf = saturate(tap.a);
+      }
+    }
+    g_ReflOut[px] = float4(fbRgb * fbConf, fbConf);
+    return;
+  }
+
+  uint sIdx = uint(bestSlot);
+  uint2 rtSz = uint2(max(1u, uint(pMeta[sIdx].x)), max(1u, uint(pMeta[sIdx].y)));
+  bool isQuarter = (pMeta[sIdx].z > 0.5);
+
+  // Subtle normal-map ripple perturbation projected onto screen space (zero distortion when nFlatten=1).
+  float3 nDelta = (nBump - nFlat) * (1.0 - nFlatten);
+  float2 rippleUv = float2(dot(nDelta, view_row0.xyz), -dot(nDelta, view_row1.xyz)) * 0.016;
+  float2 sampleUv = saturate(uv + rippleUv);
+  float staticEdgeFade = 1.0;
+
+  if (isStaticFrozen) {
+    // World-space virtual-camera parallax reprojection against the frozen planar mirror capture!
+    // At capture viewpoint this matches live 1:1; as camera moves, reflected ray shifts naturally!
+    float4 pEff[4] = { plane_eff_n0, plane_eff_n1, plane_eff_n2, plane_eff_n3 };
+    float3 nEff = pEff[sIdx].xyz;
+    float effL2 = dot(nEff, nEff);
+    nEff = (effL2 > 0.1) ? (nEff * rsqrt(effL2)) : nFlat;
+    float pDist = max(pEff[sIdx].w, 5.0);
+    float3 Vw = normalize(cam_pos_world.xyz - pW);
+    float3 Rw = reflect(-Vw, nEff);
+    float3 qVirt = pW + Rw * pDist;
+    float4 clipV = float4(0.0, 0.0, 0.0, 0.0);
+    if (sIdx == 0u)      clipV = mul(plane_vp_virt0, float4(qVirt, 1.0));
+    else if (sIdx == 1u) clipV = mul(plane_vp_virt1, float4(qVirt, 1.0));
+    else if (sIdx == 2u) clipV = mul(plane_vp_virt2, float4(qVirt, 1.0));
+    else                 clipV = mul(plane_vp_virt3, float4(qVirt, 1.0));
+    if (clipV.w > 1e-4) {
+      float2 ndcV = clipV.xy / clipV.w;
+      float2 uvV = float2(ndcV.x * 0.5 + 0.5, 0.5 - ndcV.y * 0.5) + rippleUv;
+      float2 edgeD = min(uvV, 1.0 - uvV);
+      staticEdgeFade = saturate(min(edgeD.x, edgeD.y) * 16.0);
+      sampleUv = saturate(uvV);
+    } else {
+      staticEdgeFade = 0.0;
+    }
+  }
+
+  float3 outCol = float3(0.0, 0.0, 0.0);
+  if (isQuarter && !isStaticFrozen) {
+    // Quarter-Res Bilateral Edge-Aware Upsample: weights 2x2 quarter-res taps by full-res
+    // LinearZ & normal continuity so reflections never bleed across window frames or mullions!
+    float2 qPos = sampleUv * float2(rtSz) - 0.5;
+    int2 qBase = int2(floor(qPos));
+    float2 qFrac = qPos - float2(qBase);
+    float3 sumC = float3(0.0, 0.0, 0.0);
+    float sumW = 0.0;
+    float2 invRt = 1.0 / float2(rtSz);
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy) {
+      [unroll]
+      for (int dx = 0; dx <= 1; ++dx) {
+        int2 qp = ClampPxPr(qBase + int2(dx, dy), rtSz);
+        float2 qUv = (float2(qp) + 0.5) * invRt;
+        int2 qDpx = ClampPxPr(int2(qUv * float2(depth_size)), depth_size);
+        float qZ = g_LinearZHiz.Load(int3(qDpx, 0));
+        float dz = abs(qZ - linZ) / max(linZ * 0.05, 0.25);
+        float wZ = (qZ < 64000.0) ? exp2(-dz * dz * 3.0) : 0.02;
+        float wB = ((dx == 0) ? (1.0 - qFrac.x) : qFrac.x) *
+                   ((dy == 0) ? (1.0 - qFrac.y) : qFrac.y);
+        float w = wB * max(wZ, 0.01);
+        float3 tapRgb = LoadPlanarSlot(sIdx, qp, rtSz).rgb;
+        sumC += SanitizePlanarRgb(tapRgb) * w;
+        sumW += w;
+      }
+    }
+    outCol = (sumW > 1e-4) ? (sumC / sumW) : float3(0.0, 0.0, 0.0);
+  } else {
+    // Half-Res direct crisp mirror sample (or bilinear reprojected Static Planar sample)!
+    float3 tapRgb = SamplePlanarSlot(sIdx, sampleUv).rgb;
+    outCol = SanitizePlanarRgb(tapRgb);
+  }
+
+  // Roughness-proportional 5-tap micro-filter for frosted/satin glass (bypassed for mirror glass R < 0.08).
+  if (rough > 0.08) {
+    float blurPx = saturate((rough - 0.08) / 0.55) * (isQuarter ? 1.75 : 2.75);
+    float2 stepUv = float2(blurPx, blurPx) / float2(rtSz);
+    float3 cL = SamplePlanarSlot(sIdx, sampleUv + float2(-stepUv.x, 0.0)).rgb;
+    float3 cR = SamplePlanarSlot(sIdx, sampleUv + float2( stepUv.x, 0.0)).rgb;
+    float3 cU = SamplePlanarSlot(sIdx, sampleUv + float2(0.0, -stepUv.y)).rgb;
+    float3 cD = SamplePlanarSlot(sIdx, sampleUv + float2(0.0,  stepUv.y)).rgb;
+    float3 avg5 = (outCol * 2.0 + SanitizePlanarRgb(cL) + SanitizePlanarRgb(cR) +
+                   SanitizePlanarRgb(cU) + SanitizePlanarRgb(cD)) * (1.0 / 6.0);
+    outCol = lerp(outCol, avg5, saturate((rough - 0.08) * 3.0));
+  }
+
+  if (isStaticFrozen && staticEdgeFade < 0.999) {
+    float3 fbRgb = outCol;
+    if (hasEnvOct) {
+      float3 Vw = normalize(cam_pos_world.xyz - pW);
+      float3 Rw = reflect(-Vw, nFlat);
+      float4 tap = g_EnvOct.SampleLevel(sClampLinear, OctEncodeZenithPr(Rw), clamp(rough * 4.0, 0.0, 5.0));
+      if (tap.a > 0.05) {
+        fbRgb = SanitizePlanarRgb(tap.rgb / max(tap.a, 1e-4));
+      }
+    }
+    outCol = lerp(fbRgb, outCol, staticEdgeFade);
+  }
+
+  g_ReflOut[px] = float4(outCol, 1.0);
+    }
+}
+
+schedule Main {
+    run PlanarDiscover;
+    run PlanarResolve;
+}

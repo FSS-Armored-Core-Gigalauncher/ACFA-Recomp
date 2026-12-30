@@ -13,6 +13,7 @@ namespace acfa {
 struct SavedMaterialEntry {
   std::string label;
   std::string map_hint;
+  std::string cubemap_name;
   uint16_t tf0_w = 0;
   uint16_t tf0_h = 0;
   uint64_t last_ps_hash = 0;

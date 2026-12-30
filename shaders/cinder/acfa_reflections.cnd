@@ -155,6 +155,13 @@ cbuffer AcfaEnvOctMipGenConstants layout(cbuffer16) {
     pad1     : u32;
 }
 
+cbuffer AcfaRtAlbedoBlitConstants layout(cbuffer16) {
+    target_slice : u32;
+    flags        : u32; // bit0=clearNeutral, bit1=srgbToLinear
+    pad0         : u32;
+    pad1         : u32;
+}
+
 resources {
     import g_SrcColor     : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_LinearZHiz   : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
@@ -986,10 +993,8 @@ float3 ViewDirToWorld(float3 dv) {
     if (surfOk) {
       // OIDN 3 slope-adapted per-tap bilinear disocclusion + catmull_rom_clamp interior warp:
       // tight (3.2%) on flat surfaces, relaxes automatically on grazing slopes via depthSlope,
-      // and sharpens moving glossy reflections via 5-tap Catmull-Rom clamped to inner 2x2 bounds!
-      float2 hPos = uvReproj * float2(output_size) - 0.5;
-      int2 baseH = int2(floor(hPos));
-      float2 fH = hPos - float2(baseH);
+      // and if virtual-image parallax lands on an occluder (e.g. moving player mech in front of
+      // glass), automatically retries surface reprojection (uvSurf) before triggering disocclusion!
       float slopeRel = clamp(0.032 + depthSlope * 0.65, 0.032, 0.085);
       float zTol = max(expectedPrevZ * slopeRel, 0.18);
 
@@ -1000,30 +1005,51 @@ float3 ViewDirToWorld(float3 dv) {
       float4 innerMin = float4(1e30, 1e30, 1e30, 1e30);
       float4 innerMax = float4(0.0, 0.0, 0.0, 0.0);
       uint innerValidCount = 0u;
+
+      float2 activeReprojUv = uvReproj;
       [unroll]
-      for (int oy = 0; oy <= 1; ++oy) {
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt == 1) {
+          if (histWSum > 0.05 || dot(uvReproj - uvSurf, uvReproj - uvSurf) < 1e-10) {
+            break;
+          }
+          activeReprojUv = uvSurf;
+          histSum = float4(0.0, 0.0, 0.0, 0.0);
+          histWSum = 0.0;
+          disoccValid = 0.0;
+          minDepthErr = 1.0;
+          innerMin = float4(1e30, 1e30, 1e30, 1e30);
+          innerMax = float4(0.0, 0.0, 0.0, 0.0);
+          innerValidCount = 0u;
+        }
+        float2 hPos = activeReprojUv * float2(output_size) - 0.5;
+        int2 baseH = int2(floor(hPos));
+        float2 fH = hPos - float2(baseH);
         [unroll]
-        for (int ox = 0; ox <= 1; ++ox) {
-          int2 tapCoord = baseH + int2(ox, oy);
-          bool inImg = (tapCoord.x >= 0 && tapCoord.y >= 0 &&
-                        tapCoord.x < (int)output_size.x && tapCoord.y < (int)output_size.y);
-          if (!inImg) continue;
-          float pz = g_ReflDepthHist_prev.Load(int3(tapCoord, 0));
-          if (pz < 64000.0) {
-            float derr = abs(pz - expectedPrevZ) / zTol;
-            if (derr < 1.0) {
-              float bW = ((ox == 0) ? (1.0 - fH.x) : fH.x) *
-                         ((oy == 0) ? (1.0 - fH.y) : fH.y);
-              float4 tapH = g_ReflHist_prev.Load(int3(tapCoord, 0));
-              disoccValid += bW;
-              innerMin = min(innerMin, tapH);
-              innerMax = max(innerMax, tapH);
-              innerValidCount += 1u;
-              float zW = saturate(1.0 - derr);
-              float w = bW * zW;
-              histSum += tapH * w;
-              histWSum += w;
-              minDepthErr = min(minDepthErr, derr);
+        for (int oy = 0; oy <= 1; ++oy) {
+          [unroll]
+          for (int ox = 0; ox <= 1; ++ox) {
+            int2 tapCoord = baseH + int2(ox, oy);
+            bool inImg = (tapCoord.x >= 0 && tapCoord.y >= 0 &&
+                          tapCoord.x < (int)output_size.x && tapCoord.y < (int)output_size.y);
+            if (!inImg) continue;
+            float pz = g_ReflDepthHist_prev.Load(int3(tapCoord, 0));
+            if (pz < 64000.0) {
+              float derr = abs(pz - expectedPrevZ) / zTol;
+              if (derr < 1.0) {
+                float bW = ((ox == 0) ? (1.0 - fH.x) : fH.x) *
+                           ((oy == 0) ? (1.0 - fH.y) : fH.y);
+                float4 tapH = g_ReflHist_prev.Load(int3(tapCoord, 0));
+                disoccValid += bW;
+                innerMin = min(innerMin, tapH);
+                innerMax = max(innerMax, tapH);
+                innerValidCount += 1u;
+                float zW = saturate(1.0 - derr);
+                float w = bW * zW;
+                histSum += tapH * w;
+                histWSum += w;
+                minDepthErr = min(minDepthErr, derr);
+              }
             }
           }
         }
@@ -1034,7 +1060,7 @@ float3 ViewDirToWorld(float3 dv) {
         // OIDN 3 catmull_rom_clamp: on moving glossy interiors where all 4 inner taps match depth,
         // use 5-tap Jimenez Catmull-Rom strictly clamped to [innerMin, innerMax] (zero ringing!).
         if (mvPxLen >= 0.08 && roughness < 0.55 && innerValidCount == 4u && disoccValid > 0.95) {
-          float2 samplePos = uvReproj * float2(output_size);
+          float2 samplePos = activeReprojUv * float2(output_size);
           float2 tc1 = floor(samplePos - 0.5) + 0.5;
           float2 f = samplePos - tc1;
           float2 f2 = f * f;
@@ -1582,7 +1608,7 @@ float4 LoadWorldNormalPacked(int2 px, float2 invOut, bool hasGbuf, uint2 gbufSz)
 // ============================================================================
 pass EnvOctUpdate : compute(8, 8, 1) {
     cbuf(AcfaEnvOctUpdateConstants);
-    reads(g_ReflHdrPyr, g_LinearZHiz, g_EnvOctPrev);
+    reads(g_ReflHdrPyr, g_LinearZHiz, g_EnvOctPrev, g_DynVel);
     writes(g_EnvOctCur);
     samplers(sClampLinear @s0);
     dispatch(64, 64, 1);
@@ -1594,6 +1620,7 @@ pass EnvOctUpdate : compute(8, 8, 1) {
 static const uint kOctFlagReset     = (1u << 0);
 static const uint kOctFlagSkyOnly   = (1u << 1);
 static const uint kOctFlagSoftDecay = (1u << 2);
+static const uint kOctFlagHasDynVel = (1u << 3);
 
 // Zenith-centered octahedral decode (AC6 RUBICON-RTR / EnvOct convention):
 // +Y zenith sits at (0.5, 0.5) so the entire upper sky hemisphere has ZERO seam!
@@ -1663,9 +1690,45 @@ float3 OctDecodeZenith(float2 uv01) {
           }
         }
       } else {
-        // Off-screen finite-geometry dome: ONLY write solid geometry (linZ < 64000), never sky!
-        if (linZ < 64000.0) {
-          float3 curHdr = SanitizeHdr(g_ReflHdrPyr.SampleLevel(sClampLinear, uv, 2.0).rgb);
+        // Off-screen finite-geometry dome (Phase A fix):
+        // Previously 36m/18m rejected entire indoor corridors (like B7's 16-32m hallway), leaving
+        // EnvOct mip0..2 empty! Now use a tight player-mech exclusion box (14m center cone + DynVel)
+        // and allow static hallway geometry all the way down to 2.0m everywhere else!
+        bool hasDynVel = (flags & kOctFlagHasDynVel) != 0u;
+        bool inMechScreenCone = (abs(uv.x - 0.5) < 0.16 && uv.y > 0.30);
+        float minStaticZ = inMechScreenCone ? 14.5 : 2.0;
+        float minGuardZ = inMechScreenCone ? 13.5 : 1.5;
+        bool validEnv = (linZ >= minStaticZ && linZ < 64000.0);
+        if (validEnv) {
+          float zL = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(-4, 0), depth_size), 0));
+          float zR = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(4, 0), depth_size), 0));
+          float zU = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(0, -4), depth_size), 0));
+          float zD = g_LinearZHiz.Load(int3(ClampPx(dpx + int2(0, 4), depth_size), 0));
+          float minZ = min(min(zL, zR), min(zU, zD));
+          float maxZ = max(max(zL, zR), max(zU, zD));
+          if (minZ < minGuardZ || maxZ >= 64000.0) {
+            validEnv = false;
+          }
+        }
+        if (validEnv && hasDynVel) {
+          uint vw = 0u, vh = 0u;
+          g_DynVel.GetDimensions(vw, vh);
+          if (vw > 0u && vh > 0u) {
+            int2 vpx = ClampPx(int2(uv * float2(vw, vh)), uint2(vw, vh));
+            float2 v0 = g_DynVel.Load(int3(vpx, 0));
+            float2 vL = g_DynVel.Load(int3(ClampPx(vpx + int2(-3, 0), uint2(vw, vh)), 0));
+            float2 vR = g_DynVel.Load(int3(ClampPx(vpx + int2(3, 0), uint2(vw, vh)), 0));
+            float2 vU = g_DynVel.Load(int3(ClampPx(vpx + int2(0, -3), uint2(vw, vh)), 0));
+            float2 vD = g_DynVel.Load(int3(ClampPx(vpx + int2(0, 3), uint2(vw, vh)), 0));
+            float mvMax = max(max(abs(v0.x) + abs(v0.y), max(abs(vL.x) + abs(vL.y), abs(vR.x) + abs(vR.y))),
+                              max(abs(vU.x) + abs(vU.y), abs(vD.x) + abs(vD.y)));
+            if (mvMax > 1e-5) {
+              validEnv = false;
+            }
+          }
+        }
+        if (validEnv) {
+          float3 curHdr = SanitizeHdr(g_ReflHdrPyr.SampleLevel(sClampLinear, uv, 0.0).rgb);
           if (prevVal.a < 0.05) {
             outVal = float4(curHdr, 1.0);
           } else {
@@ -1818,10 +1881,123 @@ float4 ReduceOct2x2(float4 a, float4 b, float4 c, float4 d) {
     }
 }
 
+// ============================================================================
+// Pass 8: 1-Dispatch 128x128 6-Mip Diffuse Albedo Slice Blit -> Texture2DArray
+// Copies a live X360 tf0 diffuse texture into our owned 512-slice RT Albedo Array
+// (sRGB->Linear + 6-mip box pyramid in 1 dispatch, 0 guest-cache eviction risk!).
+// ============================================================================
+pass RtAlbedoBlit : compute(16, 16, 1) {
+    cbuf(AcfaRtAlbedoBlitConstants);
+    dispatch(4, 4, 1);
+    ipc_slot("acfa_rt_albedo_blit_cs");
+    bytecode_sym("kAcfaRtAlbedoBlitCS");
+    bytecode_file("acfa_rt_albedo_blit_cs.h");
+
+    preamble_hlsl {
+Texture2D<float4>        g_AlbedoSrc      : register(t0);
+RWTexture2DArray<float4> g_AlbedoOut_mip0 : register(u0);
+RWTexture2DArray<float4> g_AlbedoOut_mip1 : register(u1);
+RWTexture2DArray<float4> g_AlbedoOut_mip2 : register(u2);
+RWTexture2DArray<float4> g_AlbedoOut_mip3 : register(u3);
+RWTexture2DArray<float4> g_AlbedoOut_mip4 : register(u4);
+RWTexture2DArray<float4> g_AlbedoOut_mip5 : register(u5);
+SamplerState             sAlbClampLinear  : register(s0);
+
+groupshared float4 gs_alb[16][16];
+
+float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
+  float4 res = float4(0.32, 0.32, 0.34, 1.0);
+  if (!clearNeutral) {
+    float2 uv = (float2(p) + 0.5) * (1.0 / 128.0);
+    float4 c = g_AlbedoSrc.SampleLevel(sAlbClampLinear, uv, 0.0);
+    c = all(isfinite(c)) ? saturate(c) : float4(0.32, 0.32, 0.34, 1.0);
+    if (toLinear) {
+      c.rgb = pow(max(c.rgb, float3(0.0, 0.0, 0.0)), 2.2);
+    }
+    res = c;
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  bool clearNeutral = (flags & 1u) != 0u;
+  bool toLinear = (flags & 2u) != 0u;
+  uint sl = target_slice;
+  uint2 base0 = dispatch_id.xy * 2u;
+
+  float4 s00 = SampleAlbedoTex(base0 + uint2(0u, 0u), clearNeutral, toLinear);
+  float4 s10 = SampleAlbedoTex(base0 + uint2(1u, 0u), clearNeutral, toLinear);
+  float4 s01 = SampleAlbedoTex(base0 + uint2(0u, 1u), clearNeutral, toLinear);
+  float4 s11 = SampleAlbedoTex(base0 + uint2(1u, 1u), clearNeutral, toLinear);
+  if (base0.x + 1u < 128u && base0.y + 1u < 128u) {
+    g_AlbedoOut_mip0[uint3(base0 + uint2(0u, 0u), sl)] = s00;
+    g_AlbedoOut_mip0[uint3(base0 + uint2(1u, 0u), sl)] = s10;
+    g_AlbedoOut_mip0[uint3(base0 + uint2(0u, 1u), sl)] = s01;
+    g_AlbedoOut_mip0[uint3(base0 + uint2(1u, 1u), sl)] = s11;
+  }
+
+  float4 m1 = (s00 + s10 + s01 + s11) * 0.25;
+  if (dispatch_id.x < 64u && dispatch_id.y < 64u) {
+    g_AlbedoOut_mip1[uint3(dispatch_id.xy, sl)] = m1;
+  }
+  gs_alb[group_thread_id.y][group_thread_id.x] = m1;
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 1u) == 0u && (group_thread_id.y & 1u) == 0u) {
+    float4 m2 = (gs_alb[group_thread_id.y][group_thread_id.x] +
+                 gs_alb[group_thread_id.y][group_thread_id.x + 1u] +
+                 gs_alb[group_thread_id.y + 1u][group_thread_id.x] +
+                 gs_alb[group_thread_id.y + 1u][group_thread_id.x + 1u]) * 0.25;
+    gs_alb[group_thread_id.y][group_thread_id.x] = m2;
+    uint2 p2 = dispatch_id.xy >> 1u;
+    if (p2.x < 32u && p2.y < 32u) {
+      g_AlbedoOut_mip2[uint3(p2, sl)] = m2;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 3u) == 0u && (group_thread_id.y & 3u) == 0u) {
+    float4 m3 = (gs_alb[group_thread_id.y][group_thread_id.x] +
+                 gs_alb[group_thread_id.y][group_thread_id.x + 2u] +
+                 gs_alb[group_thread_id.y + 2u][group_thread_id.x] +
+                 gs_alb[group_thread_id.y + 2u][group_thread_id.x + 2u]) * 0.25;
+    gs_alb[group_thread_id.y][group_thread_id.x] = m3;
+    uint2 p3 = dispatch_id.xy >> 2u;
+    if (p3.x < 16u && p3.y < 16u) {
+      g_AlbedoOut_mip3[uint3(p3, sl)] = m3;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if ((group_thread_id.x & 7u) == 0u && (group_thread_id.y & 7u) == 0u) {
+    float4 m4 = (gs_alb[group_thread_id.y][group_thread_id.x] +
+                 gs_alb[group_thread_id.y][group_thread_id.x + 4u] +
+                 gs_alb[group_thread_id.y + 4u][group_thread_id.x] +
+                 gs_alb[group_thread_id.y + 4u][group_thread_id.x + 4u]) * 0.25;
+    gs_alb[group_thread_id.y][group_thread_id.x] = m4;
+    uint2 p4 = dispatch_id.xy >> 3u;
+    if (p4.x < 8u && p4.y < 8u) {
+      g_AlbedoOut_mip4[uint3(p4, sl)] = m4;
+    }
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
+    float4 m5 = (gs_alb[0][0] + gs_alb[0][8] + gs_alb[8][0] + gs_alb[8][8]) * 0.25;
+    uint2 p5 = dispatch_id.xy >> 4u;
+    if (p5.x < 4u && p5.y < 4u) {
+      g_AlbedoOut_mip5[uint3(p5, sl)] = m5;
+    }
+  }
+    }
+}
+
 schedule Main {
     run ReflHdrPyr;
     run EnvOctUpdate;
     run EnvOctMipGen;
+    run RtAlbedoBlit;
     run SsrTrace;
     run ReflTemporal;
     run ReflSpatialH;

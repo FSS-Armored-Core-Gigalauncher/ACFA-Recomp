@@ -327,7 +327,8 @@ REX_DETOUR(AcfaShadowMgrUpdate, void, (rex::u32 shadow_mgr, rex::u32 camera, rex
     }
   }
 
-  if (bridge && camera_readable) {
+  if (bridge && camera_readable &&
+      bridge->cubemap_capture_active.load(std::memory_order_acquire) == 0u) {
     float raw_v[16]{};
     float raw_vp[16]{};
     bool all_finite = true;
@@ -410,7 +411,9 @@ REX_DETOUR(AcfaShadowCascadeQuery, rex::u32, (rex::u32 shadow_mgr, rex::u32 casc
 
 REX_DETOUR(AcfaShadowFrustumCull, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
   rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
-  if (bridge && bridge->shadow_disable_caster_cull.load(std::memory_order_relaxed) != 0) {
+  if (bridge &&
+      (bridge->shadow_disable_caster_cull.load(std::memory_order_relaxed) != 0 ||
+       bridge->cubemap_capture_active.load(std::memory_order_acquire) != 0u)) {
     return 1u;
   }
   const rex::u32 res = original(frustum, mat);
@@ -418,6 +421,79 @@ REX_DETOUR(AcfaShadowFrustumCull, rex::u32, (rex::u32 frustum, rex::u32 mat)) {
     bridge->shadow_caster_culled_calls.fetch_add(1u, std::memory_order_relaxed);
   }
   return res;
+}
+
+// Main-scene & planar-reflection frustum culler (sub_821DD890(cam, xform, bbox_min, bbox_max)).
+// When Material Studio multi-plane planar reflections are active, meshes outside the main camera
+// frustum (behind the mech, to the sides, or further down a hallway) would normally be culled and
+// vanish in the mirror. Keep any mesh within `planar_custom_cull_dist` meters of the camera alive!
+REX_DETOUR(AcfaMainFrustumCull, rex::u32,
+           (rex::u32 cam, rex::u32 xform, rex::u32 bbox_min, rex::u32 bbox_max)) {
+  const rex::u32 res = original(cam, xform, bbox_min, bbox_max);
+  if (res != 0u) {
+    return res;
+  }
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  if (!bridge || bridge->planar_custom_active_planes.load(std::memory_order_relaxed) == 0u ||
+      bridge->planar_custom_static_baked.load(std::memory_order_relaxed) != 0u) {
+    return 0u;
+  }
+  const float max_dist = bridge->planar_custom_cull_dist.load(std::memory_order_relaxed);
+  if (max_dist <= 1.0f) {
+    return 0u;
+  }
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, xform, 64u, 4u)) {
+    return 0u;
+  }
+  const rex::u8* base = frame->base;
+  float wx = rex::memory::load_and_swap<rex::f32>(base + xform + 48u);
+  float wy = rex::memory::load_and_swap<rex::f32>(base + xform + 52u);
+  float wz = rex::memory::load_and_swap<rex::f32>(base + xform + 56u);
+  float radius = 0.0f;
+  if (acfa::IsGuestSpanReadable(base, bbox_min, 12u, 4u) &&
+      acfa::IsGuestSpanReadable(base, bbox_max, 12u, 4u)) {
+    const float min_x = rex::memory::load_and_swap<rex::f32>(base + bbox_min + 0u);
+    const float min_y = rex::memory::load_and_swap<rex::f32>(base + bbox_min + 4u);
+    const float min_z = rex::memory::load_and_swap<rex::f32>(base + bbox_min + 8u);
+    const float max_x = rex::memory::load_and_swap<rex::f32>(base + bbox_max + 0u);
+    const float max_y = rex::memory::load_and_swap<rex::f32>(base + bbox_max + 4u);
+    const float max_z = rex::memory::load_and_swap<rex::f32>(base + bbox_max + 8u);
+    if (std::isfinite(min_x) && std::isfinite(max_x) && std::isfinite(min_y) &&
+        std::isfinite(max_y) && std::isfinite(min_z) && std::isfinite(max_z)) {
+      const float cx = 0.5f * (min_x + max_x);
+      const float cy = 0.5f * (min_y + max_y);
+      const float cz = 0.5f * (min_z + max_z);
+      const float ex = 0.5f * (max_x - min_x);
+      const float ey = 0.5f * (max_y - min_y);
+      const float ez = 0.5f * (max_z - min_z);
+      const float m00 = rex::memory::load_and_swap<rex::f32>(base + xform + 0u);
+      const float m01 = rex::memory::load_and_swap<rex::f32>(base + xform + 4u);
+      const float m02 = rex::memory::load_and_swap<rex::f32>(base + xform + 8u);
+      const float m10 = rex::memory::load_and_swap<rex::f32>(base + xform + 16u);
+      const float m11 = rex::memory::load_and_swap<rex::f32>(base + xform + 20u);
+      const float m12 = rex::memory::load_and_swap<rex::f32>(base + xform + 24u);
+      const float m20 = rex::memory::load_and_swap<rex::f32>(base + xform + 32u);
+      const float m21 = rex::memory::load_and_swap<rex::f32>(base + xform + 36u);
+      const float m22 = rex::memory::load_and_swap<rex::f32>(base + xform + 40u);
+      wx += cx * m00 + cy * m10 + cz * m20;
+      wy += cx * m01 + cy * m11 + cz * m21;
+      wz += cx * m02 + cy * m12 + cz * m22;
+      radius = std::sqrt(ex * ex + ey * ey + ez * ez);
+    }
+  }
+  rex::gpu::AcfaLiveCameraSnapshot cam_snap{};
+  if (!bridge->TryReadLiveCamera(cam_snap)) {
+    return 0u;
+  }
+  const float dx = wx - cam_snap.cam_pos[0];
+  const float dy = wy - cam_snap.cam_pos[1];
+  const float dz = wz - cam_snap.cam_pos[2];
+  const float limit = max_dist + radius;
+  if (dx * dx + dy * dy + dz * dz <= limit * limit) {
+    return 1u;
+  }
+  return 0u;
 }
 
 REX_DETOUR(AcfaShadowGlobalConstUpload, void, (rex::u32 shadow_mgr, rex::u32 mode)) {
@@ -1180,9 +1256,10 @@ REX_DETOUR(AcfaLoadModelResource, rex::u32, (rex::u32 model_res, rex::u32 loader
       }
 
       rex::ppc::HostToGuestCall<void>(&AcfaSmd4Finalize, smd_obj);
-      // sub_825511F0 safely destroys any existing non-shared slot 3 before attaching smd_obj and
-      // copying the 8-byte mlb_entry from slot0_res + 4 (44B sub_82532BC8 wrapper).
-      rex::ppc::HostToGuestCall<void>(&AcfaLodAttachSlotResource, lod_ptr, 3u, smd_obj, slot0_res + 4u);
+      // AcfaLodAttachSlotResource safely destroys any existing non-shared slot 3 before attaching
+      // smd_obj and copying the 8-byte mlb_entry from slot0_res + 4 (44B wrapper).
+      rex::ppc::HostToGuestCall<void>(&AcfaLodAttachSlotResource, lod_ptr, 3u, smd_obj,
+                                      slot0_res + 4u);
 
       // Copy slot 0 LOD distance -> slot 3 LOD distance on state 0 (matches sub_825529B0).
       if (state == 0u && lod < 4u) {
@@ -1432,7 +1509,7 @@ REX_DETOUR(AcfaBuildRenderBoneTable, rex::u32, (rex::u32 helper, rex::u32 drawab
   }
   rex::u8* base = frame->base;
 
-  const rex::u32 identity_mat_addr = rex::ppc::AddressOf(identity_mat_addr);
+  const rex::u32 identity_mat_addr = rex::ppc::AddressOf(kIdentityMatAddr);
   const rex::u32 skel = rex::memory::load_and_swap<rex::u32>(base + helper + 4u);
   const rex::u32 syncer = rex::memory::load_and_swap<rex::u32>(base + helper + 12u);
   const rex::u32 bone_cnt = acfa::IsGuestSpanReadable(base, skel, 8u, 4u)
@@ -1477,8 +1554,8 @@ REX_DETOUR(AcfaBuildRenderBoneTable, rex::u32, (rex::u32 helper, rex::u32 drawab
       const uint32_t n = s_fix_logs.fetch_add(1u, std::memory_order_relaxed);
       if (n < 16u) {
         REXSYS_WARN(
-            "AcfaBoneGuard: fixed OOB AcfaBuildRenderBoneTable bone[{}]=0x{:08X} (bone_array=0x{:08X}, "
-            "bone_cnt={}, tbl_cnt={}) -> identity 0x{:08X}",
+            "AcfaBoneGuard: fixed OOB AcfaBuildRenderBoneTable bone[{}]=0x{:08X} "
+            "(bone_array=0x{:08X}, bone_cnt={}, tbl_cnt={}) -> identity 0x{:08X}",
             i, ptr, bone_array, bone_cnt, tbl_cnt, identity_mat_addr);
       }
     }
@@ -1588,6 +1665,26 @@ REX_DETOUR(AcfaUpdateSunFlarePos, void, (rex::u32 flare_mgr, rex::u32 camera, re
 }
 
 REX_DETOUR(AcfaDrawSceneObject, void, (rex::u32 scene_renderer, rex::u32 render_ctx, rex::u32 obj)) {
+  // During 6-face cubemap capture, hide dynamic actors (player NEXT, enemy NEXTs, MTs,
+  // ships, turrets, missiles: part_type != 0 && part_type != 1) while keeping all static
+  // MapPieces (0), static Buildings/Objects (1), and the skybox dome (flags & 0x8000).
+  if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
+    if (bridge->cubemap_capture_active.load(std::memory_order_acquire) != 0u &&
+        obj >= 0x10000u && obj <= 0xFFFFFE00u) {
+      rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+      if (frame && frame->base && acfa::IsGuestSpanReadable(frame->base, obj, 328u, 4u)) {
+        const rex::u8 part_type = frame->base[obj + 320u];
+        const rex::u16 obj_flags = rex::memory::load_and_swap<rex::u16>(frame->base + obj + 326u);
+        const bool is_skybox = (obj_flags & 0x8000u) != 0u;
+        // Skip only confirmed dynamic actor types (2 = Enemy/MT/Ship/AF, 255 = NEXT/scripted);
+        // keep all static MapPieces (0), Objects (1), props, and skybox (0x8000).
+        if (!is_skybox && (part_type == 2u || part_type == 255u)) {
+          return;
+        }
+      }
+    }
+  }
+
   auto& sky = acfa::GetSkySunAlignState();
   if (sky.align_skybox_to_sun.load(std::memory_order_relaxed) == 0u ||
       sky.active.load(std::memory_order_relaxed) == 0u || obj < 0x10000u || obj > 0xFFFFFE00u) {
@@ -1658,4 +1755,136 @@ REX_DETOUR(AcfaDrawSceneObject, void, (rex::u32 scene_renderer, rex::u32 render_
     rex::memory::store_and_swap<rex::f32>(base + obj + 144u + (r * 4u + 2u) * 4u,
                                           orig_xz[r * 2 + 1]);
   }
+}
+
+namespace {
+
+void Transpose4x4Host(const float src[16], float dst[16]) {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      dst[r * 4 + c] = src[c * 4 + r];
+    }
+  }
+}
+
+}  // namespace
+
+// ============================================================================
+// 6-Face Authorable Cubemap Capture Camera Hijack (sub_822028E8)
+// ============================================================================
+// sub_822028E8(scene_renderer, render_ctx) runs right after sub_822073C0 copies the
+// scene camera into the per-frame stack render_ctx (r1 + 4928), and BEFORE sub_822035A0.
+// Inside sub_822028E8, AC:FA reads V@+0, vFOV@+64, near@+68, far@+72 from render_ctx+1024,
+// calls sub_821DD3A8 to rebuild P, InvV, VP, InvVP, and all 6 frustum planes natively,
+// and submits the camera to all scene shaders via sub_824020C0.
+// Because render_ctx is a per-frame stack copy, mutating render_ctx+1024 here drives
+// BOTH sub_824020C0 AND sub_822035A0 cleanly without ever touching the player's camera!
+REX_DETOUR(AcfaSubmitSceneCamera, rex::u32, (rex::u32 scene_renderer, rex::u32 render_ctx)) {
+  rex::gpu::AcfaFoundationBridge* bridge = GetBridge();
+  if (!bridge || bridge->cubemap_capture_active.load(std::memory_order_acquire) == 0u ||
+      render_ctx < 0x10000u || render_ctx > 0xFFFFF000u) {
+    return original(scene_renderer, render_ctx);
+  }
+
+  rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
+  if (!frame || !frame->base || !acfa::IsGuestSpanReadable(frame->base, render_ctx, 2312u, 4u)) {
+    return original(scene_renderer, render_ctx);
+  }
+  rex::u8* base = frame->base;
+  const rex::u32 cam = render_ctx + 1024u;
+
+  // Exact D3D12 LH cubemap face bases (matching CubemapPrefilter::CubeFaceDir).
+  // All 6 bases satisfy cross(right, up) = +fwd (det = +1, preserves triangle winding).
+  static constexpr float kFaceBasis[6][3][3] = {
+      // Face 0 (+X): right=(0,0,-1), up=(0,1,0), fwd=(1,0,0)
+      {{0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}},
+      // Face 1 (-X): right=(0,0,1), up=(0,1,0), fwd=(-1,0,0)
+      {{0.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}},
+      // Face 2 (+Y): right=(1,0,0), up=(0,0,-1), fwd=(0,1,0)
+      {{1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f, 0.0f}},
+      // Face 3 (-Y): right=(1,0,0), up=(0,0,1), fwd=(0,-1,0)
+      {{1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {0.0f, -1.0f, 0.0f}},
+      // Face 4 (+Z): right=(1,0,0), up=(0,1,0), fwd=(0,0,1)
+      {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}},
+      // Face 5 (-Z): right=(-1,0,0), up=(0,1,0), fwd=(0,0,-1)
+      {{-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, -1.0f}},
+  };
+
+  const uint32_t face = std::min(bridge->cubemap_capture_face.load(std::memory_order_acquire), 5u);
+  const float px = bridge->cubemap_capture_pos_x.load(std::memory_order_relaxed);
+  const float py = bridge->cubemap_capture_pos_y.load(std::memory_order_relaxed);
+  const float pz = bridge->cubemap_capture_pos_z.load(std::memory_order_relaxed);
+
+  const float* R = kFaceBasis[face][0];
+  const float* U = kFaceBasis[face][1];
+  const float* F = kFaceBasis[face][2];
+
+  // Build D3DX row-vector View matrix V (col0=R, col1=U, col2=F, row3=(-R.P, -U.P, -F.P, 1)).
+  float raw_v[16] = {
+      R[0], U[0], F[0], 0.0f,
+      R[1], U[1], F[1], 0.0f,
+      R[2], U[2], F[2], 0.0f,
+      -(R[0] * px + R[1] * py + R[2] * pz),
+      -(U[0] * px + U[1] * py + U[2] * pz),
+      -(F[0] * px + F[1] * py + F[2] * pz),
+      1.0f,
+  };
+
+  // Capture original view matrix rows & render_ctx+2308 flag for diagnostics before mutating.
+  float orig_v[16]{};
+  for (int i = 0; i < 16; ++i) {
+    orig_v[i] = rex::memory::load_and_swap<rex::f32>(base + cam + 0u + i * 4u);
+  }
+  const float orig_tx = orig_v[12];
+  const float orig_ty = orig_v[13];
+  const float orig_tz = orig_v[14];
+  const rex::u32 ctx_2308 = rex::memory::load_and_swap<rex::u32>(base + render_ctx + 2308u);
+
+  for (int i = 0; i < 16; ++i) {
+    rex::memory::store_and_swap<rex::f32>(base + cam + 0u + i * 4u, raw_v[i]);
+  }
+  // Set exact 90-degree vertical FOV (auto-detecting degrees vs radians from original cam+64).
+  // Note: Do NOT touch render_ctx+2224 (it is an internal pass handle, not a cull mode;
+  // sub_821DD3A8 rebuilds all 6 frustum planes for our 90-deg cube face and sub_827119A8
+  // already bypasses frustum culling during cubemap_capture_active).
+  const float orig_fov = rex::memory::load_and_swap<rex::f32>(base + cam + 64u);
+  const float fov_90 = (orig_fov > 3.2f) ? 90.0f : 1.5707963268f;
+  rex::memory::store_and_swap<rex::f32>(base + cam + 64u, fov_90);
+
+  // Let AC:FA natively build P, InvV, VP, InvVP, frustum planes, and upload camera to GPU!
+  const rex::u32 ret = original(scene_renderer, render_ctx);
+
+  // Publish exact column-vector cube-face V/VP to AcfaRenderFoundation for Forward+/DXR lighting.
+  float built_v[16]{};
+  float built_vp[16]{};
+  for (int i = 0; i < 16; ++i) {
+    built_v[i] = rex::memory::load_and_swap<rex::f32>(base + cam + 0u + i * 4u);
+    built_vp[i] = rex::memory::load_and_swap<rex::f32>(base + cam + 336u + i * 4u);
+  }
+  static uint32_t s_last_logged_face = 99u;
+  if (face != s_last_logged_face) {
+    s_last_logged_face = face;
+    if (face == 0u) {
+      REXSYS_INFO(
+          "AcfaCubemapHijack(sub_822028E8): face=0 orig_v_r0=({:.2f},{:.2f},{:.2f},{:.2f}) "
+          "r1=({:.2f},{:.2f},{:.2f},{:.2f}) r2=({:.2f},{:.2f},{:.2f},{:.2f}) t=({:.1f},{:.1f},{:.1f})",
+          orig_v[0], orig_v[1], orig_v[2], orig_v[3], orig_v[4], orig_v[5], orig_v[6], orig_v[7],
+          orig_v[8], orig_v[9], orig_v[10], orig_v[11], orig_tx, orig_ty, orig_tz);
+    }
+    REXSYS_INFO(
+        "AcfaCubemapHijack(sub_822028E8): face={} pos=({:.1f},{:.1f},{:.1f}) orig_fov={:.3f}->{:.3f} "
+        "ctx2308={} vp_diag=({:.3f},{:.3f},{:.3f},{:.3f})",
+        face, px, py, pz, orig_fov, fov_90, ctx_2308,
+        built_vp[0], built_vp[5], built_vp[10], built_vp[15]);
+  }
+  float v_t[16]{};
+  float vp_t[16]{};
+  Transpose4x4Host(built_v, v_t);
+  Transpose4x4Host(built_vp, vp_t);
+  bridge->cpu_cam_seq.fetch_add(1u, std::memory_order_acq_rel);
+  std::memcpy(bridge->cpu_cam_vp, vp_t, sizeof(float) * 16u);
+  std::memcpy(bridge->cpu_cam_v, v_t, sizeof(float) * 16u);
+  bridge->cpu_cam_valid.store(1u, std::memory_order_release);
+  bridge->cpu_cam_seq.fetch_add(1u, std::memory_order_release);
+  return ret;
 }

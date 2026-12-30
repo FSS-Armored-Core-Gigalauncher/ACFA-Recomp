@@ -647,6 +647,12 @@ struct WorkbenchState {
       {"disable_sfx_blur", &AcfaFoundationBridge::disable_sfx_blur, "Disable AC:FA SFX radial/boost blur (Sfx_Blur)"},
       {"disable_dof", &AcfaFoundationBridge::disable_dof, "Disable AC:FA Depth of Field + Mirage"},
       {"disable_film_grain", &AcfaFoundationBridge::disable_film_grain, "Disable AC:FA OldFilm grain with exposure compensation"},
+      {"disable_native_fill_light", &AcfaFoundationBridge::disable_native_fill_light, "Zero AC:FA native directional fill light (PS c68) in guest pixel shaders"},
+      {"disable_native_point_lights", &AcfaFoundationBridge::disable_native_point_lights, "Mask AC:FA native pixel-shader point lights (PS b128..b135)"},
+      {"show_pointlight_globes", &AcfaFoundationBridge::show_pointlight_globes, "Draw 3D green wireframe globes for point lights in game"},
+      {"fplus_capture_native_lights", &AcfaFoundationBridge::fplus_capture_native_lights, "Capture non-overridden native point lights into Forward+"},
+      {"fplus_shadow_blur_enabled", &AcfaFoundationBridge::fplus_shadow_blur_enabled, "Depth-aware bilateral soft penumbra filter for local pointlight shadows"},
+      {"fplus_shadow_volfog", &AcfaFoundationBridge::fplus_shadow_volfog, "DXR local pointlight shadows inside Froxel volumetric fog"},
   };
 
   std::vector<IntBind> ints = {
@@ -668,6 +674,8 @@ struct WorkbenchState {
        "Stochastic GGX VNDF rays/px (1 or 2)"},
       {"rtao_samples", &AcfaFoundationBridge::rtao_samples, 2, 8,
        "DXR 1.1 RTAO ray samples per pixel (2=Fast, 4=Balanced, 8=Ultra)"},
+      {"fplus_shadow_samples", &AcfaFoundationBridge::fplus_shadow_samples, 1, 4,
+       "DXR 1.1 local pointlight shadow rays per pixel (1=Fast, 2=Balanced, 4=Ultra)"},
       {"debug_view", &AcfaFoundationBridge::debug_view, 0,
        static_cast<int>(AcfaFoundationBridge::kDebugViewCount) - 1,
        "0=Off,1=LinZ,2=Normals,3=Grid,4=MV,5=Shadows,8/9=GTAO,14=VolFog,19/20=GI,22=Albedo,23=BumpedN,24=SynthClass,25=WaterRefl,26=UpscalerWipe"},
@@ -809,6 +817,7 @@ struct WorkbenchState {
       {"terrain_tess_disp_amp", &AcfaFoundationBridge::terrain_tess_disp_amp, 0.0f, 3.0f, "Terrain world relief amplitude (m)"},
       {"terrain_tess_tex_relief", &AcfaFoundationBridge::terrain_tess_tex_relief, 0.0f, 1.0f, "Terrain texture micro-relief blend"},
       {"terrain_tess_min_extent", &AcfaFoundationBridge::terrain_tess_min_extent, 100.0f, 1000.0f, "Min extent (m) for geometric terrain tier"},
+      {"native_fill_light_scale", &AcfaFoundationBridge::native_fill_light_scale, 0.0f, 2.0f, "Multiplier on AC:FA native directional fill light (PS c68)"},
   };
 
   void PullFromBridge(const AcfaFoundationBridge& b) {
@@ -1300,11 +1309,15 @@ constexpr const char* kAcfaShaderSlots[] = {
     "acfa_og_dof_filter_cs",
     "acfa_shadow_mask_cs",
     "acfa_fplus_tile_cull_cs",
+    "acfa_fplus_rt_shadow_trace_cs",
+    "acfa_fplus_rt_shadow_blur_cs",
     "acfa_rubicon_aa_prep_cs",
     "acfa_rubicon_aa_resolve_cs",
     "acfa_smaa_edges_cs",
     "acfa_smaa_weights_cs",
     "acfa_smaa_blend_cs",
+    "acfa_cubemap_capture_face_cs",
+    "acfa_cubemap_prefilter_cs",
 };
 
 }  // namespace

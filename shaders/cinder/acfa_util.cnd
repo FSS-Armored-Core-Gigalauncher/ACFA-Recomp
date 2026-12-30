@@ -1501,10 +1501,32 @@ void StoreVertex(uint vOutIdx, float3 p) {
       i0 = LoadRawIndex(triIdx + 0u);
       i1 = LoadRawIndex(triIdx + 1u);
       i2 = LoadRawIndex(triIdx + 2u);
-      if ((triIdx & 1u) != 0u) {
-        uint tmp = i0;
-        i0 = i1;
-        i1 = tmp;
+      if (strip_cut_value != 0u &&
+          (i0 == strip_cut_value || i1 == strip_cut_value || i2 == strip_cut_value)) {
+        valid = false;
+      } else if (i0 == i1 || i1 == i2 || i0 == i2) {
+        valid = false;
+      } else {
+        // Match D3D/Xenos hardware primitive-restart strip parity: parity resets to 0 after
+        // every strip_cut_value (0xFFFF / 0xFFFFFFFF), NOT global (triIdx & 1u).
+        uint localParity = triIdx & 1u;
+        if (strip_cut_value != 0u) {
+          uint runLen = 0u;
+          uint cur = triIdx;
+          while (cur > 0u && runLen < 2048u) {
+            cur -= 1u;
+            if (LoadRawIndex(cur) == strip_cut_value) {
+              break;
+            }
+            runLen += 1u;
+          }
+          localParity = runLen & 1u;
+        }
+        if (localParity != 0u) {
+          uint tmp = i0;
+          i0 = i1;
+          i1 = tmp;
+        }
       }
     }
   } else {
