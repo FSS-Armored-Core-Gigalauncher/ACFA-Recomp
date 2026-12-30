@@ -23,17 +23,23 @@ build/
 .vscode/
 compile_commands.json
 
-# User graphics tuning
+# User graphics tuning & runtime verification artifacts
 config/acfa_f6_settings.ini
 config/pins/
 config/crashes/
+config/last_verify.json
+config/cubemaps/*.acfacube
+config/cubemaps/*/*.acfacube
 
 # Optional local neural normal models (e.g. DeepBump ONNX)
 config/models/
 
-# Local agent rules, release staging, official artwork, and archives
+# Local agent rules, scratch, caches, release staging, official artwork, and archives
 .agents/
 AGENTS.md
+scratch/
+scripts/__pycache__/
+.cinder_store/
 dist/
 launcher/assets/
 *.zip
