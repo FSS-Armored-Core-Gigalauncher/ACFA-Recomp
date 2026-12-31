@@ -49,6 +49,7 @@ constexpr UINT kMsgUpdateCheckComplete = WM_APP + 3;
 constexpr UINT kMsgUpdateProgress = WM_APP + 4;
 constexpr UINT kMsgUpdatePrepareComplete = WM_APP + 5;
 constexpr UINT kMsgReleaseListComplete = WM_APP + 6;
+constexpr UINT kMsgGameExited = WM_APP + 7;
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeFallback = 19;
@@ -571,6 +572,7 @@ std::wstring FormatWin32Error(DWORD code) {
 }  // namespace
 
 LauncherWindow::~LauncherWindow() {
+  StopGameWaitThread();
   if (extractor_.IsRunning()) {
     extractor_.Cancel();
   }
@@ -578,6 +580,19 @@ LauncherWindow::~LauncherWindow() {
     updater_.Cancel();
   }
   DestroyResources();
+}
+
+void LauncherWindow::StopGameWaitThread() {
+  if (game_wait_cancel_event_) {
+    SetEvent(game_wait_cancel_event_);
+  }
+  if (game_wait_thread_.joinable()) {
+    game_wait_thread_.join();
+  }
+  if (game_wait_cancel_event_) {
+    CloseHandle(game_wait_cancel_event_);
+    game_wait_cancel_event_ = nullptr;
+  }
 }
 
 void LauncherWindow::AddControlTooltip(HWND ctrl, const wchar_t* text) {
@@ -727,13 +742,28 @@ void LauncherWindow::CreateCompositedBackground() {
   // Clip wallpaper & page artwork strictly below the top tab bar.
   g.SetClip(Gdiplus::Rect(0, page_top, w, page_h));
 
-  // Locate launcher_bg.jpg next to the executable, falling back to repo assets.
+  // Locate per-game background artwork next to the executable, falling back to repo assets.
   std::vector<std::filesystem::path> candidates;
-  if (!paths_.launcher_dir.empty()) {
-    candidates.push_back(paths_.launcher_dir / "launcher_bg.jpg");
-  }
-  if (!paths_.repo_root.empty()) {
-    candidates.push_back(paths_.repo_root / "launcher" / "assets" / "launcher_bg.jpg");
+  if (IsAcvdActive()) {
+    if (!paths_.launcher_dir.empty()) {
+      candidates.push_back(paths_.launcher_dir / "acvd_bg.jpg");
+      candidates.push_back(paths_.launcher_dir / "acvd_bg.png");
+    }
+    if (!acfa_paths_.repo_root.empty()) {
+      candidates.push_back(acfa_paths_.repo_root / "launcher" / "assets" / "acvd_bg.jpg");
+      candidates.push_back(acfa_paths_.repo_root / "launcher" / "assets" / "acvd_bg.png");
+    }
+    if (!acvd_paths_.repo_root.empty()) {
+      candidates.push_back(acvd_paths_.repo_root / "launcher" / "assets" / "acvd_bg.jpg");
+      candidates.push_back(acvd_paths_.repo_root / "launcher" / "assets" / "acvd_bg.png");
+    }
+  } else {
+    if (!paths_.launcher_dir.empty()) {
+      candidates.push_back(paths_.launcher_dir / "launcher_bg.jpg");
+    }
+    if (!acfa_paths_.repo_root.empty()) {
+      candidates.push_back(acfa_paths_.repo_root / "launcher" / "assets" / "launcher_bg.jpg");
+    }
   }
 
   std::unique_ptr<Gdiplus::Bitmap> bg_image;
@@ -863,7 +893,7 @@ void LauncherWindow::CreateCompositedBackground() {
     }
   }
 
-  if (active_tab_ != GameTab::kAcfa) {
+  if (active_tab_ != GameTab::kAcfa && active_tab_ != GameTab::kAcvd) {
     g.ResetClip();
     return;
   }
@@ -980,7 +1010,9 @@ void LauncherWindow::CreateCompositedBackground() {
   SelectObject(composited_bg_dc_, font_section_);
   SetTextColor(composited_bg_dc_, kColorText);
   RECT badge_rc = ScaleRect(kBadgeX + 12, kBadgeY, kBadgeW - 76, kBadgeH);
-  DrawTextW(composited_bg_dc_, L"AC: FOR ANSWER PC REMASTER LAUNCHER", -1, &badge_rc,
+  const wchar_t* badge_title = IsAcvdActive() ? L"AC: VERDICT DAY PC REMASTER LAUNCHER"
+                                              : L"AC: FOR ANSWER PC REMASTER LAUNCHER";
+  DrawTextW(composited_bg_dc_, badge_title, -1, &badge_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
   // Version tag right-aligned inside badge
@@ -1222,8 +1254,11 @@ bool LauncherWindow::IsLowLatencyItemEnabled(int item_idx) const {
   if (item_idx <= 0) {
     return true;  // Off is always selectable.
   }
+  if (IsAcvdActive() && (item_idx == 3 || item_idx == 4)) {
+    return false;  // AC:VD currently supports NVIDIA Reflex only (no Anti-Lag 2 / XeLL).
+  }
   if (!gpu_info_.valid) {
-    return true;  // If GPU probing failed, allow all options.
+    return true;  // If GPU probing failed, allow all supported options.
   }
   switch (item_idx) {
     case 1:  // NVIDIA Reflex
@@ -1341,6 +1376,11 @@ LRESULT LauncherWindow::HandleMessage(UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     }
 
+    case kMsgGameExited: {
+      OnGameExited(static_cast<DWORD>(wparam));
+      return 0;
+    }
+
     default:
       break;
   }
@@ -1362,39 +1402,28 @@ void LauncherWindow::OnCreate() {
   CreateFonts();
   EnableDarkTitleBar();
 
-  // Discover workspace/install paths and load saved config.
-  paths_ = DiscoverPaths();
-  std::error_code ec;
-  acfa_exe_exists_ = !paths_.acfa_exe.empty() && std::filesystem::is_regular_file(paths_.acfa_exe, ec);
-  ec.clear();
-  rexglue_exe_exists_ =
-      !paths_.rexglue_exe.empty() && std::filesystem::is_regular_file(paths_.rexglue_exe, ec);
-
-  settings_ = LoadSettings(paths_.acfa_toml, paths_.f6_settings_ini);
+  // Discover workspace/install paths and load saved configs for AC:FA and AC:VD.
+  acfa_paths_ = DiscoverPathsForGame(GameId::kAcfa);
+  acvd_paths_ = DiscoverPathsForGame(GameId::kAcvd);
   gpu_info_ = ProbePrimaryGpu();
-  settings_.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
-      settings_.resolution_scale, gpu_info_.dedicated_vram_mb, settings_.ssaa_calibrated_step);
 
-  if (acfa_exe_exists_) {
-    footer_engine_text_ = L"Engine: acfa.exe ready";
-  } else {
-    footer_engine_text_ = L"acfa.exe not found \u2014 build project first";
-  }
-  footer_config_text_ =
-      L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
+  acfa_settings_ = LoadSettingsForGame(GameId::kAcfa, acfa_paths_.acfa_toml,
+                                       acfa_paths_.f6_settings_ini);
+  acfa_settings_.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
+      acfa_settings_.resolution_scale, gpu_info_.dedicated_vram_mb,
+      acfa_settings_.ssaa_calibrated_step);
+
+  acvd_settings_ = LoadSettingsForGame(GameId::kAcvd, acvd_paths_.acfa_toml,
+                                       acvd_paths_.f6_settings_ini);
+
+  paths_ = acfa_paths_;
+  settings_ = acfa_settings_;
 
   LoadTabLogos();
   CreateCompositedBackground();
   BuildTabBarControls();
   BuildControls();
   SetActiveTab(GameTab::kAcfa);
-  ApplySettingsToControls(settings_);
-  RefreshInteractiveControlStates();
-  UpdateFooterSummary();
-  RefreshValidation();
-  RefreshShaderCacheStatus();
-  central_user_root_ = acfa::GetCentralUserRoot();
-  RefreshSaveStatus(/*attempt_auto_migrate=*/true);
   if (!updated_to_version_.empty()) {
     SetUpdateFooterStatus(L"Updated to v" + Utf8ToWide(updated_to_version_) + L" successfully!",
                           -1.0, true);
@@ -1403,6 +1432,7 @@ void LauncherWindow::OnCreate() {
 }
 
 void LauncherWindow::OnDestroy() {
+  StopGameWaitThread();
   if (extractor_.IsRunning()) {
     extractor_.Cancel();
   }
@@ -1413,22 +1443,218 @@ void LauncherWindow::OnDestroy() {
 }
 
 bool LauncherWindow::IsTabEnabled(GameTab tab) const {
-  // Currently only Armored Core: For Answer is active.
-  // AC4, ACV, and AC:VD will be enabled as their recomp launcher pages are implemented.
-  return tab == GameTab::kAcfa;
+  // Armored Core: For Answer and Armored Core: Verdict Day are active.
+  // AC4 and ACV will be enabled as their recomp launcher pages are implemented.
+  return tab == GameTab::kAcfa || tab == GameTab::kAcvd;
+}
+
+void LauncherWindow::PopulateGameSpecificCombos() {
+  if (combo_aa_) {
+    SendMessageW(combo_aa_, CB_RESETCONTENT, 0, 0);
+    if (IsAcvdActive()) {
+      AddComboItem(combo_aa_, L"Original (Native FXAA)");
+      AddComboItem(combo_aa_, L"SMAA 1x");
+      AddComboItem(combo_aa_, L"RUBICON-SR");
+    } else {
+      AddComboItem(combo_aa_, L"Original MSAA");
+      AddComboItem(combo_aa_, L"FXAA");
+      AddComboItem(combo_aa_, L"RUBICON-SR");
+    }
+  }
+
+  if (combo_shadows_) {
+    SendMessageW(combo_shadows_, CB_RESETCONTENT, 0, 0);
+    if (IsAcvdActive()) {
+      AddComboItem(combo_shadows_, L"Original");
+      AddComboItem(combo_shadows_, L"Full-Res PCF Shadows");
+      AddComboItem(combo_shadows_, L"NVIDIA PCSS");
+      AddComboItem(combo_shadows_, L"Clipmap VSM");
+      AddComboItem(combo_shadows_, L"RT Shadows");
+    } else {
+      AddComboItem(combo_shadows_, L"Original");
+      AddComboItem(combo_shadows_, L"2x Res Shadows + Better Filtering");
+      AddComboItem(combo_shadows_, L"NVIDIA PCSS");
+      AddComboItem(combo_shadows_, L"RT Shadows");
+    }
+  }
+
+  if (combo_reflections_) {
+    SendMessageW(combo_reflections_, CB_RESETCONTENT, 0, 0);
+    if (IsAcvdActive()) {
+      AddComboItem(combo_reflections_, L"Original (No SSR)");
+      AddComboItem(combo_reflections_, L"SSR");
+      AddComboItem(combo_reflections_, L"RT Reflections");
+    } else {
+      AddComboItem(combo_reflections_, L"Original (Planar Only)");
+      AddComboItem(combo_reflections_, L"SSR");
+      AddComboItem(combo_reflections_, L"RT Reflections");
+    }
+  }
+}
+
+void LauncherWindow::UpdateGameSpecificTooltips() {
+  if (!tooltip_hwnd_) {
+    return;
+  }
+  if (IsAcvdActive()) {
+    UpdateControlTooltip(
+        combo_aa_,
+        L"Anti-aliasing mode for AC: Verdict Day (greyed out when DLSS, FSR, or XeSS is selected).\n"
+        L"\u2022 Original (Native FXAA): Vanilla Xbox 360 FXAA pass.\n"
+        L"\u2022 SMAA 1x: Pre-tonemap depth-predicated Subpixel Morphological AA.\n"
+        L"\u2022 RUBICON-SR: Hardware-agnostic pre-tonemap HDR temporal AA.");
+    UpdateControlTooltip(
+        combo_upscaling_mode_,
+        L"AC: Verdict Day runs DLSS (DLAA), FSR Native AA, XeSS Native AA, and RUBICON-SR "
+        L"at 1:1 Native Resolution matching your selected Internal Resolution above.");
+    UpdateControlTooltip(
+        combo_shadows_,
+        L"Controls sun shadow rendering for AC: Verdict Day.\n"
+        L"\u2022 Original: Vanilla Xbox 360 CSM shadows.\n"
+        L"\u2022 Full-Res PCF Shadows: Full-resolution screen-space PCF + contact shadows.\n"
+        L"\u2022 NVIDIA PCSS: Full-resolution Percentage-Closer Soft Shadows + contact shadows.\n"
+        L"\u2022 Clipmap VSM: Universal SM5.1 Virtual Shadow Maps.\n"
+        L"\u2022 RT Shadows: Hardware DXR 1.1 Inline Ray Traced Shadows with dynamic actors.");
+    UpdateControlTooltip(
+        combo_reflections_,
+        L"Controls solid-surface reflections for AC: Verdict Day.\n"
+        L"\u2022 Original (No SSR): Vanilla Xbox 360 reflections.\n"
+        L"\u2022 SSR: Stochastic Hi-Z Screen-Space Reflections.\n"
+        L"\u2022 RT Reflections: Hardware DXR 1.1 Inline Ray Traced Reflections.");
+    UpdateControlTooltip(
+        combo_dof_,
+        L"Cinematic camera focus blur for AC: Verdict Day.\n"
+        L"\u2022 Original: Authentic Xbox 360 Depth of Field.\n"
+        L"\u2022 OG+: Upgraded High-Res Bokeh Depth of Field.\n"
+        L"\u2022 Off: Disables Depth of Field.");
+    UpdateControlTooltip(
+        combo_bloom_,
+        L"Controls HDR glow around boosters, thrusters, and explosions.\n"
+        L"\u2022 Original: Authentic Xbox 360 bloom.\n"
+        L"\u2022 OG+: Upgraded 6-Mip Karis/Tent HDR Bloom.");
+    UpdateControlTooltip(
+        combo_low_latency_,
+        L"Reduces input-to-display latency via NVIDIA Reflex (On / On + Boost) on NVIDIA GPUs.");
+    UpdateControlTooltip(
+        check_neural_pbr_,
+        L"Neural Normal & Specular Maps (DirectML ONNX Tier-2 Refiner).\n"
+        L"Automatically refines missing normal and specular maps on demand and caches them "
+        L"to %APPDATA%\\ACVD-Recomp\\user\\cache.");
+    UpdateControlTooltip(
+        btn_bake_pbr_,
+        L"AC: Verdict Day automatically generates and disk-caches DirectML Neural PBR maps "
+        L"asynchronously in-game (offline pre-bake is not required).");
+    UpdateControlTooltip(
+        btn_import_save_,
+        L"Import an existing save from an earlier ACVD-Recomp build folder, its 'user' folder, or a save folder.\n"
+        L"Saves are stored centrally in %APPDATA%\\ACVD-Recomp\\user.");
+  } else {
+    UpdateControlTooltip(
+        combo_aa_,
+        L"Smooths jagged edges on mechs, geometry, and fine silhouettes (greyed out when DLSS, FSR, or XeSS is selected).\n"
+        L"\u2022 Original MSAA: Native Xbox 360 2x hardware MSAA with zero blur.\n"
+        L"\u2022 FXAA: Fast full-screen edge smoothing.\n"
+        L"\u2022 RUBICON-SR: Hardware-agnostic D3D12 temporal AA & upscaler (works on all GPUs; configure scale in Upscaling Mode above).");
+    UpdateControlTooltip(
+        combo_upscaling_mode_,
+        L"Selects internal render resolution relative to your target Resolution above.\n"
+        L"\u2022 Performance: ~50% internal scale for maximum FPS.\n"
+        L"\u2022 Balanced: ~58-63% internal scale balancing speed and clarity.\n"
+        L"\u2022 Quality: ~67-75% internal scale for near-native sharpness.\n"
+        L"\u2022 Native Res: Full 100% native resolution with temporal / AI anti-aliasing.");
+    UpdateControlTooltip(
+        combo_shadows_,
+        L"Controls sun shadow resolution, filtering, and raytracing.\n"
+        L"\u2022 Original: Authentic Xbox 360 1920x1920 CSM atlas & vanilla filtering.\n"
+        L"\u2022 2x Res Shadows + Better Filtering: 3840x3840 4x detail atlas with crisp HW 5x5 Tent PCF.\n"
+        L"\u2022 NVIDIA PCSS: 3840x3840 atlas with distance-softening Percentage-Closer Soft Shadows.\n"
+        L"\u2022 RT Shadows: Hardware DXR 1.1 Inline Ray Traced Shadows with dynamic actors.");
+    UpdateControlTooltip(
+        combo_reflections_,
+        L"Controls water planar reflections and solid-surface reflections.\n"
+        L"\u2022 Original (Planar Only): Vanilla Xbox 360 planar reflections only.\n"
+        L"\u2022 SSR: Upgraded half-res planar water + Stochastic Hi-Z Screen-Space Reflections on solid surfaces.\n"
+        L"\u2022 RT Reflections: Upgraded planar water + Hardware DXR 1.1 Inline Ray Traced Reflections.");
+    UpdateControlTooltip(
+        combo_dof_,
+        L"Cinematic camera focus blur and heat-haze mirage effect.\n"
+        L"\u2022 Original: Authentic Xbox 360 DoF.\n"
+        L"\u2022 OG+: High-resolution 2-pass bilateral Gaussian DoF with silhouette edge protection.\n"
+        L"\u2022 Off: Keeps distant horizons and targets razor-sharp.");
+    UpdateControlTooltip(
+        combo_bloom_,
+        L"Controls HDR glow around boosters, thrusters, explosions, and sunlit edges.\n"
+        L"\u2022 Original: Authentic Xbox 360 160x90 bloom.\n"
+        L"\u2022 OG+: High-resolution 13-tap Karis anti-flicker bloom preserving exact mission tints.");
+    UpdateControlTooltip(
+        combo_low_latency_,
+        L"Reduces input-to-display latency by synchronizing CPU frame pacing with the GPU.\n"
+        L"\u2022 NVIDIA GPUs: NVIDIA Reflex (On / On + Boost).\n"
+        L"\u2022 AMD GPUs: AMD Radeon Anti-Lag 2.\n"
+        L"\u2022 Intel GPUs: Intel Xe Low Latency (XeLL).");
+    UpdateControlTooltip(
+        check_neural_pbr_,
+        L"Neural Normal & Specular Maps (Off by default).\n"
+        L"Many original Xbox 360 surfaces in AC:FA lacked normal maps and some lacked specular maps. "
+        L"Enabling this uses local DirectML neural models to fill in those missing normal and specular "
+        L"maps for richer surface relief and lighting.\n"
+        L"\u2022 Tip: Click 'Bake PBR' below to pre-generate them offline with zero in-game hitching.");
+    UpdateControlTooltip(
+        btn_bake_pbr_,
+        L"Optional offline DirectML pass: pre-bakes neural normal & specular/roughness maps "
+        L"from your local AC:FA assets into %APPDATA%\\ACFA-Recomp\\user\\cache for zero "
+        L"gameplay compute hitching. Safe to cancel & resume anytime.");
+    UpdateControlTooltip(
+        btn_import_save_,
+        L"Import an existing save from an earlier ACFA-Recomp build folder, its 'user' folder, or a save folder.\n"
+        L"Saves are stored centrally in %APPDATA%\\ACFA-Recomp\\user.");
+  }
 }
 
 void LauncherWindow::SetActiveTab(GameTab tab) {
   if (!IsTabEnabled(tab)) {
     return;
   }
-  const bool changed = (active_tab_ != tab);
-  active_tab_ = tab;
+  if (is_extracting_ || is_downloading_update_ || is_unpacking_update_ || is_game_running_) {
+    return;
+  }
 
-  const int acfa_show = (active_tab_ == GameTab::kAcfa) ? SW_SHOW : SW_HIDE;
+  const bool changed = (active_tab_ != tab);
+  if (changed && edit_game_path_ != nullptr) {
+    // Preserve any in-progress UI edits on the outgoing tab before switching.
+    if (IsAcvdActive()) {
+      acvd_settings_ = GatherSettingsFromControls();
+    } else {
+      acfa_settings_ = GatherSettingsFromControls();
+    }
+  }
+
+  active_tab_ = tab;
+  paths_ = IsAcvdActive() ? acvd_paths_ : acfa_paths_;
+  settings_ = IsAcvdActive() ? acvd_settings_ : acfa_settings_;
+
+  std::error_code ec;
+  acfa_exe_exists_ =
+      !paths_.acfa_exe.empty() && std::filesystem::is_regular_file(paths_.acfa_exe, ec);
+  ec.clear();
+  rexglue_exe_exists_ =
+      !paths_.rexglue_exe.empty() && std::filesystem::is_regular_file(paths_.rexglue_exe, ec);
+  central_user_root_ = paths_.user_root;
+
+  if (acfa_exe_exists_) {
+    footer_engine_text_ = std::wstring(L"Engine: ") + ActiveGameExeName() + L" ready";
+  } else {
+    footer_engine_text_ =
+        std::wstring(ActiveGameExeName()) + L" not found \u2014 build project first";
+  }
+  footer_config_text_ =
+      L"Config: " + Utf8ToWide(PathToUtf8ForwardSlash(paths_.f6_settings_ini));
+
+  const int page_show =
+      (active_tab_ == GameTab::kAcfa || active_tab_ == GameTab::kAcvd) ? SW_SHOW : SW_HIDE;
   for (HWND ctrl : acfa_page_controls_) {
     if (ctrl) {
-      ShowWindow(ctrl, acfa_show);
+      ShowWindow(ctrl, page_show);
     }
   }
 
@@ -1436,6 +1662,20 @@ void LauncherWindow::SetActiveTab(GameTab tab) {
   if (hwnd_ && idx < kGameTabCount) {
     SetWindowTextW(hwnd_, kGameTabs[idx].window_title);
   }
+
+  PopulateGameSpecificCombos();
+  ApplySettingsToControls(settings_);
+  UpdateGameSpecificTooltips();
+  RefreshInteractiveControlStates();
+  UpdateFooterSummary();
+  RefreshValidation();
+  RefreshShaderCacheStatus();
+
+  bool auto_migrate = !IsAcvdActive() || !acvd_save_migrated_once_;
+  if (IsAcvdActive()) {
+    acvd_save_migrated_once_ = true;
+  }
+  RefreshSaveStatus(/*attempt_auto_migrate=*/auto_migrate);
 
   if (changed) {
     CreateCompositedBackground();
@@ -1881,12 +2121,16 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
   }
   SetComboSelection(combo_upscaling_, up_idx);
   SetComboSelection(combo_upscaling_mode_,
-                    std::clamp(static_cast<int>(settings.upscaler_mode), 0, 3));
+                    IsAcvdActive()
+                        ? 3
+                        : std::clamp(static_cast<int>(settings.upscaler_mode), 0, 3));
 
   int aa_idx = 0;
   if (settings.upscaler_backend == UpscalerBackend::kRubiconSr ||
       settings.aa_mode == AaMode::kRubiconSr) {
     aa_idx = 2;
+  } else if (IsAcvdActive()) {
+    aa_idx = (settings.aa_mode == AaMode::kSmaa) ? 1 : 0;
   } else if (settings.aa_mode == AaMode::kFxaa) {
     aa_idx = 1;
   } else {
@@ -1897,13 +2141,38 @@ void LauncherWindow::ApplySettingsToControls(const LauncherSettings& settings) {
 
   int ao_idx = std::clamp(static_cast<int>(settings.ao_mode), 0, 2);
   int gi_idx = std::clamp(static_cast<int>(settings.gi_mode), 0, 2);
-  int sh_idx = std::clamp(static_cast<int>(settings.shadow_mode), 0, 3);
+  int sh_idx = 0;
+  if (IsAcvdActive()) {
+    switch (settings.shadow_mode) {
+      case ShadowMode::kOriginal:
+        sh_idx = 0;
+        break;
+      case ShadowMode::kEnhanced2x:
+        sh_idx = 1;
+        break;
+      case ShadowMode::kNvidiaPcss:
+        sh_idx = 2;
+        break;
+      case ShadowMode::kClipmapVsm:
+        sh_idx = 3;
+        break;
+      case ShadowMode::kRtShadows:
+        sh_idx = 4;
+        break;
+    }
+  } else {
+    sh_idx = std::clamp(static_cast<int>(settings.shadow_mode), 0, 3);
+  }
   int refl_idx = std::clamp(static_cast<int>(settings.reflection_mode), 0, 2);
   if (gpu_info_.valid && !gpu_info_.dxr_inline_supported) {
-    if (ao_idx == 2) ao_idx = 1;      // RTAO -> GTAO
-    if (gi_idx == 2) gi_idx = 1;      // RTGI -> RUBICON-GI
-    if (sh_idx == 3) sh_idx = 2;      // RT Shadows -> Enhanced 2x
-    if (refl_idx == 2) refl_idx = 1;  // RTR -> SSR
+    if (ao_idx == 2) ao_idx = 1;                  // RTAO -> GTAO
+    if (gi_idx == 2) gi_idx = 1;                  // RTGI -> RUBICON-GI
+    if (IsAcvdActive()) {
+      if (sh_idx == 4) sh_idx = 2;                // RT Shadows -> PCSS
+    } else {
+      if (sh_idx == 3) sh_idx = 1;                // RT Shadows -> Enhanced 2x
+    }
+    if (refl_idx == 2) refl_idx = 1;              // RTR -> SSR
   }
   SetComboSelection(combo_ao_, ao_idx);
   SetComboSelection(combo_gi_, gi_idx);
@@ -1991,24 +2260,28 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
       break;
   }
 
-  switch (GetComboSelection(combo_upscaling_mode_, 2)) {
-    case 0:
-      out.upscaler_mode = UpscalerMode::kPerformance;
-      break;
-    case 1:
-      out.upscaler_mode = UpscalerMode::kBalanced;
-      break;
-    case 3:
-      out.upscaler_mode = UpscalerMode::kNativeRes;
-      break;
-    default:
-      out.upscaler_mode = UpscalerMode::kQuality;
-      break;
+  if (IsAcvdActive()) {
+    out.upscaler_mode = UpscalerMode::kNativeRes;
+  } else {
+    switch (GetComboSelection(combo_upscaling_mode_, 2)) {
+      case 0:
+        out.upscaler_mode = UpscalerMode::kPerformance;
+        break;
+      case 1:
+        out.upscaler_mode = UpscalerMode::kBalanced;
+        break;
+      case 3:
+        out.upscaler_mode = UpscalerMode::kNativeRes;
+        break;
+      default:
+        out.upscaler_mode = UpscalerMode::kQuality;
+        break;
+    }
   }
 
   switch (aa_sel) {
     case 1:
-      out.aa_mode = AaMode::kFxaa;
+      out.aa_mode = IsAcvdActive() ? AaMode::kSmaa : AaMode::kFxaa;
       break;
     case 2:
       out.aa_mode = AaMode::kRubiconSr;
@@ -2023,8 +2296,28 @@ LauncherSettings LauncherWindow::GatherSettingsFromControls() const {
 
   out.ao_mode = static_cast<AoMode>(std::clamp(GetComboSelection(combo_ao_, 1), 0, 2));
   out.gi_mode = static_cast<GiMode>(std::clamp(GetComboSelection(combo_gi_, 1), 0, 2));
-  out.shadow_mode =
-      static_cast<ShadowMode>(std::clamp(GetComboSelection(combo_shadows_, 1), 0, 3));
+  if (IsAcvdActive()) {
+    switch (GetComboSelection(combo_shadows_, 2)) {
+      case 0:
+        out.shadow_mode = ShadowMode::kOriginal;
+        break;
+      case 1:
+        out.shadow_mode = ShadowMode::kEnhanced2x;
+        break;
+      case 3:
+        out.shadow_mode = ShadowMode::kClipmapVsm;
+        break;
+      case 4:
+        out.shadow_mode = ShadowMode::kRtShadows;
+        break;
+      default:
+        out.shadow_mode = ShadowMode::kNvidiaPcss;
+        break;
+    }
+  } else {
+    out.shadow_mode =
+        static_cast<ShadowMode>(std::clamp(GetComboSelection(combo_shadows_, 1), 0, 3));
+  }
   out.shadow_resolution = (out.shadow_mode == ShadowMode::kOriginal)
                               ? ShadowResolution::kOriginal1920
                               : ShadowResolution::k2x3840;
@@ -2088,11 +2381,14 @@ void LauncherWindow::RefreshValidation() {
 
   if (path_w.empty()) {
     validation_ = ValidationResult{};
-    SetStatusText(L"Select AC:FA ISO, XISO, or Folder",
-                  L"Choose your legally owned Armored Core: For Answer disc image or extracted folder.",
-                  kColorStatusWarn);
+    const std::wstring title =
+        std::wstring(L"Select ") + ActiveGameShortName() + L" ISO, XISO, or Folder";
+    const std::wstring detail = std::wstring(L"Choose your legally owned ") +
+                                ActiveGameDisplayName() +
+                                L" disc image or extracted folder.";
+    SetStatusText(title, detail, kColorStatusWarn);
   } else {
-    validation_ = ValidateGameSource(source_path);
+    validation_ = ValidateGameSource(source_path, IsAcvdActive() ? "AC:VD" : "AC:FA");
     if (validation_.valid) {
       SetStatusText(Utf8ToWide(validation_.status_title), Utf8ToWide(validation_.status_detail),
                     kColorStatusReady);
@@ -2309,7 +2605,7 @@ void LauncherWindow::RefreshExtractButtonState() {
 void LauncherWindow::RefreshInteractiveControlStates() {
   const bool update_busy = is_checking_update_ || is_fetching_releases_ ||
                            is_downloading_update_ || is_unpacking_update_;
-  const bool any_busy = is_extracting_ || update_busy;
+  const bool any_busy = is_extracting_ || update_busy || is_game_running_;
 
   auto set_enabled = [](HWND h, bool enabled) {
     if (h) {
@@ -2329,7 +2625,7 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(combo_resolution_, !any_busy);
   set_enabled(combo_upscaling_, !any_busy);
   set_enabled(combo_upscaling_mode_,
-              !any_busy && (vendor_upscaler_selected || rubicon_sr_selected));
+              !any_busy && !IsAcvdActive() && (vendor_upscaler_selected || rubicon_sr_selected));
   // Grey out the entire Anti-Aliasing dropdown whenever DLSS, FSR, or XeSS is selected.
   set_enabled(combo_aa_, !any_busy && !vendor_upscaler_selected);
   set_enabled(combo_ao_, !any_busy);
@@ -2346,7 +2642,7 @@ void LauncherWindow::RefreshInteractiveControlStates() {
   set_enabled(check_neural_pbr_, !any_busy);
   set_enabled(check_added_pointlights_, !any_busy);
   set_enabled(btn_compile_shaders_, !any_busy);
-  set_enabled(btn_bake_pbr_, !any_busy);
+  set_enabled(btn_bake_pbr_, !any_busy && !IsAcvdActive());
   set_enabled(btn_save_, !any_busy);
   set_enabled(btn_import_save_, !any_busy);
   set_enabled(btn_play_, !any_busy);
@@ -2435,7 +2731,9 @@ void LauncherWindow::RefreshShaderCacheStatus() {
     } else {
       SetWindowTextW(btn_compile_shaders_, L"Compile Shaders");
       std::wstring tip =
-          L"Precompiles all AC:FA shaders & terrain tessellation PSOs into your D3D12 cache.\n";
+          IsAcvdActive()
+              ? L"Precompiles all AC:VD Xbox 360 shaders & D3D12 pipelines into your local cache.\n"
+              : L"Precompiles all AC:FA shaders & terrain tessellation PSOs into your D3D12 cache.\n";
       if (!shader_status_.reason.empty()) {
         tip += L"\u2022 Status: " + Utf8ToWide(shader_status_.reason);
       }
@@ -2480,7 +2778,7 @@ void LauncherWindow::OnPaint() {
 
   SetBkMode(mem_dc, TRANSPARENT);
 
-  if (active_tab_ == GameTab::kAcfa) {
+  if (active_tab_ == GameTab::kAcfa || active_tab_ == GameTab::kAcvd) {
   // --- Dynamic Card 1 Status ---
   DrawFilledCircle(mem_dc, Scale(447), Scale(kCard1Y + 34), Scale(5), status_dot_color_);
 
@@ -2525,14 +2823,15 @@ void LauncherWindow::OnPaint() {
         cache_dot = kColorStatusInvalid;
         cache_title = L"Shader Cache: Compiler Missing";
         cache_detail = shader_status_.reason.empty()
-                           ? L"acfa_shader_compiler.exe not found."
+                           ? (std::wstring(ActiveGameCompilerName()) + L" not found.")
                            : Utf8ToWide(shader_status_.reason);
         break;
       case ShaderCacheState::kMissingGameData:
         cache_dot = kColorStatusWarn;
         cache_title = L"Shader Cache: Waiting for Game Data";
         cache_detail = shader_status_.reason.empty()
-                           ? L"Select extracted AC:FA game folder."
+                           ? (std::wstring(L"Select extracted ") + ActiveGameShortName() +
+                              L" game folder.")
                            : Utf8ToWide(shader_status_.reason);
         break;
     }
@@ -2613,7 +2912,7 @@ void LauncherWindow::OnPaint() {
     DrawTextW(mem_dc, L"There is a new version!", -1, &alert_rc,
               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
   }
-  }  // active_tab_ == GameTab::kAcfa
+  }  // active_tab_ == GameTab::kAcfa || active_tab_ == GameTab::kAcvd
 
   BitBlt(hdc, 0, 0, client.right, client.bottom, mem_dc, 0, 0, SRCCOPY);
   SelectObject(mem_dc, old_bmp);
@@ -3245,7 +3544,9 @@ std::wstring LauncherWindow::PickFileIso() {
   if (SUCCEEDED(dialog->GetOptions(&options))) {
     dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
   }
-  dialog->SetTitle(L"Select Armored Core: For Answer ISO or XISO");
+  const std::wstring iso_title =
+      std::wstring(L"Select ") + ActiveGameDisplayName() + L" ISO or XISO";
+  dialog->SetTitle(iso_title.c_str());
 
   const COMDLG_FILTERSPEC filters[] = {
       {L"Xbox 360 Disc Images (*.iso; *.xiso)", L"*.iso;*.xiso"},
@@ -3336,7 +3637,9 @@ void LauncherWindow::OnBrowseFolder() {
       init_dir = p.parent_path();
     }
   }
-  const std::wstring picked = PickFolder(init_dir, L"Select Extracted AC:FA Game Folder");
+  const std::wstring folder_title =
+      std::wstring(L"Select Extracted ") + ActiveGameShortName() + L" Game Folder";
+  const std::wstring picked = PickFolder(init_dir, folder_title.c_str());
   if (picked.empty()) {
     return;
   }
@@ -3442,42 +3745,51 @@ bool LauncherWindow::OnCompileShaders(bool from_play_prompt) {
   RefreshShaderCacheStatus();
 
   if (shader_status_.state == ShaderCacheState::kMissingCompiler) {
-    MessageBoxW(hwnd_,
-                L"acfa_shader_compiler.exe was not found next to acfa.exe.\n\n"
-                L"Please build the project first so the offline shader compiler is available.",
-                L"Shader Compiler Not Found", MB_OK | MB_ICONERROR);
+    const std::wstring msg =
+        std::wstring(ActiveGameCompilerName()) + L" was not found next to " +
+        ActiveGameExeName() +
+        L".\n\nPlease build the project first so the offline shader compiler is available.";
+    MessageBoxW(hwnd_, msg.c_str(), L"Shader Compiler Not Found", MB_OK | MB_ICONERROR);
     return false;
   }
 
   if (!validation_.valid || shader_status_.state == ShaderCacheState::kMissingGameData) {
-    const std::wstring reason =
-        shader_status_.reason.empty()
-            ? L"Select a valid extracted AC:FA game folder (with default.xex and bind/boot_2nd.bnd) "
+    const std::wstring default_reason =
+        IsAcvdActive()
+            ? L"Select a valid extracted AC:VD game folder (with default.xex and bind/dvdbnd5_layer0.bhd) "
               L"before compiling shaders."
-            : Utf8ToWide(shader_status_.reason);
+            : L"Select a valid extracted AC:FA game folder (with default.xex and bind/boot_2nd.bnd) "
+              L"before compiling shaders.";
+    const std::wstring reason =
+        shader_status_.reason.empty() ? default_reason : Utf8ToWide(shader_status_.reason);
     MessageBoxW(hwnd_, reason.c_str(), L"Game Files Required", MB_OK | MB_ICONWARNING);
     return false;
   }
 
   bool force = false;
   if (!from_play_prompt && shader_status_.state == ShaderCacheState::kCompiled) {
-    const int choice = MessageBoxW(
-        hwnd_,
-        L"Shaders are already compiled for this GPU and configuration.\n\n"
-        L"Recompile all shaders and terrain tessellation pipelines anyway?",
-        L"Shaders Already Compiled", MB_YESNO | MB_ICONQUESTION);
+    const wchar_t* recompile_q =
+        IsAcvdActive()
+            ? L"Shaders are already compiled for this GPU and configuration.\n\n"
+              L"Recompile all AC:VD shaders and D3D12 pipelines anyway?"
+            : L"Shaders are already compiled for this GPU and configuration.\n\n"
+              L"Recompile all shaders and terrain tessellation pipelines anyway?";
+    const int choice =
+        MessageBoxW(hwnd_, recompile_q, L"Shaders Already Compiled", MB_YESNO | MB_ICONQUESTION);
     if (choice != IDYES) {
       return true;
     }
     force = true;
   }
 
-  // Persist current UI settings into acfa.toml so the compiler reads the exact active config.
+  // Persist current UI settings into the active game TOML so the compiler reads the exact config.
   std::string save_err;
   if (!SaveCurrentSettings(&save_err)) {
     const std::wstring msg =
-        save_err.empty() ? L"Failed to save acfa.toml before compiling shaders."
-                         : Utf8ToWide(save_err);
+        save_err.empty()
+            ? (std::wstring(L"Failed to save ") + ActiveGameTomlName() +
+               L" before compiling shaders.")
+            : Utf8ToWide(save_err);
     MessageBoxW(hwnd_, msg.c_str(), L"Save Failed", MB_OK | MB_ICONERROR);
     return false;
   }
@@ -3491,6 +3803,14 @@ bool LauncherWindow::OnCompileShaders(bool from_play_prompt) {
 }
 
 bool LauncherWindow::OnBakeNeuralPbr() {
+  if (IsAcvdActive()) {
+    MessageBoxW(
+        hwnd_,
+        L"AC: Verdict Day generates and caches DirectML Neural PBR maps automatically "
+        L"asynchronously in-game, so an offline pre-bake is not required.",
+        L"Neural PBR Auto-Cached", MB_OK | MB_ICONINFORMATION);
+    return false;
+  }
   RefreshValidation();
   RefreshShaderCacheStatus();
 
@@ -4668,7 +4988,13 @@ void LauncherWindow::OnUpdatePrepareComplete(const UpdatePrepareResult& result) 
 
 bool LauncherWindow::SaveCurrentSettings(std::string* error_out) {
   settings_ = GatherSettingsFromControls();
-  const ConfigIoResult res = SaveSettings(settings_, paths_.acfa_toml, paths_.f6_settings_ini);
+  if (IsAcvdActive()) {
+    acvd_settings_ = settings_;
+  } else {
+    acfa_settings_ = settings_;
+  }
+  const ConfigIoResult res =
+      SaveSettingsForGame(ActiveGameId(), settings_, paths_.acfa_toml, paths_.f6_settings_ini);
   if (!res.ok) {
     if (error_out) {
       *error_out = res.error;
@@ -4709,6 +5035,13 @@ void LauncherWindow::RefreshSaveStatus(bool attempt_auto_migrate) {
     acfa::SaveMigrationOptions opts;
     opts.exe_dir = paths_.config_dir;
     opts.game_data_root = PathFromUtf8(settings_.game_root);
+    if (IsAcvdActive()) {
+      // Only check AC:VD-local build/repo user folders so AC:FA saves are never imported into AC:VD.
+      opts.use_default_system_roots = false;
+      if (!paths_.repo_root.empty()) {
+        opts.extra_direct_user_roots.push_back(paths_.repo_root / "user");
+      }
+    }
     mig_res = acfa::MigrateLegacySavesIfNeeded(central_user_root_, opts);
   }
 
@@ -4738,9 +5071,13 @@ bool LauncherWindow::RunManualSaveImport(bool allow_replace_existing) {
     init_dir = paths_.launcher_dir;
   }
 
+  const std::wstring build_label = IsAcvdActive() ? L"ACVD-Recomp" : L"ACFA-Recomp";
+  const std::wstring title_id_hex = IsAcvdActive() ? L"4E4D0864" : L"465307DA";
+  const std::wstring picker_title =
+      L"Select Prior " + build_label + L" Build Folder or 'user' Folder";
+
   for (;;) {
-    const std::wstring picked =
-        PickFolder(init_dir, L"Select Prior ACFA-Recomp Build Folder or 'user' Folder");
+    const std::wstring picked = PickFolder(init_dir, picker_title.c_str());
     if (picked.empty()) {
       return false;
     }
@@ -4749,14 +5086,17 @@ bool LauncherWindow::RunManualSaveImport(bool allow_replace_existing) {
     init_dir = picked_path;
     const auto resolved = acfa::ResolveUserRootFromPickedFolder(picked_path);
     if (resolved.empty()) {
-      const int retry = MessageBoxW(
-          hwnd_,
-          L"No Armored Core: For Answer save data was found in the selected folder.\n\n"
+      const std::wstring no_save_msg =
+          std::wstring(L"No ") + ActiveGameDisplayName() +
+          L" save data was found in the selected folder.\n\n"
           L"Please select:\n"
-          L"  \u2022 Your previous ACFA-Recomp build folder\n"
+          L"  \u2022 Your previous " + build_label + L" build folder\n"
           L"  \u2022 Its 'user' subfolder\n"
-          L"  \u2022 Or a save folder inside 'user' (e.g. B13EBABEBABEBABE / 465307DA)",
-          L"No Save Data Found", MB_RETRYCANCEL | MB_ICONWARNING);
+          L"  \u2022 Or a save folder inside 'user' (e.g. B13EBABEBABEBABE / " + title_id_hex +
+          L")";
+      const int retry =
+          MessageBoxW(hwnd_, no_save_msg.c_str(), L"No Save Data Found",
+                      MB_RETRYCANCEL | MB_ICONWARNING);
       if (retry == IDRETRY) {
         continue;
       }
@@ -4823,6 +5163,10 @@ void LauncherWindow::OnImportSave() {
 }
 
 void LauncherWindow::OnPlay() {
+  if (is_game_running_) {
+    return;
+  }
+
   std::string err;
   if (!SaveCurrentSettings(&err)) {
     const std::wstring msg =
@@ -4833,31 +5177,33 @@ void LauncherWindow::OnPlay() {
 
   RefreshValidation();
   if (!validation_.valid) {
-    MessageBoxW(hwnd_, L"Please select a valid AC:FA ISO, XISO, or extracted game folder first.",
-                L"Game Files Required", MB_OK | MB_ICONWARNING);
+    const std::wstring msg = std::wstring(L"Please select a valid ") + ActiveGameShortName() +
+                             L" ISO, XISO, or extracted game folder first.";
+    MessageBoxW(hwnd_, msg.c_str(), L"Game Files Required", MB_OK | MB_ICONWARNING);
     return;
   }
 
   std::error_code ec;
   if (paths_.acfa_exe.empty() || !std::filesystem::is_regular_file(paths_.acfa_exe, ec)) {
-    MessageBoxW(hwnd_, L"acfa.exe was not found. Please build the project first.",
-                L"Executable Not Found", MB_OK | MB_ICONERROR);
+    const std::wstring msg =
+        std::wstring(ActiveGameExeName()) + L" was not found. Please build the project first.";
+    MessageBoxW(hwnd_, msg.c_str(), L"Executable Not Found", MB_OK | MB_ICONERROR);
     return;
   }
 
   // Gently offer to precompile shaders when cache isn't ready yet.
   RefreshShaderCacheStatus();
   if (shader_status_.state == ShaderCacheState::kNeedsCompile) {
+    const std::wstring short_title = IsAcvdActive() ? L"AC: Verdict Day" : L"AC: For Answer";
     std::wstring prompt =
         L"Shaders have not been compiled yet for your current GPU and settings.\n";
     if (!shader_status_.reason.empty()) {
       prompt += L"(" + Utf8ToWide(shader_status_.reason) + L")\n";
     }
     prompt +=
-        L"\nCompiling shaders (including landscape tessellation) now takes ~10-15 seconds "
-        L"and eliminates gameplay stutter.\n\n"
-        L"  \u2022 Yes: Compile Shaders now, then launch AC: For Answer\n"
-        L"  \u2022 No: Launch AC: For Answer anyway\n"
+        L"\nCompiling shaders now takes ~10-20 seconds and eliminates gameplay stutter.\n\n"
+        L"  \u2022 Yes: Compile Shaders now, then launch " + short_title + L"\n"
+        L"  \u2022 No: Launch " + short_title + L" anyway\n"
         L"  \u2022 Cancel: Return to launcher";
 
     const int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Compile Shaders Before Playing?",
@@ -4875,14 +5221,15 @@ void LauncherWindow::OnPlay() {
   RefreshSaveStatus(/*attempt_auto_migrate=*/true);
   if (!central_user_root_.empty() && !has_central_saves_ &&
       !acfa::HasSaveImportPromptBeenDismissed(central_user_root_)) {
-    const int choice = MessageBoxW(
-        hwnd_,
+    const std::wstring build_label = IsAcvdActive() ? L"ACVD-Recomp" : L"ACFA-Recomp";
+    const std::wstring prompt =
         L"No existing save file was found in the central save folder or detected automatically.\n\n"
-        L"Do you have a save from an earlier ACFA-Recomp build that you'd like to import?\n\n"
-        L"  \u2022 Yes: Locate your prior ACFA-Recomp build folder (or 'user' folder)\n"
+        L"Do you have a save from an earlier " + build_label + L" build that you'd like to import?\n\n"
+        L"  \u2022 Yes: Locate your prior " + build_label + L" build folder (or 'user' folder)\n"
         L"  \u2022 No: Start a new save and don't ask again\n"
-        L"  \u2022 Cancel: Return to the launcher",
-        L"Import Existing Save Data?", MB_YESNOCANCEL | MB_ICONQUESTION);
+        L"  \u2022 Cancel: Return to the launcher";
+    const int choice = MessageBoxW(hwnd_, prompt.c_str(), L"Import Existing Save Data?",
+                                   MB_YESNOCANCEL | MB_ICONQUESTION);
     if (choice == IDYES) {
       if (!RunManualSaveImport(/*allow_replace_existing=*/false)) {
         return;
@@ -4938,14 +5285,82 @@ void LauncherWindow::OnPlay() {
                                        nullptr, work_dir.c_str(), &si, &pi);
   if (!launched) {
     const DWORD last_err = GetLastError();
-    const std::wstring msg = L"Failed to launch acfa.exe.\n\n" + FormatWin32Error(last_err);
+    const std::wstring msg = std::wstring(L"Failed to launch ") + ActiveGameExeName() +
+                             L".\n\n" + FormatWin32Error(last_err);
     MessageBoxW(hwnd_, msg.c_str(), L"Launch Failed", MB_OK | MB_ICONERROR);
     return;
   }
 
   CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
-  PostQuitMessage(0);
+
+  StopGameWaitThread();
+  game_wait_cancel_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  is_game_running_ = true;
+  RefreshInteractiveControlStates();
+
+  // Hide the launcher while the game runs; it automatically returns once the game exits.
+  ShowWindow(hwnd_, SW_HIDE);
+
+  HANDLE proc_handle = pi.hProcess;
+  HANDLE cancel_event = game_wait_cancel_event_;
+  HWND target_hwnd = hwnd_;
+  game_wait_thread_ = std::thread([proc_handle, cancel_event, target_hwnd]() {
+    DWORD wait_res = WAIT_FAILED;
+    if (cancel_event) {
+      HANDLE waits[2] = {proc_handle, cancel_event};
+      wait_res = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    } else {
+      wait_res = WaitForSingleObject(proc_handle, INFINITE);
+    }
+
+    DWORD exit_code = 0;
+    if (wait_res == WAIT_OBJECT_0) {
+      GetExitCodeProcess(proc_handle, &exit_code);
+    }
+    CloseHandle(proc_handle);
+
+    if (wait_res == WAIT_OBJECT_0 && target_hwnd && IsWindow(target_hwnd)) {
+      PostMessageW(target_hwnd, kMsgGameExited, static_cast<WPARAM>(exit_code), 0);
+    }
+  });
+}
+
+void LauncherWindow::OnGameExited(DWORD /*exit_code*/) {
+  StopGameWaitThread();
+  is_game_running_ = false;
+  hovered_button_ = nullptr;
+
+  // Reload settings & runtime statuses in case F6 settings, shaders, or saves changed in-game.
+  settings_ = LoadSettingsForGame(ActiveGameId(), paths_.acfa_toml, paths_.f6_settings_ini);
+  if (!IsAcvdActive()) {
+    settings_.ssaa_auto_resolved_step = RecommendAutoSsaaStep(
+        settings_.resolution_scale, gpu_info_.dedicated_vram_mb,
+        settings_.ssaa_calibrated_step);
+    acfa_settings_ = settings_;
+  } else {
+    acvd_settings_ = settings_;
+  }
+
+  ApplySettingsToControls(settings_);
+  RefreshInteractiveControlStates();
+  UpdateFooterSummary();
+  RefreshValidation();
+  RefreshShaderCacheStatus();
+  RefreshSaveStatus(/*attempt_auto_migrate=*/false);
+
+  if (hwnd_) {
+    ShowWindow(hwnd_, SW_SHOWNORMAL);
+    // Briefly toggle TOPMOST -> NOTOPMOST so Windows reliably surfaces the
+    // returning launcher above other windows without keeping it pinned on top.
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd_);
+    SetActiveWindow(hwnd_);
+    InvalidateRect(hwnd_, nullptr, TRUE);
+    UpdateWindow(hwnd_);
+  }
 }
 
 void LauncherWindow::OpenExternalUrl(const std::wstring& url, const wchar_t* dialog_title) {

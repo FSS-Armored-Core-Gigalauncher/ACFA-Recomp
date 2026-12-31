@@ -1450,4 +1450,534 @@ ConfigIoResult SaveSettings(const LauncherSettings& settings,
   return WriteFileUtf8(f6_settings_ini_path, ini_out.str());
 }
 
+LauncherSettings LoadAcvdSettings(const std::filesystem::path& acvd_toml_path,
+                                  const std::filesystem::path& f6_settings_ini_path) {
+  LauncherSettings settings;
+  settings.resolution_scale = ResolutionScale::k1440p_2x;
+  settings.upscaler_backend = UpscalerBackend::kOff;
+  settings.upscaler_mode = UpscalerMode::kNativeRes;
+  settings.low_latency_mode = LowLatencyMode::kOff;
+  settings.vsync = true;
+  settings.ao_mode = AoMode::kBitmaskGtao;
+  settings.gi_mode = GiMode::kRubiconGi;
+  settings.shadow_mode = ShadowMode::kNvidiaPcss;
+  settings.shadow_resolution = ShadowResolution::k2x3840;
+  settings.nvidia_pcss = true;
+  settings.reflection_mode = ReflectionMode::kOriginalPlanar;
+  settings.dof_mode = DofMode::kOgPlus;
+  settings.depth_of_field = true;
+  settings.bloom_mode = BloomMode::kOriginal;
+  settings.aa_mode = AaMode::kMsaaOriginal;
+  settings.aniso_mode = AnisoMode::k16x;
+  settings.shading_model = ShadingModel::kGgx;
+  settings.volumetric_fog = false;
+  settings.neural_pbr_maps = false;
+  settings.added_dynamic_pointlights = true;
+
+  // 1. Read acvd.toml
+  std::string present_aspect;
+  std::string ui_resolution;
+  int res_x_num = 2;
+  int res_x_denom = 1;
+  int res_y_num = 2;
+  int res_y_denom = 1;
+  bool has_res = false;
+  const TomlMap acvd = ParseTomlFile(acvd_toml_path);
+  if (const auto sec = acvd.find("title"); sec != acvd.end()) {
+    if (const auto it = sec->second.find("game_root"); it != sec->second.end()) {
+      settings.game_root = NormalizeForwardSlashes(ParseTomlStringValue(it->second));
+    }
+  }
+  if (const auto sec = acvd.find("gpu"); sec != acvd.end()) {
+    if (const auto it = sec->second.find("vsync"); it != sec->second.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        settings.vsync = *b;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_x"); it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_x_num = *v;
+        has_res = true;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_y"); it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_y_num = *v;
+        has_res = true;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_x_denom"); it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_x_denom = *v;
+      }
+    }
+    if (const auto it = sec->second.find("resolution_scale_y_denom"); it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        res_y_denom = *v;
+      }
+    }
+    if (const auto it = sec->second.find("anisotropic_override"); it != sec->second.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        settings.aniso_mode = (*v <= 0) ? AnisoMode::kOff : IntToAnisoMode(*v);
+      }
+    }
+  }
+  if (const auto sec = acvd.find("gpu.xenos"); sec != acvd.end()) {
+    if (const auto it = sec->second.find("present_aspect"); it != sec->second.end()) {
+      present_aspect = Trim(ParseTomlStringValue(it->second));
+    }
+  }
+  if (const auto sec = acvd.find("ui"); sec != acvd.end()) {
+    if (const auto it = sec->second.find("resolution"); it != sec->second.end()) {
+      ui_resolution = Trim(ParseTomlStringValue(it->second));
+    }
+  }
+  if (has_res) {
+    settings.resolution_scale = DecodeResolutionScale(
+        res_x_num, res_x_denom, res_y_num, res_y_denom, present_aspect, ui_resolution);
+  }
+
+  // 2. Read acvd_f6_settings.ini
+  const IniMap ini = ParseIniFlat(f6_settings_ini_path);
+
+  if (const auto it = ini.find("aniso_override"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.aniso_mode = (*v <= 0) ? AnisoMode::kOff : IntToAnisoMode(*v);
+    }
+  }
+
+  // Upscaling & AA ([aa_upscaling])
+  int acvd_upscaler = 0;
+  if (const auto it = ini.find("upscaler_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      acvd_upscaler = std::clamp(*v, 0, 4);
+    }
+  }
+  settings.upscaler_backend = static_cast<UpscalerBackend>(acvd_upscaler);
+  settings.upscaler_mode = UpscalerMode::kNativeRes;
+
+  bool smaa_enabled = false;
+  if (const auto it = ini.find("smaa_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      smaa_enabled = *b;
+    }
+  }
+  if (settings.upscaler_backend == UpscalerBackend::kRubiconSr) {
+    settings.aa_mode = AaMode::kRubiconSr;
+  } else if (smaa_enabled) {
+    settings.aa_mode = AaMode::kSmaa;
+  } else {
+    settings.aa_mode = AaMode::kMsaaOriginal;
+  }
+
+  if (const auto it = ini.find("reflex_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      settings.low_latency_mode = static_cast<LowLatencyMode>(std::clamp(*v, 0, 2));
+    }
+  }
+
+  // Shadows ([shadows] shadow_mode: 0=Vanilla, 1=Full-Res PCF, 2=PCSS, 3=Clipmap VSM, 4=RT)
+  if (const auto it = ini.find("shadow_mode"); it != ini.end()) {
+    if (const auto v = ParseInt(it->second)) {
+      switch (std::clamp(*v, 0, 4)) {
+        case 0:
+          settings.shadow_mode = ShadowMode::kOriginal;
+          settings.shadow_resolution = ShadowResolution::kOriginal1920;
+          settings.nvidia_pcss = false;
+          break;
+        case 1:
+          settings.shadow_mode = ShadowMode::kEnhanced2x;
+          settings.shadow_resolution = ShadowResolution::k2x3840;
+          settings.nvidia_pcss = false;
+          break;
+        case 2:
+          settings.shadow_mode = ShadowMode::kNvidiaPcss;
+          settings.shadow_resolution = ShadowResolution::k2x3840;
+          settings.nvidia_pcss = true;
+          break;
+        case 3:
+          settings.shadow_mode = ShadowMode::kClipmapVsm;
+          settings.shadow_resolution = ShadowResolution::k2x3840;
+          settings.nvidia_pcss = false;
+          break;
+        case 4:
+          settings.shadow_mode = ShadowMode::kRtShadows;
+          settings.shadow_resolution = ShadowResolution::k2x3840;
+          settings.nvidia_pcss = false;
+          break;
+      }
+    }
+  }
+
+  // AO ([gtao] gtao_enabled + [rt_vsm] ao_backend)
+  {
+    bool gtao_en = true;
+    int ao_backend = 0;
+    if (const auto it = ini.find("gtao_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        gtao_en = *b;
+      }
+    }
+    if (const auto it = ini.find("ao_backend"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        ao_backend = std::clamp(*v, 0, 1);
+      }
+    }
+    if (!gtao_en) {
+      settings.ao_mode = AoMode::kOriginal;
+    } else if (ao_backend == 1) {
+      settings.ao_mode = AoMode::kRtao;
+    } else {
+      settings.ao_mode = AoMode::kBitmaskGtao;
+    }
+  }
+
+  // GI ([rubicon_gi] gi_enabled + [rt_vsm] gi_backend)
+  {
+    bool gi_en = true;
+    int gi_backend = 0;
+    if (const auto it = ini.find("gi_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        gi_en = *b;
+      }
+    }
+    if (const auto it = ini.find("gi_backend"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        gi_backend = std::clamp(*v, 0, 1);
+      }
+    }
+    if (!gi_en) {
+      settings.gi_mode = GiMode::kOriginal;
+    } else if (gi_backend == 1) {
+      settings.gi_mode = GiMode::kRtgi;
+    } else {
+      settings.gi_mode = GiMode::kRubiconGi;
+    }
+  }
+
+  // Reflections ([ssr] ssr_enabled + [rt_vsm] refl_backend)
+  {
+    bool ssr_en = false;
+    int refl_backend = 0;
+    if (const auto it = ini.find("ssr_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        ssr_en = *b;
+      }
+    }
+    if (const auto it = ini.find("refl_backend"); it != ini.end()) {
+      if (const auto v = ParseInt(it->second)) {
+        refl_backend = std::clamp(*v, 0, 1);
+      }
+    }
+    if (!ssr_en) {
+      settings.reflection_mode = ReflectionMode::kOriginalPlanar;
+    } else if (refl_backend == 1) {
+      settings.reflection_mode = ReflectionMode::kRtReflections;
+    } else {
+      settings.reflection_mode = ReflectionMode::kSsr;
+    }
+  }
+
+  // Depth of Field ([native_filters] disable_dof + [bokeh_dof] dof_upgrade_enabled)
+  {
+    bool disable_dof = false;
+    bool dof_upgrade = true;
+    if (const auto it = ini.find("disable_dof"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        disable_dof = *b;
+      }
+    }
+    if (const auto it = ini.find("dof_upgrade_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        dof_upgrade = *b;
+      }
+    }
+    if (disable_dof) {
+      settings.dof_mode = DofMode::kOff;
+      settings.depth_of_field = false;
+    } else if (dof_upgrade) {
+      settings.dof_mode = DofMode::kOgPlus;
+      settings.depth_of_field = true;
+    } else {
+      settings.dof_mode = DofMode::kOriginal;
+      settings.depth_of_field = true;
+    }
+  }
+
+  // Bloom ([bloom] bloom_enabled)
+  if (const auto it = ini.find("bloom_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.bloom_mode = *b ? BloomMode::kOgPlus : BloomMode::kOriginal;
+    }
+  }
+
+  // Shading Model ([ggx] pbr_ggx_enabled)
+  if (const auto it = ini.find("pbr_ggx_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.shading_model = *b ? ShadingModel::kGgx : ShadingModel::kOriginalPhong;
+    }
+  }
+
+  // Volumetric Fog ([volumetric_fog] volfog_enabled)
+  if (const auto it = ini.find("volfog_enabled"); it != ini.end()) {
+    if (const auto b = ParseBool(it->second)) {
+      settings.volumetric_fog = *b;
+    }
+  }
+
+  // Dynamic Pointlights ([pointlights] pointlights_enabled & pointlights_saved_enabled)
+  {
+    bool pl_en = true;
+    bool pl_saved = true;
+    if (const auto it = ini.find("pointlights_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        pl_en = *b;
+      }
+    }
+    if (const auto it = ini.find("pointlights_saved_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        pl_saved = *b;
+      }
+    }
+    settings.added_dynamic_pointlights = pl_en && pl_saved;
+  }
+
+  // Neural Normal & Spec Maps ([synth_pbr])
+  {
+    bool norm_en = false;
+    bool norm_nn = false;
+    bool spec_en = false;
+    bool spec_nn = false;
+    if (const auto it = ini.find("synth_normal_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        norm_en = *b;
+      }
+    }
+    if (const auto it = ini.find("synth_normal_neural_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        norm_nn = *b;
+      }
+    }
+    if (const auto it = ini.find("synth_spec_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        spec_en = *b;
+      }
+    }
+    if (const auto it = ini.find("synth_spec_neural_enabled"); it != ini.end()) {
+      if (const auto b = ParseBool(it->second)) {
+        spec_nn = *b;
+      }
+    }
+    settings.neural_pbr_maps = (norm_en && norm_nn) || (spec_en && spec_nn);
+  }
+
+  return settings;
+}
+
+ConfigIoResult SaveAcvdSettings(const LauncherSettings& settings,
+                                const std::filesystem::path& acvd_toml_path,
+                                const std::filesystem::path& f6_settings_ini_path) {
+  // 1. Update acvd.toml in-place preserving unrelated keys & comments.
+  bool toml_exists = false;
+  auto toml_lines = ReadFileLines(acvd_toml_path, &toml_exists);
+
+  int res_x_num = 2;
+  int res_x_denom = 1;
+  int res_y_num = 2;
+  int res_y_denom = 1;
+  std::string present_aspect;
+  std::string ui_resolution;
+  EncodeResolutionScale(settings.resolution_scale, res_x_num, res_x_denom, res_y_num, res_y_denom,
+                        present_aspect, ui_resolution);
+
+  const int aniso_toml = static_cast<int>(settings.aniso_mode);
+  const std::string normalized_game_root = NormalizeForwardSlashes(settings.game_root);
+
+  std::vector<SectionUpdate> toml_updates;
+  toml_updates.push_back(
+      {"title",
+       {{"game_root", normalized_game_root.empty()
+                          ? "\"\""
+                          : ("\"" + EscapeTomlString(normalized_game_root) + "\"")}}});
+  toml_updates.push_back({
+      "gpu",
+      {
+          {"vsync", settings.vsync ? "true" : "false"},
+          {"resolution_scale_x", std::to_string(res_x_num)},
+          {"resolution_scale_y", std::to_string(res_y_num)},
+          {"resolution_scale_x_denom", std::to_string(res_x_denom)},
+          {"resolution_scale_y_denom", std::to_string(res_y_denom)},
+          {"anisotropic_override", std::to_string(aniso_toml)},
+      },
+  });
+
+  ApplySectionUpdates(toml_lines, toml_updates);
+
+  std::ostringstream toml_out;
+  for (const auto& line : toml_lines) {
+    toml_out << line << '\n';
+  }
+  if (const auto res = WriteFileUtf8(acvd_toml_path, toml_out.str()); !res.ok) {
+    return res;
+  }
+
+  // 2. Update acvd_f6_settings.ini in-place preserving unrelated keys & comments.
+  bool ini_exists = false;
+  auto ini_lines = ReadFileLines(f6_settings_ini_path, &ini_exists);
+  if (!ini_exists) {
+    ini_lines.push_back("# AC:VD Recomp F6 Graphics Settings (Global Default)");
+    ini_lines.push_back("# Managed by launcher and F6 overlay.");
+  }
+
+  const UpscalerBackend eff_upscaler =
+      (settings.upscaler_backend == UpscalerBackend::kOff &&
+       settings.aa_mode == AaMode::kRubiconSr)
+          ? UpscalerBackend::kRubiconSr
+          : settings.upscaler_backend;
+  const bool upscaler_active = (eff_upscaler != UpscalerBackend::kOff);
+  const int upscaler_mode_int = static_cast<int>(eff_upscaler);
+  const int smaa_enabled = (!upscaler_active && settings.aa_mode == AaMode::kSmaa) ? 1 : 0;
+  const int suppress_fxaa = (upscaler_active || smaa_enabled != 0) ? 1 : 0;
+  const int halton_jitter = upscaler_active ? 1 : 0;
+  const int aniso_ini = (settings.aniso_mode == AnisoMode::kOff)
+                            ? -1
+                            : static_cast<int>(settings.aniso_mode);
+  const int reflex_ini =
+      (settings.low_latency_mode == LowLatencyMode::kOn)
+          ? 1
+          : ((settings.low_latency_mode == LowLatencyMode::kOnBoost) ? 2 : 0);
+
+  int shadow_mode_int = 2;
+  switch (settings.shadow_mode) {
+    case ShadowMode::kOriginal:
+      shadow_mode_int = 0;
+      break;
+    case ShadowMode::kEnhanced2x:
+      shadow_mode_int = 1;
+      break;
+    case ShadowMode::kNvidiaPcss:
+      shadow_mode_int = 2;
+      break;
+    case ShadowMode::kClipmapVsm:
+      shadow_mode_int = 3;
+      break;
+    case ShadowMode::kRtShadows:
+      shadow_mode_int = 4;
+      break;
+  }
+
+  const int gtao_enabled = (settings.ao_mode != AoMode::kOriginal) ? 1 : 0;
+  const int ao_backend = (settings.ao_mode == AoMode::kRtao) ? 1 : 0;
+  const int gi_enabled = (settings.gi_mode != GiMode::kOriginal) ? 1 : 0;
+  const int gi_backend = (settings.gi_mode == GiMode::kRtgi) ? 1 : 0;
+  const int ssr_enabled = (settings.reflection_mode != ReflectionMode::kOriginalPlanar) ? 1 : 0;
+  const int refl_backend = (settings.reflection_mode == ReflectionMode::kRtReflections) ? 1 : 0;
+  const int disable_dof = (settings.dof_mode == DofMode::kOff) ? 1 : 0;
+  const int dof_upgrade = (settings.dof_mode == DofMode::kOgPlus) ? 1 : 0;
+  const int bloom_enabled = (settings.bloom_mode == BloomMode::kOgPlus) ? 1 : 0;
+  const int pbr_ggx = (settings.shading_model == ShadingModel::kGgx) ? 1 : 0;
+
+  std::vector<std::pair<std::string, std::string>> synth_pbr_entries;
+  if (settings.neural_pbr_maps) {
+    synth_pbr_entries = {
+        {"synth_normal_enabled", "1"},
+        {"synth_normal_neural_enabled", "1"},
+        {"synth_spec_enabled", "1"},
+        {"synth_spec_neural_enabled", "1"},
+    };
+  } else {
+    synth_pbr_entries = {
+        {"synth_normal_neural_enabled", "0"},
+        {"synth_spec_neural_enabled", "0"},
+    };
+  }
+
+  std::vector<SectionUpdate> ini_updates = {
+      {"aa_upscaling",
+       {
+           {"aniso_override", std::to_string(aniso_ini)},
+           {"upscaler_mode", std::to_string(upscaler_mode_int)},
+           {"reflex_mode", std::to_string(reflex_ini)},
+           {"smaa_enabled", std::to_string(smaa_enabled)},
+           {"halton_jitter_enabled", std::to_string(halton_jitter)},
+           {"suppress_native_fxaa", std::to_string(suppress_fxaa)},
+       }},
+      {"shadows",
+       {
+           {"shadow_mode", std::to_string(shadow_mode_int)},
+       }},
+      {"gtao",
+       {
+           {"gtao_enabled", std::to_string(gtao_enabled)},
+       }},
+      {"rubicon_gi",
+       {
+           {"gi_enabled", std::to_string(gi_enabled)},
+       }},
+      {"ssr",
+       {
+           {"ssr_enabled", std::to_string(ssr_enabled)},
+       }},
+      {"volumetric_fog",
+       {
+           {"volfog_enabled", settings.volumetric_fog ? "1" : "0"},
+       }},
+      {"bloom",
+       {
+           {"bloom_enabled", std::to_string(bloom_enabled)},
+       }},
+      {"ggx",
+       {
+           {"pbr_ggx_enabled", std::to_string(pbr_ggx)},
+       }},
+      {"bokeh_dof",
+       {
+           {"dof_upgrade_enabled", std::to_string(dof_upgrade)},
+       }},
+      {"native_filters",
+       {
+           {"disable_dof", std::to_string(disable_dof)},
+       }},
+      {"pointlights",
+       {
+           {"pointlights_enabled", settings.added_dynamic_pointlights ? "1" : "0"},
+           {"pointlights_saved_enabled", settings.added_dynamic_pointlights ? "1" : "0"},
+       }},
+      {"synth_pbr", std::move(synth_pbr_entries)},
+      {"rt_vsm",
+       {
+           {"ao_backend", std::to_string(ao_backend)},
+           {"gi_backend", std::to_string(gi_backend)},
+           {"refl_backend", std::to_string(refl_backend)},
+       }},
+  };
+
+  ApplyIniUpdates(ini_lines, ini_updates);
+
+  std::ostringstream ini_out;
+  for (const auto& line : ini_lines) {
+    ini_out << line << '\n';
+  }
+  return WriteFileUtf8(f6_settings_ini_path, ini_out.str());
+}
+
+LauncherSettings LoadSettingsForGame(GameId game_id,
+                                     const std::filesystem::path& game_toml_path,
+                                     const std::filesystem::path& f6_settings_ini_path) {
+  if (game_id == GameId::kAcvd) {
+    return LoadAcvdSettings(game_toml_path, f6_settings_ini_path);
+  }
+  return LoadSettings(game_toml_path, f6_settings_ini_path);
+}
+
+ConfigIoResult SaveSettingsForGame(GameId game_id,
+                                   const LauncherSettings& settings,
+                                   const std::filesystem::path& game_toml_path,
+                                   const std::filesystem::path& f6_settings_ini_path) {
+  if (game_id == GameId::kAcvd) {
+    return SaveAcvdSettings(settings, game_toml_path, f6_settings_ini_path);
+  }
+  return SaveSettings(settings, game_toml_path, f6_settings_ini_path);
+}
+
 }  // namespace acfa_launcher

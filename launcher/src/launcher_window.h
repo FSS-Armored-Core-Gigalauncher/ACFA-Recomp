@@ -18,6 +18,7 @@
 #include <array>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "config_io.h"
@@ -84,6 +85,8 @@ class LauncherWindow {
   void OnReleaseListComplete(const ReleaseListResult& result);
   void OnUpdateProgress(const DownloadProgress& progress);
   void OnUpdatePrepareComplete(const UpdatePrepareResult& result);
+  void OnGameExited(DWORD exit_code);
+  void StopGameWaitThread();
   HBRUSH OnCtlColor(HDC hdc, HWND ctrl, UINT msg);
 
   void CreateFonts();
@@ -94,7 +97,22 @@ class LauncherWindow {
   void BuildTabBarControls();
   void BuildControls();
   bool IsTabEnabled(GameTab tab) const;
+  bool IsAcvdActive() const { return active_tab_ == GameTab::kAcvd; }
+  GameId ActiveGameId() const { return IsAcvdActive() ? GameId::kAcvd : GameId::kAcfa; }
+  const wchar_t* ActiveGameShortName() const { return IsAcvdActive() ? L"AC:VD" : L"AC:FA"; }
+  const wchar_t* ActiveGameDisplayName() const {
+    return IsAcvdActive() ? L"Armored Core: Verdict Day" : L"Armored Core: For Answer";
+  }
+  const wchar_t* ActiveGameExeName() const { return IsAcvdActive() ? L"acvd.exe" : L"acfa.exe"; }
+  const wchar_t* ActiveGameCompilerName() const {
+    return IsAcvdActive() ? L"acvd_shader_compiler.exe" : L"acfa_shader_compiler.exe";
+  }
+  const wchar_t* ActiveGameTomlName() const {
+    return IsAcvdActive() ? L"acvd.toml" : L"acfa.toml";
+  }
   void SetActiveTab(GameTab tab);
+  void PopulateGameSpecificCombos();
+  void UpdateGameSpecificTooltips();
   void DrawTabButton(const DRAWITEMSTRUCT* dis, GameTab tab);
   void ApplySettingsToControls(const LauncherSettings& settings);
   LauncherSettings GatherSettingsFromControls() const;
@@ -221,7 +239,13 @@ class LauncherWindow {
   bool neural_pbr_checked_ = false;
   bool added_pointlights_checked_ = true;
 
-  // State
+  // State (active tab + per-game snapshots for AC:FA and AC:VD)
+  ResolvedPaths acfa_paths_;
+  ResolvedPaths acvd_paths_;
+  LauncherSettings acfa_settings_;
+  LauncherSettings acvd_settings_;
+  bool acvd_save_migrated_once_ = false;
+
   ResolvedPaths paths_;
   LauncherSettings settings_;
   GpuAdapterInfo gpu_info_;
@@ -232,6 +256,9 @@ class LauncherWindow {
   LauncherUpdater updater_;
   bool updating_path_text_ = false;
   bool is_extracting_ = false;
+  bool is_game_running_ = false;
+  HANDLE game_wait_cancel_event_ = nullptr;
+  std::thread game_wait_thread_;
   bool is_checking_update_ = false;
   bool is_fetching_releases_ = false;
   bool is_auto_checking_update_ = false;

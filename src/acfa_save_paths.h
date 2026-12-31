@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace acfa {
@@ -29,6 +30,7 @@ struct SaveMigrationResult {
 };
 
 std::filesystem::path GetCentralUserRoot();
+std::filesystem::path GetCentralUserRootForApp(std::string_view app_folder);
 std::filesystem::path GetLegacyFallbackUserRoot();
 bool ArePathsEquivalent(const std::filesystem::path& a, const std::filesystem::path& b);
 SaveRootInfo InspectUserRoot(const std::filesystem::path& user_root);

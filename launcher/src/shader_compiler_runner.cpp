@@ -529,19 +529,24 @@ ShaderCacheStatus EvaluateShaderCacheStatusWithVersion(
   ShaderCacheStatus status;
   status.gpu_summary = BuildGpuSummary(gpu);
 
+  const bool is_acvd = (paths.game_id == GameId::kAcvd);
+  const char* compiler_name =
+      is_acvd ? "acvd_shader_compiler.exe" : "acfa_shader_compiler.exe";
+  const char* game_short = is_acvd ? "AC:VD" : "AC:FA";
+
   std::error_code ec;
   if (paths.shader_compiler_exe.empty() ||
       !std::filesystem::is_regular_file(paths.shader_compiler_exe, ec) || ec) {
     status.state = ShaderCacheState::kMissingCompiler;
-    status.reason = "Shader compiler (acfa_shader_compiler.exe) not found";
+    status.reason = std::string("Shader compiler (") + compiler_name + ") not found";
     return status;
   }
 
   const auto game_root_path = PathFromUtf8(settings.game_root);
-  const auto validation = ValidateGameSource(game_root_path);
+  const auto validation = ValidateGameSource(game_root_path, game_short);
   if (!validation.valid) {
     status.state = ShaderCacheState::kMissingGameData;
-    status.reason = "Select valid AC:FA game files first";
+    status.reason = std::string("Select valid ") + game_short + " game files first";
     return status;
   }
   if (validation.IsDiscImage()) {
@@ -643,7 +648,18 @@ ShaderCacheStatus EvaluateShaderCacheStatusWithVersion(
   }
 
   // 4. Graphics settings that affect D3D12 PSOs (must match SaveSettings in config_io.cpp).
-  {
+  if (is_acvd) {
+    const EffectiveResolution eff = ComputeEffectiveResolution(
+        settings.resolution_scale, AaMode::kMsaaOriginal, AaMode::kSsaa150x,
+        UpscalerBackend::kOff, UpscalerMode::kNativeRes);
+    const auto sx = find_str("resolution_scale_x") ? ParseInt(*find_str("resolution_scale_x")) : std::nullopt;
+    const auto sy = find_str("resolution_scale_y") ? ParseInt(*find_str("resolution_scale_y")) : std::nullopt;
+    if (!sx || !sy || *sx != eff.x_num || *sy != eff.y_num) {
+      status.state = ShaderCacheState::kNeedsCompile;
+      status.reason = "Graphics settings changed";
+      return status;
+    }
+  } else {
     const bool upscaler_active = (settings.upscaler_backend != UpscalerBackend::kOff);
     const EffectiveResolution eff = ComputeEffectiveResolution(
         settings.resolution_scale, settings.aa_mode, settings.ssaa_auto_resolved_step,
@@ -666,9 +682,29 @@ ShaderCacheStatus EvaluateShaderCacheStatusWithVersion(
     }
   }
 
-  // 5. Game data archive hash check (bind/boot_2nd.bnd).
+  // 5. Game data archive hash check (AC:FA bind/boot_2nd.bnd or AC:VD bind/dvdbnd5_layer0.bhd).
   if (validation.kind == GameSourceKind::kExtractedFolder) {
-    if (const auto stored_boot2nd_hash = find_str("boot2nd_hash")) {
+    if (is_acvd) {
+      if (const auto stored_bhd_hash = find_str("bhd_hash")) {
+        std::filesystem::path bhd_path;
+        const auto bind_dir = FindSubdirIgnoreCase(game_root_path, L"bind");
+        if (!bind_dir.empty()) {
+          bhd_path = FindFileIgnoreCase(bind_dir, L"dvdbnd5_layer0.bhd");
+        }
+        if (bhd_path.empty()) {
+          bhd_path = FindFileIgnoreCase(game_root_path, L"dvdbnd5_layer0.bhd");
+        }
+        if (!bhd_path.empty()) {
+          bool ok = false;
+          const uint64_t computed_hash = ComputeFileFnv1a64(bhd_path, &ok);
+          if (ok && !MatchesHashField(*stored_bhd_hash, computed_hash)) {
+            status.state = ShaderCacheState::kNeedsCompile;
+            status.reason = "Game shader archive changed";
+            return status;
+          }
+        }
+      }
+    } else if (const auto stored_boot2nd_hash = find_str("boot2nd_hash")) {
       const auto bind_dir = FindSubdirIgnoreCase(game_root_path, L"bind");
       if (!bind_dir.empty()) {
         const auto boot2nd_path = FindFileIgnoreCase(bind_dir, L"boot_2nd.bnd");
@@ -746,10 +782,13 @@ bool ShaderCompilerRunner::Start(
                          on_complete = std::move(on_complete)]() {
     ShaderCompileResult result;
 
+    const std::string compiler_name =
+        (paths.game_id == GameId::kAcvd) ? "acvd_shader_compiler.exe" : "acfa_shader_compiler.exe";
+
     std::error_code ec;
     if (paths.shader_compiler_exe.empty() ||
         !std::filesystem::is_regular_file(paths.shader_compiler_exe, ec) || ec) {
-      result.error = "acfa_shader_compiler.exe was not found.";
+      result.error = compiler_name + " was not found.";
       running_.store(false);
       if (on_complete) {
         on_complete(result);
@@ -794,10 +833,12 @@ bool ShaderCompilerRunner::Start(
     if (force) {
       cmdline += L" --force";
     }
-    if (mode == ShaderCompileMode::kShadersAndPbr) {
-      cmdline += L" --bake-pbr";
-    } else if (mode == ShaderCompileMode::kBakePbrOnly) {
-      cmdline += L" --bake-pbr-only";
+    if (paths.game_id != GameId::kAcvd) {
+      if (mode == ShaderCompileMode::kShadersAndPbr) {
+        cmdline += L" --bake-pbr";
+      } else if (mode == ShaderCompileMode::kBakePbrOnly) {
+        cmdline += L" --bake-pbr-only";
+      }
     }
 
     const std::wstring work_dir = paths.shader_compiler_exe.parent_path().wstring();
@@ -810,7 +851,7 @@ bool ShaderCompilerRunner::Start(
 
     if (!started) {
       CloseHandle(read_pipe);
-      result.error = "Failed to launch acfa_shader_compiler.exe (error " +
+      result.error = "Failed to launch " + compiler_name + " (error " +
                      std::to_string(GetLastError()) + ").";
       running_.store(false);
       if (on_complete) {

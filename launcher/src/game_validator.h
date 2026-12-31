@@ -29,6 +29,7 @@ struct ValidationResult {
   }
 };
 
-ValidationResult ValidateGameSource(const std::filesystem::path& path);
+ValidationResult ValidateGameSource(const std::filesystem::path& path,
+                                    const char* game_short_name = "AC:FA");
 
 }  // namespace acfa_launcher

@@ -71,11 +71,14 @@ bool ReadBytesAt(HANDLE file, uint64_t offset, void* out_buf, DWORD byte_count) 
 
 }  // namespace
 
-ValidationResult ValidateGameSource(const std::filesystem::path& path) {
+ValidationResult ValidateGameSource(const std::filesystem::path& path,
+                                    const char* game_short_name) {
   ValidationResult result;
+  const std::string short_name =
+      (game_short_name && game_short_name[0] != '\0') ? std::string(game_short_name) : "AC:FA";
 
   if (path.empty()) {
-    result.status_title = "Select AC:FA ISO, XISO, or Folder";
+    result.status_title = "Select " + short_name + " ISO, XISO, or Folder";
     result.status_detail =
         "Choose a legal Xbox 360 disc image (.iso / .xiso) or extracted folder "
         "containing default.xex.";

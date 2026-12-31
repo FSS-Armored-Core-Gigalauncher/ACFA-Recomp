@@ -334,13 +334,20 @@ void PaintDialog(DialogState* st) {
   SetTextColor(mem_dc, kColorText);
   RECT title_rc = st->ScaleRect(20, 16, kDlgLogicalW - 40, 26);
   const bool pbr_only = (st->mode == ShaderCompileMode::kBakePbrOnly);
-  const wchar_t* title_str =
-      (st->phase == ModalPhase::kSucceeded)
-          ? (pbr_only ? L"Neural PBR Textures Baked" : L"AC: For Answer Shaders Compiled")
-          : (st->phase == ModalPhase::kFailed
-                 ? (pbr_only ? L"Neural PBR Pre-bake Failed" : L"Shader Compilation Failed")
-                 : (pbr_only ? L"Pre-baking AC: For Answer Neural PBR"
-                             : L"Compiling AC: For Answer Shaders"));
+  const bool is_acvd = (st->paths && st->paths->game_id == GameId::kAcvd);
+  const wchar_t* title_str = nullptr;
+  if (st->phase == ModalPhase::kSucceeded) {
+    title_str = pbr_only ? L"Neural PBR Textures Baked"
+                         : (is_acvd ? L"AC: Verdict Day Shaders Compiled"
+                                    : L"AC: For Answer Shaders Compiled");
+  } else if (st->phase == ModalPhase::kFailed) {
+    title_str = pbr_only ? L"Neural PBR Pre-bake Failed" : L"Shader Compilation Failed";
+  } else {
+    title_str = pbr_only ? (is_acvd ? L"Pre-baking AC: Verdict Day Neural PBR"
+                                    : L"Pre-baking AC: For Answer Neural PBR")
+                         : (is_acvd ? L"Compiling AC: Verdict Day Shaders"
+                                    : L"Compiling AC: For Answer Shaders");
+  }
   DrawTextW(mem_dc, title_str, -1, &title_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
@@ -597,11 +604,15 @@ LRESULT CALLBACK DialogWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
           st->mode);
 
       if (!started) {
+        const bool is_acvd = (st->paths && st->paths->game_id == GameId::kAcvd);
         st->phase = ModalPhase::kFailed;
         st->frozen_elapsed_secs = 0;
         st->error_text =
-            L"Could not start acfa_shader_compiler.exe. Verify that acfa_shader_compiler.exe "
-            L"exists alongside acfa.exe and that your game data folder is valid.";
+            is_acvd
+                ? L"Could not start acvd_shader_compiler.exe. Verify that acvd_shader_compiler.exe "
+                  L"exists alongside acvd.exe and that your game data folder is valid."
+                : L"Could not start acfa_shader_compiler.exe. Verify that acfa_shader_compiler.exe "
+                  L"exists alongside acfa.exe and that your game data folder is valid.";
         st->outcome.compiled_ok = false;
         st->outcome.compile_result.error = "Failed to start shader compiler process.";
         if (st->btn_cancel) {
@@ -808,9 +819,14 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
   state.settings = &settings;
   state.force = force;
   state.mode = mode;
+  const bool is_acvd = (paths.game_id == GameId::kAcvd);
   if (mode == ShaderCompileMode::kBakePbrOnly) {
     state.stage_text = L"Initializing Neural PBR Pre-baker...";
-    state.detail_text = L"Scanning AC:FA textures for local DirectML normal & specular baking";
+    state.detail_text = is_acvd
+                            ? L"Scanning AC:VD textures for local DirectML normal & specular baking"
+                            : L"Scanning AC:FA textures for local DirectML normal & specular baking";
+  } else if (is_acvd) {
+    state.detail_text = L"Preparing AC:VD shader extraction & D3D12 pipeline library";
   }
 
   if (gpu.valid && !gpu.name.empty()) {
@@ -844,9 +860,12 @@ ShaderProgressDialogResult ShaderProgressDialog::Run(HWND parent,
     if (pos_y < wa.top) pos_y = wa.top;
   }
 
-  const wchar_t* dlg_caption = (mode == ShaderCompileMode::kBakePbrOnly)
-                                   ? L"Pre-baking AC: For Answer Neural PBR"
-                                   : L"Compiling AC: For Answer Shaders";
+  const wchar_t* dlg_caption =
+      (mode == ShaderCompileMode::kBakePbrOnly)
+          ? (is_acvd ? L"Pre-baking AC: Verdict Day Neural PBR"
+                     : L"Pre-baking AC: For Answer Neural PBR")
+          : (is_acvd ? L"Compiling AC: Verdict Day Shaders"
+                     : L"Compiling AC: For Answer Shaders");
   HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kDialogClassName,
                              dlg_caption, kStyle, pos_x, pos_y, dlg_w,
                              dlg_h, parent, nullptr, instance, &state);

@@ -1747,8 +1747,9 @@ ApplyUpdateResult ApplyStagedUpdate(const ApplyUpdateOptions& opts) {
     }
 
     const std::filesystem::path dest_file = opts.target_dir / rel;
+    const std::wstring rel_lower = ToLowerWide(rel.filename().wstring());
     if (opts.preserve_existing_acfa_toml && component_count == 1 &&
-        ToLowerWide(rel.filename().wstring()) == L"acfa.toml" &&
+        (rel_lower == L"acfa.toml" || rel_lower == L"acvd.toml") &&
         std::filesystem::exists(dest_file, ec)) {
       ++result.files_skipped;
       continue;

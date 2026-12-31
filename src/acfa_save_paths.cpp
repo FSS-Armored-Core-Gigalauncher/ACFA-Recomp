@@ -453,6 +453,10 @@ std::filesystem::path GetCentralUserRoot() {
   return GetAppConfigUserRoot(kCentralAppFolder);
 }
 
+std::filesystem::path GetCentralUserRootForApp(std::string_view app_folder) {
+  return GetAppConfigUserRoot(app_folder);
+}
+
 std::filesystem::path GetLegacyFallbackUserRoot() {
   return GetAppConfigUserRoot(kLegacyFallbackAppFolder);
 }

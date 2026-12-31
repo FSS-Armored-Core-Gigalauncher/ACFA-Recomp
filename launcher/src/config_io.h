@@ -2,6 +2,8 @@
 #include <filesystem>
 #include <string>
 
+#include "paths.h"
+
 namespace acfa_launcher {
 
 enum class ResolutionScale : int {
@@ -27,9 +29,10 @@ enum class GiMode : int {
 
 enum class ShadowMode : int {
   kOriginal = 0,      // Original 1920x1920 + vanilla 3x3 filtering (shadow_override_enabled=0)
-  kEnhanced2x = 1,    // 2x (3840x3840) + HW 5x5 Tent PCF (shadow_override_enabled=1, filter=1)
-  kNvidiaPcss = 2,    // 2x (3840x3840) + NVIDIA PCSS soft shadows (filter=2, pcss=1)
-  kRtShadows = 3,     // DXR 1.1 Inline RT Shadows (shadow_backend_mode=2)
+  kEnhanced2x = 1,    // 2x (3840x3840) + HW 5x5 Tent PCF (AC:VD: Full-Res PCF)
+  kNvidiaPcss = 2,    // 2x (3840x3840) + NVIDIA PCSS soft shadows (AC:VD: Full-Res PCSS)
+  kRtShadows = 3,     // DXR 1.1 Inline RT Shadows (AC:FA: backend=2, AC:VD: shadow_mode=4)
+  kClipmapVsm = 4,    // AC:VD Universal Clipmap Virtual Shadow Maps (shadow_mode=3)
 };
 
 enum class ReflectionMode : int {
@@ -154,6 +157,15 @@ LauncherSettings LoadSettings(const std::filesystem::path& acfa_toml_path,
 ConfigIoResult SaveSettings(const LauncherSettings& settings,
                             const std::filesystem::path& acfa_toml_path,
                             const std::filesystem::path& f6_settings_ini_path);
+
+LauncherSettings LoadSettingsForGame(GameId game_id,
+                                     const std::filesystem::path& game_toml_path,
+                                     const std::filesystem::path& f6_settings_ini_path);
+
+ConfigIoResult SaveSettingsForGame(GameId game_id,
+                                   const LauncherSettings& settings,
+                                   const std::filesystem::path& game_toml_path,
+                                   const std::filesystem::path& f6_settings_ini_path);
 
 bool IsSsaaMode(AaMode mode);
 int AaModeToSsaaModeInt(AaMode mode);

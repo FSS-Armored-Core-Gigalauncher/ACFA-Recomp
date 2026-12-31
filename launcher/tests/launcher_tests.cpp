@@ -1850,6 +1850,222 @@ void TestShaderPrecompilerRunner(const std::filesystem::path& temp_dir) {
   }
 }
 
+void TestAcvdLauncherIntegration(const std::filesystem::path& temp_dir) {
+  using namespace acfa_launcher;
+
+  const auto root = temp_dir / "acvd_integration";
+  std::filesystem::create_directories(root);
+
+  // 1. Validator custom game label for AC:VD
+  {
+    const auto empty_res = ValidateGameSource({}, "AC:VD");
+    Expect(!empty_res.valid, "AC:VD empty path should fail");
+    Expect(empty_res.status_title == "Select AC:VD ISO, XISO, or Folder",
+           "AC:VD empty validation title");
+  }
+
+  // 2. AC:VD TOML + INI load/save round-trip and preservation
+  {
+    const auto acvd_toml = root / "acvd.toml";
+    const auto acvd_ini = root / "acvd_f6_settings.ini";
+
+    {
+      std::ofstream out(acvd_toml, std::ios::binary);
+      out << "# AC:VD config header\n"
+          << "[acvd]\n"
+          << "unlock_60fps = true\n\n"
+          << "[gpu]\n"
+          << "vsync = true\n"
+          << "resolution_scale_x = 2\n"
+          << "resolution_scale_y = 2\n"
+          << "resolution_scale_x_denom = 1\n"
+          << "resolution_scale_y_denom = 1\n\n"
+          << "[gpu.d3d12]\n"
+          << "async_replay_thread = true\n";
+    }
+    {
+      std::ofstream out(acvd_ini, std::ios::binary);
+      out << "# AC:VD F6 settings\n"
+          << "[system]\n"
+          << "unlock_60fps=1\n\n"
+          << "[gtao]\n"
+          << "gtao_enabled=1\n"
+          << "gtao_radius=1.4\n\n"
+          << "[synth_pbr]\n"
+          << "synth_normal_enabled=1\n"
+          << "synth_normal_neural_enabled=0\n"
+          << "synth_spec_enabled=1\n"
+          << "synth_spec_neural_enabled=0\n";
+    }
+
+    const auto initial = LoadSettingsForGame(GameId::kAcvd, acvd_toml, acvd_ini);
+    Expect(initial.resolution_scale == ResolutionScale::k1440p_2x, "AC:VD initial 1440p");
+    Expect(initial.vsync, "AC:VD initial vsync=true");
+    Expect(!initial.neural_pbr_maps, "AC:VD analytic-only synth_pbr loads neural_pbr_maps=false");
+
+    // Save Clipmap VSM + DLSS + RTAO + RTGI + RTR + OG+ Bloom + Off DoF + Reflex Boost + Neural PBR ON
+    LauncherSettings s = initial;
+    s.game_root = "D:/Games/Armored Core - Verdict Day.iso";
+    s.resolution_scale = ResolutionScale::k2160p_3x;
+    s.vsync = false;
+    s.upscaler_backend = UpscalerBackend::kDlss;
+    s.upscaler_mode = UpscalerMode::kNativeRes;
+    s.ao_mode = AoMode::kRtao;
+    s.gi_mode = GiMode::kRtgi;
+    s.shadow_mode = ShadowMode::kClipmapVsm;
+    s.reflection_mode = ReflectionMode::kRtReflections;
+    s.dof_mode = DofMode::kOff;
+    s.bloom_mode = BloomMode::kOgPlus;
+    s.shading_model = ShadingModel::kOriginalPhong;
+    s.aniso_mode = AnisoMode::k8x;
+    s.low_latency_mode = LowLatencyMode::kOnBoost;
+    s.volumetric_fog = true;
+    s.neural_pbr_maps = true;
+    s.added_dynamic_pointlights = false;
+
+    const auto save_res = SaveSettingsForGame(GameId::kAcvd, s, acvd_toml, acvd_ini);
+    Expect(save_res.ok, "AC:VD SaveSettingsForGame succeeds");
+
+    const std::string toml_text = ReadAllText(acvd_toml);
+    const std::string ini_text = ReadAllText(acvd_ini);
+    Expect(toml_text.find("unlock_60fps = true") != std::string::npos,
+           "AC:VD TOML preserves [acvd] unlock_60fps");
+    Expect(toml_text.find("async_replay_thread = true") != std::string::npos,
+           "AC:VD TOML preserves [gpu.d3d12] async_replay_thread");
+    Expect(ini_text.find("unlock_60fps=1") != std::string::npos,
+           "AC:VD INI preserves [system] unlock_60fps");
+    Expect(ini_text.find("gtao_radius=1.4") != std::string::npos,
+           "AC:VD INI preserves gtao_radius");
+    Expect(ini_text.find("shadow_mode=3") != std::string::npos,
+           "AC:VD INI writes shadow_mode=3 for Clipmap VSM");
+    Expect(ini_text.find("upscaler_mode=2") != std::string::npos,
+           "AC:VD INI writes upscaler_mode=2 for DLSS");
+    Expect(ini_text.find("halton_jitter_enabled=1") != std::string::npos,
+           "AC:VD INI enables halton_jitter when DLSS active");
+    Expect(ini_text.find("suppress_native_fxaa=1") != std::string::npos,
+           "AC:VD INI suppresses native FXAA when DLSS active");
+
+    const auto loaded = LoadSettingsForGame(GameId::kAcvd, acvd_toml, acvd_ini);
+    Expect(loaded.game_root == s.game_root, "AC:VD game_root round-trip");
+    Expect(loaded.resolution_scale == ResolutionScale::k2160p_3x, "AC:VD 4K round-trip");
+    Expect(!loaded.vsync, "AC:VD vsync=false round-trip");
+    Expect(loaded.upscaler_backend == UpscalerBackend::kDlss, "AC:VD DLSS round-trip");
+    Expect(loaded.ao_mode == AoMode::kRtao, "AC:VD RTAO round-trip");
+    Expect(loaded.gi_mode == GiMode::kRtgi, "AC:VD RTGI round-trip");
+    Expect(loaded.shadow_mode == ShadowMode::kClipmapVsm, "AC:VD Clipmap VSM round-trip");
+    Expect(loaded.reflection_mode == ReflectionMode::kRtReflections, "AC:VD RTR round-trip");
+    Expect(loaded.dof_mode == DofMode::kOff, "AC:VD DoF Off round-trip");
+    Expect(loaded.bloom_mode == BloomMode::kOgPlus, "AC:VD Bloom OG+ round-trip");
+    Expect(loaded.shading_model == ShadingModel::kOriginalPhong, "AC:VD Phong round-trip");
+    Expect(loaded.aniso_mode == AnisoMode::k8x, "AC:VD Aniso 8x round-trip");
+    Expect(loaded.low_latency_mode == LowLatencyMode::kOnBoost, "AC:VD Reflex Boost round-trip");
+    Expect(loaded.volumetric_fog, "AC:VD VolFog round-trip");
+    Expect(loaded.neural_pbr_maps, "AC:VD Neural PBR ON round-trip");
+    Expect(!loaded.added_dynamic_pointlights, "AC:VD Pointlights OFF round-trip");
+
+    // Verify SMAA 1x, RT Shadows, Aniso Off, and Neural PBR OFF round-trip
+    s.upscaler_backend = UpscalerBackend::kOff;
+    s.aa_mode = AaMode::kSmaa;
+    s.shadow_mode = ShadowMode::kRtShadows;
+    s.aniso_mode = AnisoMode::kOff;
+    s.neural_pbr_maps = false;
+    Expect(SaveSettingsForGame(GameId::kAcvd, s, acvd_toml, acvd_ini).ok,
+           "AC:VD second save succeeds");
+    const auto loaded2 = LoadSettingsForGame(GameId::kAcvd, acvd_toml, acvd_ini);
+    Expect(loaded2.upscaler_backend == UpscalerBackend::kOff, "AC:VD upscaler Off round-trip");
+    Expect(loaded2.aa_mode == AaMode::kSmaa, "AC:VD SMAA 1x round-trip");
+    Expect(loaded2.shadow_mode == ShadowMode::kRtShadows, "AC:VD RT Shadows round-trip");
+    Expect(loaded2.aniso_mode == AnisoMode::kOff, "AC:VD Aniso Off round-trip");
+    Expect(!loaded2.neural_pbr_maps, "AC:VD Neural PBR OFF round-trip");
+  }
+
+  // 3. AC:VD Shader cache status (precompile_state.ini with bhd_hash, no disable_2x_msaa)
+  {
+    const auto sc_root = root / "shader_eval";
+    const auto game_dir = sc_root / "game";
+    const auto bind_dir = game_dir / "bind";
+    const auto user_dir = sc_root / "user";
+    const auto local_dir = user_dir / "cache" / "shaders" / "local";
+    std::filesystem::create_directories(bind_dir);
+    std::filesystem::create_directories(local_dir);
+
+    const auto compiler_exe = sc_root / "acvd_shader_compiler.exe";
+    const auto bhd_file = bind_dir / "dvdbnd5_layer0.bhd";
+    const auto plib_path = local_dir / "d3d12_pso_cache.plib";
+    const auto state_path = local_dir / "precompile_state.ini";
+
+    { std::ofstream(compiler_exe, std::ios::binary) << "MZ"; }
+    { std::ofstream(game_dir / "default.xex", std::ios::binary) << "XEX2\0\0\0\0"; }
+    { std::ofstream(bhd_file, std::ios::binary) << "BHD5_ACVD_V1"; }
+    { std::ofstream(plib_path, std::ios::binary) << "PLIB_ACVD_DATA"; }
+
+    const uint64_t bhd_hash = ComputeFileFnv1a64(bhd_file);
+
+    ResolvedPaths paths;
+    paths.game_id = GameId::kAcvd;
+    paths.shader_compiler_exe = compiler_exe;
+    paths.user_root = user_dir;
+
+    LauncherSettings settings;
+    settings.game_root = PathToUtf8ForwardSlash(game_dir);
+    settings.resolution_scale = ResolutionScale::k1440p_2x;
+
+    GpuAdapterInfo gpu;
+    gpu.valid = true;
+    gpu.name = "Test RTX GPU";
+    gpu.vendor_id = 0x10DEu;
+    gpu.device_id = 0x2803u;
+    gpu.subsys_id = 0x51741462u;
+    gpu.revision = 0xA1u;
+    gpu.umd_driver_version = 0x0020000000100835ULL;
+    gpu.driver_version_str = FormatDriverVersion(gpu.umd_driver_version);
+
+    {
+      std::ofstream out(state_path, std::ios::binary | std::ios::trunc);
+      out << "version=1\n"
+          << "vendor_id=0x10de\n"
+          << "device_id=0x2803\n"
+          << "subsys_id=0x51741462\n"
+          << "revision=0xa1\n"
+          << "umd_driver_version=0x0020000000100835\n"
+          << "pipeline_storage_version=0x4a7ed7df\n"
+          << "resolution_scale_x=2\n"
+          << "resolution_scale_y=2\n"
+          << "catalog_hash=0x0000000000000000\n"
+          << "bhd_hash=0x" << std::hex << bhd_hash << std::dec << "\n"
+          << "compiled_shaders=912\n"
+          << "compiled_psos=2400\n";
+    }
+
+    const auto ok_st = EvaluateShaderCacheStatusWithVersion(paths, settings, gpu, 0x4a7ed7dfu);
+    Expect(ok_st.state == ShaderCacheState::kCompiled && ok_st.compiled_psos == 2400,
+           "AC:VD valid shader cache evaluates to kCompiled");
+
+    LauncherSettings res_changed = settings;
+    res_changed.resolution_scale = ResolutionScale::k2160p_3x;
+    const auto res_st = EvaluateShaderCacheStatusWithVersion(paths, res_changed, gpu, 0x4a7ed7dfu);
+    Expect(res_st.state == ShaderCacheState::kNeedsCompile,
+           "AC:VD resolution change invalidates shader cache");
+
+    { std::ofstream(bhd_file, std::ios::binary | std::ios::trunc) << "BHD5_ACVD_V2_CHANGED"; }
+    const auto bhd_st = EvaluateShaderCacheStatusWithVersion(paths, settings, gpu, 0x4a7ed7dfu);
+    Expect(bhd_st.state == ShaderCacheState::kNeedsCompile,
+           "AC:VD dvdbnd5_layer0.bhd change invalidates shader cache");
+  }
+
+  // 4. DiscoverPathsForGame(GameId::kAcvd) resolves ACVD user root
+  {
+    const auto acvd_paths = DiscoverPathsForGame(GameId::kAcvd);
+    Expect(acvd_paths.game_id == GameId::kAcvd, "DiscoverPathsForGame sets GameId::kAcvd");
+    Expect(acvd_paths.acfa_toml.filename() == "acvd.toml", "AC:VD config filename is acvd.toml");
+    Expect(acvd_paths.f6_settings_ini.filename() == "acvd_f6_settings.ini",
+           "AC:VD F6 INI filename is acvd_f6_settings.ini");
+    Expect(PathToUtf8ForwardSlash(acvd_paths.user_root).find("ACVD-Recomp/user") !=
+               std::string::npos,
+           "AC:VD user_root points to ACVD-Recomp/user");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1867,6 +2083,7 @@ int main() {
   TestSavePathsAndMigration(temp_dir);
   TestUpdaterCore(temp_dir);
   TestShaderPrecompilerRunner(temp_dir);
+  TestAcvdLauncherIntegration(temp_dir);
 
   std::filesystem::remove_all(temp_dir, ec);
 
