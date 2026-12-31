@@ -2,6 +2,8 @@
 
 #include <filesystem>
 
+#include <ac_core/process_guard.h>
+#include <ac_core/version_info.h>
 #include <rex/app/title_app.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/logging/log_category.h>
@@ -92,4 +94,21 @@ class AcfaApp : public rex::app::TitleApp {
   std::filesystem::path central_user_root_;
 };
 
-REX_TITLE_APP(AcfaApp)
+static int AcfaMain(AcfaApp& app, const rex::CLIArgList& args) {
+  if (args.Has("version-json")) {
+    ac_core::EmitVersionJsonToStdout(ac_core::MakeBuildStampFromMacros());
+    return 0;
+  }
+  ac_core::GameSessionGuard::LockDllSearchOrder();
+  ac_core::GameSessionGuard session_guard;
+  if (!session_guard.Acquire()) {
+    ac_core::GameSessionGuard::ShowAlreadyRunningDialog(L"Armored Core: For Answer Recomp");
+    return 1;
+  }
+  if (app.Init(args) && app.LaunchTitle()) {
+    app.Run();
+  }
+  return app.Shutdown();
+}
+
+REX_TITLE_APP_MAIN(AcfaApp, AcfaMain)

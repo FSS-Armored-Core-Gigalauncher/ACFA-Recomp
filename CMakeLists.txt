@@ -16,6 +16,28 @@ else ()
   find_package(rexglue 0.15.0 REQUIRED CONFIG)
 endif ()
 
+# Shared AC Recomp Core (process guard, DLL search lock, --version-json build stamps).
+set(_ac_core_local "")
+if (DEFINED AC_CORE_DIR AND EXISTS "${AC_CORE_DIR}/CMakeLists.txt")
+  set(_ac_core_local "${AC_CORE_DIR}")
+elseif (EXISTS "D:/AC-Recomp/ac-recomp-core/CMakeLists.txt")
+  set(_ac_core_local "D:/AC-Recomp/ac-recomp-core")
+elseif (EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ac-recomp-core/CMakeLists.txt")
+  get_filename_component(_ac_core_local "${CMAKE_CURRENT_SOURCE_DIR}/../ac-recomp-core" ABSOLUTE)
+endif ()
+if (_ac_core_local)
+  message(STATUS "[acfa] Using local ac-recomp-core: ${_ac_core_local}")
+  add_subdirectory("${_ac_core_local}" ac-recomp-core)
+else ()
+  include(FetchContent)
+  FetchContent_Declare(
+    ac_recomp_core
+    GIT_REPOSITORY https://github.com/FSS-Armored-Core-Gigalauncher/ac-recomp-core.git
+    GIT_TAG 77c7de697764bf0411c9d48754ab07de1f7396cd
+  )
+  FetchContent_MakeAvailable(ac_recomp_core)
+endif ()
+
 option(ACFA_CINDER_AUTO_COMPILE "Run incremental Cinder (.cnd) shader compilation before build" ON)
 if (WIN32 AND ACFA_CINDER_AUTO_COMPILE)
   add_custom_target(acfa_cinder_shaders
@@ -45,7 +67,13 @@ else ()
 endif ()
 
 rexglue_setup_target(acfa)
-target_link_libraries(acfa PRIVATE acfa_common)
+target_link_libraries(acfa PRIVATE acfa_common ac::core)
+ac_core_configure_build_stamp(
+  TARGET acfa
+  GAME_ID "acfa"
+  DISPLAY_NAME "Armored Core: For Answer"
+  VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/VERSION.txt"
+)
 if (WIN32)
   target_link_libraries(acfa PRIVATE shell32 ole32 advapi32 gdi32 windowscodecs)
 endif ()

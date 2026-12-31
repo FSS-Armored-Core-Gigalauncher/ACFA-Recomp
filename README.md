@@ -116,16 +116,16 @@ An unofficial native Windows x64 static recompilation port of **Armored Core: Fo
    ```powershell
    .\scripts\build.ps1 -Action all -Config Release
    ```
-5. Build the launcher and run its unit tests:
+5. Build the standalone Giga Launcher from [`FSS-Armored-Core-Gigalauncher/AC-Launcher`](https://github.com/FSS-Armored-Core-Gigalauncher/AC-Launcher) (sibling checkout `D:\AC-Recomp\ac-launcher`):
    ```powershell
-   .\launcher\build.ps1 -Config Release -RunTests
+   & "D:\AC-Recomp\ac-launcher\build.ps1" -Config Release
    ```
-6. Package a clean distributable zip into `dist/` (uses the version in `VERSION.txt`, or pass `-Version "X.Y.Z"`):
+6. Package a clean distributable zip + `manifest.json` into `dist/` (uses the version in `VERSION.txt`, or pass `-Version "X.Y.Z"`):
    ```powershell
    .\scripts\package_release.ps1
    ```
 
-> **ReXGlue Configuration Docs:** See [launcher/CONFIG_SCHEMA.md](launcher/CONFIG_SCHEMA.md) for the exact `acfa.toml` and `acfa_f6_settings.ini` keys managed by the launcher.
+> **ReXGlue Configuration Docs:** See [`AC-Launcher/CONFIG_SCHEMA.md`](https://github.com/FSS-Armored-Core-Gigalauncher/AC-Launcher/blob/main/CONFIG_SCHEMA.md) for the exact `acfa.toml` and `acfa_f6_settings.ini` keys managed by the launcher.
 
 ---
 

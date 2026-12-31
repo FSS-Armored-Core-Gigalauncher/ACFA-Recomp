@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Version = "",
-    [string]$OutDir = "dist"
+    [string]$OutDir = "dist",
+    [string]$LauncherBinDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,7 +27,22 @@ $StageDir = Join-Path $OutPath $StageName
 $ZipPath = Join-Path $OutPath "$StageName.zip"
 
 $AcfaBinDir = Join-Path $RepoRoot "out\build\win-amd64\Release"
-$LauncherBinDir = Join-Path $RepoRoot "launcher\out\build\Release"
+if ([string]::IsNullOrWhiteSpace($LauncherBinDir)) {
+    $LauncherCandidates = @(
+        "D:\AC-Recomp\ac-launcher\out\build\Release",
+        (Join-Path (Split-Path -Parent $RepoRoot) "ac-launcher\out\build\Release"),
+        (Join-Path $RepoRoot "launcher\out\build\Release")
+    )
+    foreach ($cand in $LauncherCandidates) {
+        if (Test-Path (Join-Path $cand "acfa_launcher.exe")) {
+            $LauncherBinDir = $cand
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($LauncherBinDir)) {
+        $LauncherBinDir = "D:\AC-Recomp\ac-launcher\out\build\Release"
+    }
+}
 $RexGlueExe = Join-Path $RepoRoot "thirdparty\rexglue-sdk\out\win-amd64\Release\rexglue.exe"
 
 $RequiredDlls = @(
@@ -374,7 +390,9 @@ LICENSING & SOURCE CODE
 - Full inventory & attributions: THIRD_PARTY_LICENSES.md
 
 Corresponding source code:
-- https://github.com/fromsoftserve/ACFA-Recomp
+- https://github.com/FSS-Armored-Core-Gigalauncher/ACFA-Recomp
+- https://github.com/FSS-Armored-Core-Gigalauncher/AC-Launcher
+- https://github.com/FSS-Armored-Core-Gigalauncher/rexglue-sdk
 - https://github.com/rexglue/rexglue-sdk/tree/v0.15.0
 "@
 Set-Content -Path (Join-Path $StageDir "README.txt") -Value $ReadmeTxt -Encoding UTF8
@@ -410,3 +428,18 @@ $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash
 $SizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 Write-Output "PACKAGE_OK: $ZipPath ($SizeMB MB)"
 Write-Output "SHA256: $Hash"
+
+$ManifestScript = "D:\AC-Recomp\ac-recomp-core\scripts\generate_manifest.ps1"
+if (Test-Path $ManifestScript) {
+    $DownloadUrl = "https://github.com/FSS-Armored-Core-Gigalauncher/ACFA-Recomp/releases/download/v$Version/$StageName.zip"
+    & $ManifestScript `
+        -GameId "acfa" `
+        -DisplayName "Armored Core: For Answer" `
+        -Version $Version `
+        -ZipPath $ZipPath `
+        -DownloadUrl $DownloadUrl `
+        -ExeName "acfa.exe" `
+        -TitleId "0x55530816" `
+        -GameRepoPath $RepoRoot `
+        -OutPath (Join-Path $OutPath "manifest.json")
+}
