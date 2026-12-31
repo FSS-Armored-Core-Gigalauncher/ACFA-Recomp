@@ -1,7 +1,8 @@
 ﻿param(
     [string]$Version = "",
     [string]$OutDir = "dist",
-    [string]$LauncherBinDir = ""
+    [string]$LauncherBinDir = "",
+    [string]$RexSdkDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,7 +44,22 @@ if ([string]::IsNullOrWhiteSpace($LauncherBinDir)) {
         $LauncherBinDir = "D:\AC-Recomp\ac-launcher\out\build\Release"
     }
 }
-$RexGlueExe = Join-Path $RepoRoot "thirdparty\rexglue-sdk\out\win-amd64\Release\rexglue.exe"
+$RexGlueExeCandidates = @()
+if (-not [string]::IsNullOrWhiteSpace($RexSdkDir)) {
+    $RexGlueExeCandidates += (Join-Path $RexSdkDir "out\win-amd64\Release\rexglue.exe")
+    $RexGlueExeCandidates += (Join-Path $RexSdkDir "out\build\win-amd64\Release\rexglue.exe")
+}
+$RexGlueExeCandidates += @(
+    "D:\AC-Recomp\rexglue-sdk\out\win-amd64\Release\rexglue.exe",
+    "D:\AC-Recomp\rexglue-sdk\out\build\win-amd64\Release\rexglue.exe",
+    (Join-Path $AcfaBinDir "rexglue.exe"),
+    (Join-Path $RepoRoot "thirdparty\rexglue-sdk\out\win-amd64\Release\rexglue.exe"),
+    (Join-Path $RepoRoot "sdk\rexglue-0.15.0\win-amd64\bin\rexglue.exe")
+)
+$RexGlueExe = $RexGlueExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $RexGlueExe) {
+    $RexGlueExe = Join-Path $RepoRoot "thirdparty\rexglue-sdk\out\win-amd64\Release\rexglue.exe"
+}
 
 $RequiredDlls = @(
     "SDL3.dll",
@@ -439,7 +455,7 @@ if (Test-Path $ManifestScript) {
         -ZipPath $ZipPath `
         -DownloadUrl $DownloadUrl `
         -ExeName "acfa.exe" `
-        -TitleId "0x55530816" `
+        -TitleId "0x465307DA" `
         -GameRepoPath $RepoRoot `
         -OutPath (Join-Path $OutPath "manifest.json")
 }

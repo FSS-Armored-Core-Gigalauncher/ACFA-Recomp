@@ -35,6 +35,8 @@ class AcfaApp : public rex::app::TitleApp {
                          "true"));
     REX_TRY_VOID(
         settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.readback_resolve", "some"));
+    REX_TRY_VOID(
+        settings.SetText(rex::SettingLayer::kTitle, "gpu.d3d12.render_target_path", "rtv"));
     REX_TRY_VOID(settings.SetText(rex::SettingLayer::kTitle,
                                     "gpu.d3d12.submit_on_primary_buffer_end", "false"));
     REX_TRY_VOID(
@@ -82,6 +84,12 @@ class AcfaApp : public rex::app::TitleApp {
     REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
     acfa::StartWorkbenchIpc(GetUI());
     return rex::Ok();
+  }
+
+  void OnStop() override {
+    acfa::StopWorkbenchIpc();
+    acfa::ShutdownMissionPresets();
+    TitleApp::OnStop();
   }
 
   void OnRelease() override {

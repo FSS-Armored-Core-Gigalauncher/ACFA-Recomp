@@ -40,8 +40,12 @@ endif ()
 
 option(ACFA_CINDER_AUTO_COMPILE "Run incremental Cinder (.cnd) shader compilation before build" ON)
 if (WIN32 AND ACFA_CINDER_AUTO_COMPILE)
+  set(_acfa_cinder_sdk_args "")
+  if (REXSDK_DIR)
+    list(APPEND _acfa_cinder_sdk_args -RexSdkDir "${REXSDK_DIR}")
+  endif ()
   add_custom_target(acfa_cinder_shaders
-    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_cinder.ps1" -Quiet
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/compile_cinder.ps1" ${_acfa_cinder_sdk_args} -Quiet
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Cinder incremental shader & ABI check/compile"
     VERBATIM

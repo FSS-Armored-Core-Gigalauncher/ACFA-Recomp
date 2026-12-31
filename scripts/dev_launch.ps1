@@ -2,6 +2,7 @@ param(
     [ValidateSet("Debug", "RelWithDebInfo", "Release")]
     [string]$Config = "RelWithDebInfo",
 
+    [string]$RexSdkDir = "",
     [switch]$NoWatch,
     [switch]$NoLiveReload,
     [switch]$Detached,
@@ -27,9 +28,28 @@ $WorkbenchServer = if ($env:FSS_GPU_WORKBENCH_SERVER) {
 } else {
     Join-Path $env:USERPROFILE ".gemini\config\plugins\fss-gpu-workbench\server"
 }
+$ResolvedSdkRoot = $null
+if (-not [string]::IsNullOrWhiteSpace($RexSdkDir)) {
+    $ResolvedSdkRoot = (Resolve-Path $RexSdkDir).Path
+} else {
+    $SdkCandidates = @(
+        "D:\AC-Recomp\rexglue-sdk",
+        (Join-Path (Split-Path -Parent $RepoRoot) "rexglue-sdk"),
+        (Join-Path $RepoRoot "thirdparty\rexglue-sdk")
+    )
+    foreach ($cand in $SdkCandidates) {
+        if (Test-Path (Join-Path $cand "CMakeLists.txt")) {
+            $ResolvedSdkRoot = (Resolve-Path $cand).Path
+            break
+        }
+    }
+    if (-not $ResolvedSdkRoot) {
+        $ResolvedSdkRoot = Join-Path $RepoRoot "thirdparty\rexglue-sdk"
+    }
+}
 $CinderDir = Join-Path $RepoRoot "shaders\cinder"
-$GenCppDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\d3d12\generated"
-$ShaderIncludeDir = Join-Path $RepoRoot "thirdparty\rexglue-sdk\src\gpu\xenos\shaders"
+$GenCppDir = Join-Path $ResolvedSdkRoot "src\gpu\xenos\d3d12\generated"
+$ShaderIncludeDir = Join-Path $ResolvedSdkRoot "src\gpu\xenos\shaders"
 $Bytecode51Dir = Join-Path $ShaderIncludeDir "bytecode\d3d12_5_1"
 
 function Wait-ForWorkbenchIpc {

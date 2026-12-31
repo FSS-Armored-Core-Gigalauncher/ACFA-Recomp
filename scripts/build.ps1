@@ -7,6 +7,8 @@ param(
 
     [bool]$UseSourceSdk = $false,
 
+    [string]$RexSdkDir = "",
+
     [string]$PythonExecutable = ""
 )
 
@@ -14,7 +16,25 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $SdkRoot = Join-Path $RepoRoot "sdk\rexglue-0.15.0\win-amd64"
-$SourceSdkRoot = Join-Path $RepoRoot "thirdparty\rexglue-sdk"
+$SourceSdkRoot = $null
+if (-not [string]::IsNullOrWhiteSpace($RexSdkDir)) {
+    $SourceSdkRoot = (Resolve-Path $RexSdkDir).Path
+} else {
+    $SdkCandidates = @(
+        "D:\AC-Recomp\rexglue-sdk",
+        (Join-Path (Split-Path -Parent $RepoRoot) "rexglue-sdk"),
+        (Join-Path $RepoRoot "thirdparty\rexglue-sdk")
+    )
+    foreach ($cand in $SdkCandidates) {
+        if (Test-Path (Join-Path $cand "CMakeLists.txt")) {
+            $SourceSdkRoot = (Resolve-Path $cand).Path
+            break
+        }
+    }
+    if (-not $SourceSdkRoot) {
+        $SourceSdkRoot = Join-Path $RepoRoot "thirdparty\rexglue-sdk"
+    }
+}
 $HasSourceSdk = Test-Path (Join-Path $SourceSdkRoot "CMakeLists.txt")
 if (-not $PSBoundParameters.ContainsKey("UseSourceSdk")) {
     $UseSourceSdk = $HasSourceSdk

@@ -28,6 +28,10 @@
 # # Anisotropic filtering override
 # anisotropic_override = 5  # 5 = 16x AF (Range -1..5)
 
+# [gpu.d3d12]
+# # Render target path: keep "rtv" across all GPU vendors (including Intel Arc/Xe)
+# render_target_path = "rtv"
+
 # [gpu.xenos]
 # # EDRAM resolve readback mode: "none", "fast", "some", or "full"
 # readback_resolve = "some"
