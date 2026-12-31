@@ -19,6 +19,7 @@
 #include <rex/memory/endian.h>
 #include <rex/ppc/call.h>
 #include <rex/ppc/hook.h>
+#include <rex/settings_registry.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -664,6 +665,23 @@ REX_DETOUR(AcfaCreateRenderTarget, void, (PPCContext& ctx)) {
     if (half_res) {
       ctx.r4.u64 = 640u;
       ctx.r5.u64 = 360u;
+    }
+    // When MSAA is disabled in the launcher (disable_2x_msaa=true), downgrade the planar water
+    // reflection RT pair (color + paired depth) from 4x MSAA (r7=2) -> 1x MSAA (r7=0) so the
+    // 227-307 reflection draws don't shade 4x samples, Resolve #1 hits HostBypass (instead of
+    // FB(src_msaa)), and planar depth (184..367) stays disjoint from main-scene depth (720..1439).
+    // Query REX_SETTINGS() as fallback so boot-time RT pool creation on the PPC thread cannot
+    // race ahead of D3D12RenderTargetCache::Initialize() publishing xenos_disable_2x_msaa.
+    bool disable_msaa =
+        (bridge && bridge->xenos_disable_2x_msaa.load(std::memory_order_relaxed) != 0u);
+    if (!disable_msaa) {
+      if (auto s = REX_SETTINGS().Find("gpu.xenos.disable_2x_msaa"); s && *s) {
+        const std::string txt = (*s)->GetText();
+        disable_msaa = (txt == "true" || txt == "1");
+      }
+    }
+    if (disable_msaa) {
+      ctx.r7.u64 = 0u;
     }
     if (bridge) {
       bridge->planar_reflection_active_w.store(ctx.r4.u32, std::memory_order_relaxed);

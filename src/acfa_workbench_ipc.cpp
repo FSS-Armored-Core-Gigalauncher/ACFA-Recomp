@@ -633,6 +633,8 @@ struct WorkbenchState {
       {"planar_reflect_all_mappieces", &AcfaFoundationBridge::planar_reflect_all_mappieces, "Reflect all MapPieces, Buildings, Objects & Enemies in planar water"},
       {"perf_show_mini_hud", &AcfaFoundationBridge::perf_show_mini_hud, "Corner mini perf HUD"},
       {"request_frame_dump", &AcfaFoundationBridge::request_frame_dump, "Trigger 1-frame dump to out/acfa_frame_dump.txt"},
+      {"request_perf_dump", &AcfaFoundationBridge::request_perf_dump, "Append 1-frame perf profile to out/acfa_perf_profile.txt"},
+      {"sfx_upsample_enabled", &AcfaFoundationBridge::sfx_upsample_enabled, "Smooth 4-tap bicubic SFX/particle upsampling"},
       {"terrain_tess_enabled", &AcfaFoundationBridge::terrain_tess_enabled, "Hardware landscape tessellation enable"},
       {"terrain_tess_wireframe", &AcfaFoundationBridge::terrain_tess_wireframe, "Wireframe overlay on tessellated terrain"},
       {"terrain_tess_shadow_subdiv", &AcfaFoundationBridge::terrain_tess_shadow_subdiv, "2x Phong shadow caster alignment for terrain"},

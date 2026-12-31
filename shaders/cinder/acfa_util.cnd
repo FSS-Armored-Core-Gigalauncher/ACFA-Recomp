@@ -159,11 +159,13 @@ resources {
     import g_OutNormal  : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
     import g_OutMat     : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
 
-    // HostResolveColor & HostResolveDepth
-    import g_SrcColor : Tex2D<RGBA16F> state(SRV, restore: SRV);
-    import g_DstColor : Tex2D<RGBA16F> state(UAV, restore: SRV, allow_uav);
-    import g_SrcDepth : Tex2D<R32F>    state(SRV, restore: SRV);
-    import g_DstDepth : Tex2D<R32F>    state(UAV, restore: SRV, allow_uav);
+    // HostResolveColor & HostResolveDepth (1x and 4x MSAA -> 1x EDRAM-alias unpack)
+    import g_SrcColor    : Tex2D<RGBA16F>   state(SRV, restore: SRV);
+    import g_SrcColorMs4 : Tex2DMS<RGBA16F> state(SRV, restore: SRV);
+    import g_DstColor    : Tex2D<RGBA16F>   state(UAV, restore: SRV, allow_uav);
+    import g_SrcDepth    : Tex2D<R32F>      state(SRV, restore: SRV);
+    import g_SrcDepthMs4 : Tex2DMS<R32F>    state(SRV, restore: SRV);
+    import g_DstDepth    : Tex2D<R32F>      state(UAV, restore: SRV, allow_uav);
 
     // SMAA Predicated Depth output
     persistent(key: Viewport, retire: 3, banks: 8) g_PredDepthOut : Tex2D<R32F> size(Viewport);
@@ -1296,6 +1298,102 @@ pass HostResolveDepth : compute(16, 8, 1) {
   const bool has1 = (x0 + 1u) < copy_w;
   float d0 = g_SrcDepth.Load(int3(src_x + x0, src_y + y, 0));
   float d1 = has1 ? g_SrcDepth.Load(int3(src_x + x0 + 1u, src_y + y, 0)) : 0.0f;
+  if ((flags & 1u) != 0u) {
+    d0 = min(d0 * 2.0f, asfloat(0x3FFFFFF8u));
+    d1 = min(d1 * 2.0f, asfloat(0x3FFFFFF8u));
+  }
+  g_DstDepth[uint2(dst_x + x0, dst_y + y)] = d0;
+  if (has1) {
+    g_DstDepth[uint2(dst_x + x0 + 1u, dst_y + y)] = d1;
+  }
+    }
+}
+
+// ============================================================================
+// Pass 4B: Direct Host-to-Host Color Resolve from 4x MSAA EDRAM-Aliased RT
+//   Unpacks Xbox 360 4x MSAA (SwizzleCD 640x360 4x) directly to 1x (1280x720)
+//   using exact Xenia sample mapping: ms = (sx>>1, sy>>1), sample = (sx&1) | ((sy&1)<<1).
+// ============================================================================
+pass HostResolveColorMs4 : compute(16, 8, 1) {
+    cbuf(AcfaHostResolveConstants);
+    reads(g_SrcColorMs4);
+    writes(g_DstColor);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_host_resolve_color_ms4_cs");
+    bytecode_sym("kAcfaHostResolveColorMs4CS");
+    bytecode_file("acfa_host_resolve_color_ms4_cs.h");
+
+    preamble_hlsl {
+float4 ConvertResolveColorMs4(float4 c) {
+  if ((flags & 2u) != 0u) {
+    c.rgb = clamp(c.rgb, 0.0f, 31.875f);
+    c.a = saturate(c.a);
+  }
+  if ((flags & 8u) != 0u) {
+    c.rgb *= exp_scale;
+  }
+  if ((flags & 1u) != 0u) {
+    float3 s = saturate(c.rgb);
+    float3 g = (s < 0.0625f) ? (s * 4.0f) :
+               (s < 0.125f)  ? (0.25f + (s - 0.0625f) * 2.0f) :
+               (s < 0.5f)    ? (0.375f + (s - 0.125f)) :
+                               (0.75f + (s - 0.5f) * 0.5f);
+    c.rgb = g;
+  }
+  if ((flags & 4u) != 0u) {
+    c.rb = c.br;
+  }
+  return c;
+}
+    }
+
+    raw_hlsl {
+  const uint x0 = dispatch_id.x * 2u;
+  const uint y = dispatch_id.y;
+  if (x0 >= copy_w || y >= copy_h) {
+    return;
+  }
+  const uint sx0 = src_x + x0;
+  const uint sy = src_y + y;
+  const uint sy_bit = (sy & 1u) << 1u;
+  const int py = int(sy >> 1u);
+  const bool has1 = (x0 + 1u) < copy_w;
+  float4 c0 = g_SrcColorMs4.Load(int2(int(sx0 >> 1u), py), int((sx0 & 1u) | sy_bit));
+  float4 c1 = has1 ? g_SrcColorMs4.Load(int2(int((sx0 + 1u) >> 1u), py), int(((sx0 + 1u) & 1u) | sy_bit))
+                   : float4(0.0f, 0.0f, 0.0f, 0.0f);
+  g_DstColor[uint2(dst_x + x0, dst_y + y)] = ConvertResolveColorMs4(c0);
+  if (has1) {
+    g_DstColor[uint2(dst_x + x0 + 1u, dst_y + y)] = ConvertResolveColorMs4(c1);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 5B: Direct Host-to-Host Depth Resolve from 4x MSAA EDRAM-Aliased RT
+// ============================================================================
+pass HostResolveDepthMs4 : compute(16, 8, 1) {
+    cbuf(AcfaHostResolveConstants);
+    reads(g_SrcDepthMs4);
+    writes(g_DstDepth);
+    dispatch(ceil_div(Viewport.x, 32), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_host_resolve_depth_ms4_cs");
+    bytecode_sym("kAcfaHostResolveDepthMs4CS");
+    bytecode_file("acfa_host_resolve_depth_ms4_cs.h");
+
+    raw_hlsl {
+  const uint x0 = dispatch_id.x * 2u;
+  const uint y = dispatch_id.y;
+  if (x0 >= copy_w || y >= copy_h) {
+    return;
+  }
+  const uint sx0 = src_x + x0;
+  const uint sy = src_y + y;
+  const uint sy_bit = (sy & 1u) << 1u;
+  const int py = int(sy >> 1u);
+  const bool has1 = (x0 + 1u) < copy_w;
+  float d0 = g_SrcDepthMs4.Load(int2(int(sx0 >> 1u), py), int((sx0 & 1u) | sy_bit));
+  float d1 = has1 ? g_SrcDepthMs4.Load(int2(int((sx0 + 1u) >> 1u), py), int(((sx0 + 1u) & 1u) | sy_bit))
+                  : 0.0f;
   if ((flags & 1u) != 0u) {
     d0 = min(d0 * 2.0f, asfloat(0x3FFFFFF8u));
     d1 = min(d1 * 2.0f, asfloat(0x3FFFFFF8u));

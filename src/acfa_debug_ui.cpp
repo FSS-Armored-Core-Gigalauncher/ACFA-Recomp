@@ -7050,11 +7050,12 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                               "%.1f", ImGuiSliderFlags_Logarithmic);
 
         ImGui::Separator();
-        if (ImGui::Button("Dump Frame Passes (F9)")) {
+        if (ImGui::Button("Dump Frame + Perf (F9)")) {
           bridge->request_frame_dump.store(1u, std::memory_order_relaxed);
+          bridge->request_perf_dump.store(1u, std::memory_order_relaxed);
         }
         const uint32_t dumps_written = bridge->dump_completed_count.load(std::memory_order_relaxed);
-        ImGui::Text("Dumps written: %u (out/acfa_frame_dump.txt)", dumps_written);
+        ImGui::Text("Dumps written: %u (out/acfa_frame_dump.txt + acfa_perf_profile.txt)", dumps_written);
 
         ImGui::Separator();
         if (ImGui::CollapsingHeader("Live Telemetry", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -7817,6 +7818,7 @@ class AcfaFrameDumperOverlay final : public rex::ui::DialogBase {
   bool OnToggle() override {
     if (AcfaFoundationBridge* bridge = GetBridge()) {
       bridge->request_frame_dump.store(1u, std::memory_order_relaxed);
+      bridge->request_perf_dump.store(1u, std::memory_order_relaxed);
     }
     return true;
   }
