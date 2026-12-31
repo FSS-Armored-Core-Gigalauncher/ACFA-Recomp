@@ -24,19 +24,20 @@ cbuffer AcfaCubemapPrefilterConstants layout(cbuffer16) {
 
 resources {
     import g_SrcColor   : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_CubeSrc    : TexCube<R11G11B10F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_FaceOut    : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
 }
 
 pass CubemapCaptureFace : compute(8, 8, 1) {
     cbuf(AcfaCubemapCaptureConstants);
     reads(g_SrcColor @t0);
+    writes(g_FaceOut @u0);
     dispatch(64, 64, 1);
     ipc_slot("acfa_cubemap_capture_face_cs");
     bytecode_sym("kAcfaCubemapCaptureFaceCS");
     bytecode_file("acfa_cubemap_capture_face_cs.h");
 
     preamble_hlsl {
-RWTexture2D<float4> g_FaceOut : register(u0);
-
 float3 SanitizeCubeHdr(float3 c) {
   float3 res = float3(0.0, 0.0, 0.0);
   if (all(isfinite(c))) {
@@ -89,16 +90,15 @@ float CubeLuma(float3 c) {
 
 pass CubemapPrefilter : compute(8, 8, 1) {
     cbuf(AcfaCubemapPrefilterConstants);
+    reads(g_CubeSrc @t0);
+    writes(g_FaceOut @u0);
+    samplers(sLinearCube @s0);
     dispatch(32, 32, 1);
     ipc_slot("acfa_cubemap_prefilter_cs");
     bytecode_sym("kAcfaCubemapPrefilterCS");
     bytecode_file("acfa_cubemap_prefilter_cs.h");
 
     preamble_hlsl {
-RWTexture2D<float4> g_FaceOut : register(u0);
-TextureCube<float3> g_CubeSrc : register(t0);
-SamplerState sLinearCube : register(s0);
-
 static const float kPiC = 3.14159265359;
 
 float3 CubeFaceDir(uint face, float2 uv01) {

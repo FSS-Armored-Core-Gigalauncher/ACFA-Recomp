@@ -187,6 +187,14 @@ cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
     cam_pos_world         : f32x4;
 }
 
+cbuffer AcfaMatReflTable layout(cbuffer16) {
+    g_MatRefl : f32x4[333];
+}
+
+cbuffer AcfaCubemapProbeTable layout(cbuffer16) {
+    g_CubeProbes : f32x4[64];
+}
+
 resources {
     // External host & upstream G-Buffer / FX inputs
     import g_SceneDepth      : Tex2D<R32F,             Depth<StandardZ>> state(SRV, restore: SRV);
@@ -202,6 +210,7 @@ resources {
     import g_VolFogHalfDepth : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
     import g_GiFinal         : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_GiHalfDepth     : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_CustomCubes     : TexCubeArray<R11G11B10F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_Output          : Tex2D<RGBA16F,          Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
 
     // 5-mip seam-free Linear-Z pyramid (auto-banked, 3-frame retire)
@@ -1200,10 +1209,13 @@ float3 ReconstructNormal(int2 depthPx, float linC) {
 // ============================================================================
 pass GtaoComposite : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
+    cbuf(AcfaMatReflTable @b1);
+    cbuf(AcfaCubemapProbeTable @b2);
     reads(g_SceneColor, g_GtaoBlurH, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
           g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
-          g_ReflFinal, g_GbufMat, g_FplusShadowFill);
+          g_ReflFinal, g_GbufMat, g_FplusShadowFill, g_CustomCubes);
     writes(g_Output);
+    samplers(sLinearCube @s0);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_cs");
     bytecode_sym("kAcfaGtaoCompositeCS");
@@ -1228,17 +1240,6 @@ static const uint kFlagRtgiReplaceAmbient = (1u << 15);
 static const uint kFlagHasFplusShadowFill = (1u << 16);
 static const uint kFlagHasCustomCubes = (1u << 17);
 groupshared float2 gs_col[8][24];
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
-
-cbuffer AcfaCubemapProbeTable : register(b2) {
-  float4 g_CubeProbes[64]; // 16 probes x 4 float4s: [0]=probePos+valid, [1]=boxCenter+yaw, [2]=boxExt+fade, [3]=params
-};
-
-TextureCubeArray<float3> g_CustomCubes : register(t13);
-SamplerState sLinearCube : register(s0);
 
 bool SampleBpcemCubemap(uint probeIdx, float3 worldPos, float3 Rw, float rough,
                         out float3 outCol, out float outFade) {
@@ -1922,10 +1923,13 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 // ============================================================================
 pass GtaoCompositeInPlace : compute(8, 16, 1) {
     cbuf(AcfaGtaoCompositeConstants);
+    cbuf(AcfaMatReflTable @b1);
+    cbuf(AcfaCubemapProbeTable @b2);
     reads(g_GtaoBlurH @t1, g_LinearZHiz, g_ContactShadow, g_VolFogHist,
           g_VolFogHalfDepth, g_GiFinal, g_GiHalfDepth, g_GbufAlbedo, g_GbufNormal,
-          g_ReflFinal, g_GbufMat, g_FplusShadowFill);
+          g_ReflFinal, g_GbufMat, g_FplusShadowFill, g_CustomCubes);
     writes(g_Output);
+    samplers(sLinearCube @s0);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 16), 1);
     ipc_slot("acfa_gtao_composite_inplace_cs");
     bytecode_sym("kAcfaGtaoCompositeInPlaceCS");
@@ -1950,17 +1954,6 @@ static const uint kFlagRtgiReplaceAmbient = (1u << 15);
 static const uint kFlagHasFplusShadowFill = (1u << 16);
 static const uint kFlagHasCustomCubes = (1u << 17);
 groupshared float2 gs_col[8][24];
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
-
-cbuffer AcfaCubemapProbeTable : register(b2) {
-  float4 g_CubeProbes[64];
-};
-
-TextureCubeArray<float3> g_CustomCubes : register(t13);
-SamplerState sLinearCube : register(s0);
 
 bool SampleBpcemCubemap(uint probeIdx, float3 worldPos, float3 Rw, float rough,
                         out float3 outCol, out float outFade) {

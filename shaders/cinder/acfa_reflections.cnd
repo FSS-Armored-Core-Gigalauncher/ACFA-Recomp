@@ -162,6 +162,10 @@ cbuffer AcfaRtAlbedoBlitConstants layout(cbuffer16) {
     pad1         : u32;
 }
 
+cbuffer AcfaMatReflTable layout(cbuffer16) {
+    g_MatRefl : f32x4[333];
+}
+
 resources {
     import g_SrcColor     : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
     import g_LinearZHiz   : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
@@ -191,6 +195,8 @@ resources {
     import g_EnvOctSrc    : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_EnvOctCur    : Tex2D<RGBA16F, Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
     import g_SkyOct       : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AlbedoSrc    : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_AlbedoOut    : Tex2DArray<RGBA16F, Color<LinearHDR>> mips(6) state(UAV, restore: SRV, allow_uav);
     persistent(key: Fixed)
         g_EnvOctMips      : Tex2D<RGBA16F, Color<LinearHDR>> size(512, 512) mips(6);
 }
@@ -297,6 +303,7 @@ float3 KarisReduce2x2(float3 c0, float3 c1, float3 c2, float3 c3) {
 // ============================================================================
 pass SsrTrace : compute(8, 8, 1) {
     cbuf(AcfaSsrTraceConstants);
+    cbuf(AcfaMatReflTable @b1);
     reads(g_LinearZHiz, g_GbufNormal, g_GbufMat, g_ReflHdrPyr, g_DynVel, g_SkyOct);
     writes(g_ReflRaw, g_ReflHit);
     samplers(sClampLinear @s0);
@@ -315,10 +322,6 @@ static const uint kSsrFlagHasSkyOct    = (1u << 6);
 static const uint kSsrFlagHasMatTable  = (1u << 7);
 static const uint kSsrFlagGlobalSsr    = (1u << 8);
 static const uint kSsrFlagFallbackRtr  = (1u << 9);
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
 
 float2 OctEncodeZenithSsr(float3 d) {
   float3 n = float3(d.x, d.z, d.y);
@@ -1888,21 +1891,15 @@ float4 ReduceOct2x2(float4 a, float4 b, float4 c, float4 d) {
 // ============================================================================
 pass RtAlbedoBlit : compute(16, 16, 1) {
     cbuf(AcfaRtAlbedoBlitConstants);
+    reads(g_AlbedoSrc @t0);
+    writes(g_AlbedoOut.mip[0..5]);
+    samplers(sAlbClampLinear @s0);
     dispatch(4, 4, 1);
     ipc_slot("acfa_rt_albedo_blit_cs");
     bytecode_sym("kAcfaRtAlbedoBlitCS");
     bytecode_file("acfa_rt_albedo_blit_cs.h");
 
     preamble_hlsl {
-Texture2D<float4>        g_AlbedoSrc      : register(t0);
-RWTexture2DArray<float4> g_AlbedoOut_mip0 : register(u0);
-RWTexture2DArray<float4> g_AlbedoOut_mip1 : register(u1);
-RWTexture2DArray<float4> g_AlbedoOut_mip2 : register(u2);
-RWTexture2DArray<float4> g_AlbedoOut_mip3 : register(u3);
-RWTexture2DArray<float4> g_AlbedoOut_mip4 : register(u4);
-RWTexture2DArray<float4> g_AlbedoOut_mip5 : register(u5);
-SamplerState             sAlbClampLinear  : register(s0);
-
 groupshared float4 gs_alb[16][16];
 
 float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
