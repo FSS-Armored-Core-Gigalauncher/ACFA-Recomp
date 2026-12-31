@@ -17,6 +17,37 @@ effect AcfaGraphics
     targets(dx12_sm51)
     profile("acfa")
 
+shared_hlsl {
+static const uint VSM_INST_DYNAMIC = (1u << 0);
+static const float VSM_Z_INV_SPAN = 1.0 / 16000.0;
+
+struct VsmDirtyPage {
+  uint vpage_idx;
+  uint phys_idx;
+  int world_x;
+  int world_y;
+};
+
+struct VsmInstance {
+  float4 row0;
+  float4 row1;
+  float4 row2;
+  float3 aabb_min;
+  uint vb_offset;
+  float3 aabb_max;
+  uint ib_offset;
+  uint tri_count;
+  uint flags;
+  uint pad0;
+  uint pad1;
+};
+
+struct VsmDrawItem {
+  uint inst_and_dirty;
+  uint tri_idx;
+};
+}
+
 cbuffer AcfaVelocityDrawCB layout(cbuffer16) {
     line_loop_closing_index   : u32;
     vertex_index_endian       : u32;
@@ -50,6 +81,42 @@ cbuffer AcfaVelocityDrawCB layout(cbuffer16) {
     prev_mvp                  : f32x4x4;
 }
 
+cbuffer CurBones layout(cbuffer16) {
+    g_CurBones : f32x4[168];
+}
+
+cbuffer PrevBones layout(cbuffer16) {
+    g_PrevBones : f32x4[168];
+}
+
+cbuffer AcfaVsmFrameConstants layout(cbuffer16) {
+    output_size           : u32x2;
+    depth_size            : u32x2;
+    frame_index           : u32;
+    flags                 : u32;
+    total_instances       : u32;
+    static_instance_count : u32;
+    cur_dyn_count         : u32;
+    prev_dyn_count        : u32;
+    cpu_dirty_box_count   : u32;
+    max_dirty_pages       : u32;
+    pcf_taps              : u32;
+    pcf_radius            : f32;
+    normal_bias           : f32;
+    slope_bias            : f32;
+    depth_near            : f32;
+    depth_far             : f32;
+    max_shadow_dist       : f32;
+    z_anchor              : f32;
+    cam_pos_world         : f32x4;
+    sun_dir_world         : f32x4;
+    light_right           : f32x4;
+    light_up              : f32x4;
+    cam_ls_xy             : f32x4;
+    clip_origin_xy        : i32x4[6];
+    inv_view_proj         : f32x4x4;
+}
+
 resources {
     import g_SharedMem   : RawBuffer<R32U>       state(SRV, restore: SRV);
     import g_DirtyPages  : Buffer<VsmDirtyPage>  state(SRV, restore: SRV);
@@ -65,19 +132,13 @@ resources {
 // ============================================================================
 pass VelocityVS : vertex {
     cbuf(AcfaVelocityDrawCB);
+    cbuf(CurBones @b1);
+    cbuf(PrevBones @b2);
     reads(g_SharedMem);
     bytecode_sym("kAcfaVelocityVS");
     bytecode_file("acfa_velocity_vs.h");
 
     preamble_hlsl {
-cbuffer CurBones : register(b1) {
-  float4 g_CurBones[168];
-};
-
-cbuffer PrevBones : register(b2) {
-  float4 g_PrevBones[168];
-};
-
 struct VSOut {
   float4 sv_pos : SV_Position;
   float4 cur_clip : TEXCOORD0;
@@ -217,7 +278,6 @@ float2 main(PSIn input) : SV_Target0 {
 // Pass 3: VSM Selective Dirty-Tile Depth Clear (VS 5.1)
 // ============================================================================
 pass VsmClearVS : vertex {
-    include_hlsl("acfa_vsm_common.hlsli");
     reads(g_DirtyPages);
     bytecode_sym("kAcfaVsmClearVS");
     bytecode_file("acfa_vsm_clear_vs.h");
@@ -253,12 +313,22 @@ float4 main(uint vid : SV_VertexID) : SV_Position {
 // Pass 4: VSM 1-Draw ExecuteIndirect Depth-Only Atlas Rasterizer (VS 5.1)
 // ============================================================================
 pass VsmDrawVS : vertex {
-    include_hlsl("acfa_vsm_common.hlsli");
+    cbuf(AcfaVsmFrameConstants);
     reads(g_Instances, g_DirtyPages, g_BinnedItems, g_StaticVB, g_StaticIB, g_DynVB);
     bytecode_sym("kAcfaVsmDrawVS");
     bytecode_file("acfa_vsm_draw_vs.h");
 
     preamble_hlsl {
+float3 VsmWorldToLight(float3 pWorld) {
+  return float3(dot(pWorld, light_right.xyz),
+                dot(pWorld, light_up.xyz),
+                dot(pWorld, sun_dir_world.xyz));
+}
+
+float VsmDepthFromLightZ(float lsZ) {
+  return 0.5 - (lsZ - z_anchor) * VSM_Z_INV_SPAN;
+}
+
 struct VsOut {
   float4 pos : SV_Position;
   float4 clipDist : SV_ClipDistance0;

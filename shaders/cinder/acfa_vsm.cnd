@@ -169,6 +169,14 @@ cbuffer VsmQueryConstantsGpu layout(cbuffer16) {
     clip_origin_xy : i32x4[6];
 }
 
+cbuffer AcfaVsmQueryConstants layout(cbuffer16) {
+    vsm_light_right    : f32x4;
+    vsm_light_up       : f32x4;
+    vsm_sun_dir        : f32x4;
+    vsm_cam_ls_zanchor : f32x4;
+    vsm_clip_origin_xy : i32x4[6];
+}
+
 cbuffer AcfaGiVsmSeedConstants layout(cbuffer16) {
     frame_index     : u32;
     seed_strength   : f32;
@@ -915,7 +923,7 @@ pass VsmSample : compute(8, 8, 1) {
     cbuf(VsmFrameConstantsGpu);
     reads(g_Depth, g_OpaqueDepth, g_PageTable, g_PhysicalAtlas);
     writes(g_ShadowMask, g_VsmDebug);
-    cmp_samplers(sShadowCmp @s0);
+    cmp_samplers(sShadowCmp @s0 less_equal);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_vsm_sample_cs");
     bytecode_sym("kAcfaVsmSampleCS");
@@ -1251,24 +1259,17 @@ bool TryFindResidentPage(uint clip, float2 lsXY, out VsmPageEntry outEntry,
 // ============================================================================
 pass FroxelInjectVsm : compute(8, 8, 1) {
     cbuf(AcfaFroxelInjectConstants);
+    cbuf(AcfaVsmQueryConstants @b1);
     reads(g_InjectPrev, g_PageTable, g_PhysicalAtlas, g_FplusLights);
     writes(g_InjectCur);
     samplers(sLinearClamp @s0);
-    cmp_samplers(sShadowCmp @s1);
+    cmp_samplers(sShadowCmp @s1 less_equal);
     dispatch(20, 12, 64);
     ipc_slot("acfa_froxel_inject_vsm_cs");
     bytecode_sym("kAcfaFroxelInjectVsmCS");
     bytecode_file("acfa_froxel_inject_vsm_cs.h");
 
     preamble_hlsl {
-cbuffer AcfaVsmQueryConstants : register(b1) {
-  float4 vsm_light_right;
-  float4 vsm_light_up;
-  float4 vsm_sun_dir;
-  float4 vsm_cam_ls_zanchor;
-  int4 vsm_clip_origin_xy[6];
-};
-
 static const uint kFlagIsReversedZ = (1u << 0);
 static const uint kFlagHasVsm = (1u << 1);
 static const uint kFlagHasHistory = (1u << 2);
