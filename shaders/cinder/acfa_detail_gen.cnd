@@ -71,35 +71,65 @@ float TileFbm(float2 uv, uint2 base_period, uint octaves, uint seed) {
   return sum / max(norm, 1e-4);
 }
 
-// Strictly periodic cellular Worley F1 and (F2 - F1) edge distance.
-float2 TileWorley(float2 uv, uint2 period, uint seed) {
+// Strictly periodic cellular Worley returning (F1, smooth triple-junction edge, cell_hash, cell_tilt).
+// Adapts MapSynth terrain_micro.rs CrackedPlaya smooth 3-neighbor Voronoi junctions (no wedge pinches).
+float4 TileSmoothWorley(float2 uv, uint2 period, uint seed) {
   float2 p = frac(uv) * float2(period);
   uint2 cell = uint2(floor(p)) % period;
   float2 frac_p = p - floor(p);
 
   float f1 = 8.0;
   float f2 = 8.0;
+  float f3 = 8.0;
+  uint2 best_nb = cell;
+  float2 best_diff = float2(0.0, 0.0);
 
-  [unroll]
+  [loop]
   for (uint oy = 0u; oy < 3u; ++oy) {
-    [unroll]
+    [loop]
     for (uint ox = 0u; ox < 3u; ++ox) {
       uint2 wnb = (cell + period + uint2(ox, oy) - uint2(1u, 1u)) % period;
       float2 jitter = DetailHash22(wnb, seed);
       float2 diff = float2(float(ox) - 1.0, float(oy) - 1.0) + jitter - frac_p;
       float dist = length(diff);
       if (dist < f1) {
+        f3 = f2;
         f2 = f1;
         f1 = dist;
+        best_nb = wnb;
+        best_diff = diff;
       } else if (dist < f2) {
+        f3 = f2;
         f2 = dist;
+      } else if (dist < f3) {
+        f3 = dist;
       }
     }
   }
-  return float2(f1, f2 - f1);
+
+  // Smooth-min across (f2 - f1) and (f3 - f1) rounds Voronoi triple junctions cleanly.
+  float e12 = max(f2 - f1, 0.0);
+  float e13 = max(f3 - f1, 0.0);
+  float k = 0.08;
+  float h_sm = saturate(0.5 + 0.5 * (e13 - e12) / k);
+  float edge_sm = lerp(e13, e12, h_sm) - k * h_sm * (1.0 - h_sm);
+
+  float cell_hash = DetailHash21(best_nb, seed ^ 0x4F1BBCDCu);
+  float2 tilt_dir = DetailHash22(best_nb, seed ^ 0x9E3779B9u) * 2.0 - 1.0;
+  float cell_tilt = clamp(dot(best_diff, tilt_dir), -0.5, 0.5);
+  return float4(f1, max(edge_sm, 0.0), cell_hash, cell_tilt);
 }
 
-// Evaluates zero-centered (height, rough_delta, cavity_delta) for archetype 1..7.
+// High-kurtosis plateau/shelf shaping (MapSynth FissuredBasalt insight: flat faces + crisp steps).
+float ShelfQuantize(float x, float levels, float sharpness) {
+  float s = x * levels;
+  float fl = floor(s);
+  float fr = s - fl;
+  float step_v = smoothstep(0.5 - sharpness, 0.5 + sharpness, fr);
+  return (fl + step_v) / levels;
+}
+
+// Evaluates zero-centered (height, rough_delta, cavity_delta) for physical archetypes 1..7.
 float3 EvalDetailArchetype(float2 uv, uint archetype) {
   float h = 0.0;
   float r_delta = 0.0;
@@ -107,74 +137,108 @@ float3 EvalDetailArchetype(float2 uv, uint archetype) {
 
   [branch]
   if (archetype == 1u) {
-    // 1: Concrete / Asphalt — porous aggregate + subtle hairline cracks
-    float macro_n = TileFbm(uv, uint2(8u, 8u), 4u, 11u) - 0.5;
+    // 1: Concrete / Asphalt — smooth triple-junction cracks + distinct aggregate plates + pores
+    float macro_n = TileFbm(uv, uint2(6u, 6u), 3u, 11u) - 0.5;
     float fine_grit = TileFbm(uv, uint2(32u, 32u), 3u, 37u) - 0.5;
-    float2 cell = TileWorley(uv, uint2(6u, 6u), 73u);
-    float crack = 1.0 - smoothstep(0.012, 0.055, cell.y);
-    float pores = smoothstep(0.76, 0.94, TileValueNoise(uv, uint2(64u, 64u), 97u));
-    h = macro_n * 0.45 + fine_grit * 0.55 - crack * 0.38 - pores * 0.25;
-    r_delta = fine_grit * 0.35 + crack * 0.25 + pores * 0.18;
-    cav = macro_n * 0.18 - crack * 0.42 - pores * 0.22;
+    float4 cracks_c = TileSmoothWorley(uv, uint2(5u, 5u), 73u);
+    float4 agg_c = TileSmoothWorley(uv, uint2(24u, 24u), 89u);
+    float crack_mask = smoothstep(0.42, 0.72, TileValueNoise(uv, uint2(4u, 4u), 53u));
+    float crack = (1.0 - smoothstep(0.008, 0.042, cracks_c.y)) * crack_mask;
+    float stone_plate = (agg_c.z - 0.5) * smoothstep(0.02, 0.14, agg_c.y);
+    float pores = smoothstep(0.79, 0.95, TileValueNoise(uv, uint2(64u, 64u), 97u));
+    h = macro_n * 0.25 + stone_plate * 0.34 + fine_grit * 0.32 - crack * 0.52 - pores * 0.28;
+    r_delta = fine_grit * 0.30 - stone_plate * 0.22 + crack * 0.32 + pores * 0.20;
+    cav = macro_n * 0.12 + stone_plate * 0.15 - crack * 0.48 - pores * 0.26;
   } else if (archetype == 2u) {
-    // 2: Canyon Rock / Cliff — layered strata + fractured pitting
-    float warp = (TileFbm(uv, uint2(4u, 4u), 3u, 101u) - 0.5) * 0.14;
-    float strata = sin((uv.y * 6.0 + warp) * 6.2831853) * 0.5;
-    float ridged = 1.0 - abs(TileFbm(uv, uint2(8u, 8u), 4u, 131u) * 2.0 - 1.0);
-    float2 cell = TileWorley(uv, uint2(8u, 8u), 157u);
-    float fissure = 1.0 - smoothstep(0.02, 0.09, cell.y);
+    // 2: Canyon Rock / Cliff (MapSynth FissuredBasalt) — flat shelves + T-junction fracture blocks
+    float warp_x = (TileFbm(uv, uint2(4u, 4u), 3u, 101u) - 0.5) * 0.10;
+    float warp_y = (TileFbm(uv, uint2(4u, 4u), 3u, 113u) - 0.5) * 0.10;
+    float2 wuv = frac(uv + float2(warp_x, warp_y) + 1.0);
+    float strata_raw = frac(wuv.y * 4.0 + wuv.x * 0.5);
+    float shelf = ShelfQuantize(strata_raw, 3.0, 0.14) - 0.5;
+    float4 blk = TileSmoothWorley(wuv, uint2(6u, 6u), 157u);
+    float4 chip = TileSmoothWorley(wuv, uint2(18u, 18u), 179u);
+    float fissure = 1.0 - smoothstep(0.015, 0.070, blk.y);
+    float sub_crack = (1.0 - smoothstep(0.012, 0.055, chip.y)) * 0.45;
+    float face_tilt = blk.w * smoothstep(0.03, 0.16, blk.y);
+    float block_step = (blk.z - 0.5) * 0.42;
     float grit = TileFbm(uv, uint2(32u, 32u), 3u, 191u) - 0.5;
-    h = strata * 0.28 + (ridged - 0.5) * 0.65 + grit * 0.35 - fissure * 0.45;
-    r_delta = (0.5 - ridged) * 0.25 + fissure * 0.30 + grit * 0.25;
-    cav = strata * 0.12 + (ridged - 0.5) * 0.25 - fissure * 0.45;
+    h = shelf * 0.30 + block_step + face_tilt * 0.50 + grit * 0.20 - fissure * 0.58 - sub_crack * 0.22;
+    r_delta = (0.5 - blk.z) * 0.18 + fissure * 0.38 + sub_crack * 0.20 + grit * 0.22;
+    cav = block_step * 0.35 + shelf * 0.15 - fissure * 0.55 - sub_crack * 0.25;
   } else if (archetype == 3u) {
-    // 3: Sand / Dirt / Ash — wind ripples + fine mineral grain
-    float warp = (TileFbm(uv, uint2(4u, 4u), 3u, 211u) - 0.5) * 0.18;
-    float ripple = sin((uv.y * 10.0 + uv.x * 2.0 + warp) * 6.2831853);
-    float asym_ripple = ripple * 0.5 + 0.15 * sin((uv.y * 20.0 + uv.x * 4.0 + warp * 2.0) * 6.2831853);
-    float grain = TileFbm(uv, uint2(48u, 48u), 3u, 241u) - 0.5;
-    float pebbles = smoothstep(0.72, 0.90, TileValueNoise(uv, uint2(32u, 32u), 271u)) - 0.12;
-    h = asym_ripple * 0.38 + grain * 0.45 + pebbles * 0.30;
-    r_delta = grain * 0.32 - asym_ripple * 0.12;
-    cav = asym_ripple * 0.14 + grain * 0.16;
+    // 3: Sand / Dirt / Ash (MapSynth WindSand) — strongly anisotropic asymmetric wind ripples + grains
+    float warp = (TileFbm(uv, uint2(4u, 4u), 3u, 211u) - 0.5) * 0.15;
+    float phase = (uv.y * 12.0 + uv.x * 2.0 + warp) * 6.2831853;
+    // Asymmetric lee/windward ripple profile (steep crest, gentle trough).
+    float asym_ripple = sin(phase) * 0.45 + sin(phase * 2.0 - 0.75) * 0.16 + sin(phase * 3.0 - 1.4) * 0.06;
+    float cross_r = (TileFbm(uv, uint2(6u, 24u), 2u, 229u) - 0.5) * 0.22;
+    float4 grains = TileSmoothWorley(uv, uint2(48u, 48u), 241u);
+    float pebble_mask = smoothstep(0.76, 0.92, grains.z);
+    float pebble = pebble_mask * (1.0 - smoothstep(0.15, 0.48, grains.x)) * 0.38;
+    float fine_sand = TileFbm(uv, uint2(64u, 64u), 2u, 271u) - 0.5;
+    h = asym_ripple * 0.46 + cross_r + fine_sand * 0.28 + pebble;
+    r_delta = 0.12 + fine_sand * 0.28 - pebble * 0.25 - asym_ripple * 0.08;
+    cav = asym_ripple * 0.18 + pebble * 0.20 + fine_sand * 0.10;
   } else if (archetype == 4u) {
-    // 4: Snow / Frost — soft wind-sculpted crust + fine crystalline sparkle
-    float drift = TileFbm(uv, uint2(6u, 6u), 4u, 307u) - 0.5;
+    // 4: Snow / Frost (MapSynth snow.rs) — scalloped wind sastrugi + micro-facet crystal glint pockets
+    float warp = (TileFbm(uv, uint2(4u, 8u), 3u, 307u) - 0.5) * 0.12;
+    float2 suv = frac(uv + float2(warp, warp * 0.5) + 1.0);
+    float4 sastrugi = TileSmoothWorley(suv, uint2(4u, 8u), 317u);
     float crust = TileFbm(uv, uint2(24u, 24u), 3u, 337u) - 0.5;
-    float sparkle = smoothstep(0.84, 0.98, TileValueNoise(uv, uint2(96u, 96u), 367u));
-    h = drift * 0.40 + crust * 0.30 + sparkle * 0.18;
-    r_delta = crust * 0.22 - sparkle * 0.45;
-    cav = drift * 0.12 + sparkle * 0.15;
+    // Discrete crystal facet pockets: crisp glossy specular dips (glint) folded into roughness by mip.
+    float4 facets = TileSmoothWorley(uv, uint2(64u, 64u), 367u);
+    float glint_pocket = smoothstep(0.84, 0.97, facets.z) * (1.0 - smoothstep(0.10, 0.38, facets.x));
+    h = sastrugi.w * 0.42 + (sastrugi.z - 0.5) * 0.20 + crust * 0.24 + glint_pocket * 0.14;
+    r_delta = crust * 0.22 - glint_pocket * 0.65;
+    cav = sastrugi.w * 0.16 + glint_pocket * 0.18;
   } else if (archetype == 5u) {
-    // 5: Weathered Painted Steel — subtle orange-peel coat + micro-scratches
-    float peel = TileFbm(uv, uint2(24u, 24u), 3u, 401u) - 0.5;
+    // 5: Weathered Painted Steel (MapSynth solid/worn.rs) — orange-peel coat + primer-rim paint chips + scratches
+    float peel = TileFbm(uv, uint2(28u, 28u), 3u, 401u) - 0.5;
     float blotch = TileFbm(uv, uint2(6u, 6u), 3u, 431u) - 0.5;
-    float scratch_h = smoothstep(0.83, 0.96, TileValueNoise(uv, uint2(8u, 96u), 461u));
-    float scratch_v = smoothstep(0.85, 0.97, TileValueNoise(uv, uint2(96u, 8u), 491u));
-    float scratches = max(scratch_h, scratch_v * 0.8);
-    h = peel * 0.28 + blotch * 0.18 - scratches * 0.30;
-    r_delta = blotch * 0.38 + peel * 0.16 - scratches * 0.35;
-    cav = blotch * 0.14 - scratches * 0.18;
+    float4 chip_c = TileSmoothWorley(uv, uint2(10u, 10u), 449u);
+    float wear_zone = smoothstep(0.58, 0.82, TileFbm(uv, uint2(4u, 4u), 3u, 457u));
+    float chip_field = (chip_c.x - 0.34) + (chip_c.z - 0.5) * 0.18 + (1.0 - wear_zone) * 0.35;
+    // Recessed glossy bare metal core surrounded by a narrow matte primer/oxide rim.
+    float bare_core = 1.0 - smoothstep(-0.02, 0.02, chip_field);
+    float primer_rim = smoothstep(-0.02, 0.015, chip_field) * (1.0 - smoothstep(0.015, 0.075, chip_field));
+    float scratch_h = smoothstep(0.84, 0.96, TileValueNoise(uv, uint2(6u, 96u), 461u)) * (0.35 + 0.65 * wear_zone);
+    float scratch_v = smoothstep(0.86, 0.97, TileValueNoise(uv, uint2(96u, 6u), 491u)) * (0.35 + 0.65 * wear_zone);
+    float scratches = max(scratch_h, scratch_v * 0.75);
+    h = peel * 0.20 + blotch * 0.14 - primer_rim * 0.12 - bare_core * 0.34 - scratches * 0.28;
+    r_delta = blotch * 0.28 + peel * 0.12 + primer_rim * 0.36 - bare_core * 0.45 - scratches * 0.38;
+    cav = blotch * 0.10 - primer_rim * 0.18 - bare_core * 0.12 - scratches * 0.20;
   } else if (archetype == 6u) {
-    // 6: Brushed / Bare Metal — directional anisotropic brushed streaks + rolling marks
-    float streak_lo = TileFbm(uv, uint2(4u, 48u), 3u, 521u) - 0.5;
-    float streak_hi = TileFbm(uv, uint2(8u, 96u), 2u, 557u) - 0.5;
+    // 6: Brushed / Bare Metal (MapSynth solid/worn.rs brushed) — wandering anisotropic lanes + rolling chatter
+    float lane_warp = (TileValueNoise(uv, uint2(4u, 16u), 509u) - 0.5) * 0.035;
+    float2 buv = frac(uv + float2(0.0, lane_warp) + 1.0);
+    float lane_lo = TileFbm(buv, uint2(3u, 36u), 3u, 521u) - 0.5;
+    float bristle_hi = TileFbm(buv, uint2(6u, 96u), 2u, 557u) - 0.5;
+    float chatter = (TileValueNoise(uv, uint2(24u, 4u), 571u) - 0.5) * 0.14;
     float cross_wear = TileFbm(uv, uint2(12u, 12u), 3u, 587u) - 0.5;
-    h = streak_lo * 0.38 + streak_hi * 0.34 + cross_wear * 0.14;
-    r_delta = streak_lo * 0.36 + cross_wear * 0.28;
-    cav = streak_hi * 0.18 + cross_wear * 0.12;
+    float micro_scuff = smoothstep(0.84, 0.97, TileValueNoise(uv, uint2(48u, 12u), 599u));
+    h = lane_lo * 0.34 + bristle_hi * 0.38 + chatter + cross_wear * 0.12 - micro_scuff * 0.18;
+    r_delta = lane_lo * 0.32 + cross_wear * 0.24 - micro_scuff * 0.28;
+    cav = bristle_hi * 0.18 + cross_wear * 0.10 - micro_scuff * 0.12;
   } else if (archetype == 7u) {
-    // 7: Industrial Composite / Mechanical Micro-Weave
-    float2 g = frac(uv * 32.0) - 0.5;
-    float weave_x = cos(uv.x * 64.0 * 6.2831853) * 0.5;
-    float weave_y = cos(uv.y * 64.0 * 6.2831853) * 0.5;
-    float checker = ((uint(floor(uv.x * 32.0)) + uint(floor(uv.y * 32.0))) & 1u) != 0u ? 1.0 : -1.0;
-    float weave = lerp(weave_x, weave_y, checker * 0.5 + 0.5) * 0.35;
-    float dimple = 1.0 - smoothstep(0.18, 0.42, length(g));
+    // 7: Industrial Composite / 2x2 Twill Carbon Micro-Weave (MapSynth weave_micro.rs yarn profile)
+    float2 cell_f = uv * 32.0;
+    uint2 cell_i = uint2(floor(cell_f));
+    float2 f = frac(cell_f);
+    // 2x2 twill pattern: ((x + y) & 3) < 2 selects warp over weft.
+    bool is_warp = (((cell_i.x + cell_i.y) & 3u) < 2u);
+    float along = is_warp ? f.y : f.x;
+    float across = is_warp ? (f.x * 2.0 - 1.0) : (f.y * 2.0 - 1.0);
+    // Cylindrical yarn cross-section sqrt(1 - u^2) + subtle over/under crown along tow.
+    float cyl = sqrt(max(1.0 - across * across * 0.92, 0.0));
+    float crown = 0.80 + 0.20 * sin(along * 3.14159265);
+    float yarn_h = cyl * crown;
+    // Recessed dark resin pockets between orthogonal tows.
+    float pocket = smoothstep(0.68, 0.96, abs(across));
     float wear = TileFbm(uv, uint2(8u, 8u), 3u, 617u) - 0.5;
-    h = weave + (dimple - 0.25) * 0.22 + wear * 0.18;
-    r_delta = wear * 0.30 - weave * 0.22;
-    cav = weave * 0.22 + (dimple - 0.25) * 0.20;
+    h = (yarn_h - 0.52) * 0.62 - pocket * 0.24 + wear * 0.12;
+    r_delta = wear * 0.24 - yarn_h * 0.26 + pocket * 0.36;
+    cav = (yarn_h - 0.50) * 0.38 - pocket * 0.32;
   }
 
   return float3(h, r_delta, cav);
@@ -206,7 +270,7 @@ resources {
 }
 
 // ============================================================================
-// Pass 1: Synthesize Tileable Mip-0 PBR Detail Map
+// Pass 1: Synthesize Tileable Mip-0 PBR Detail Map (10x10 LDS Halo, 1 Eval Site)
 // ============================================================================
 pass DetailMapGen : compute(8, 8, 1) {
     cbuf(DetailGenConstants);
@@ -216,23 +280,38 @@ pass DetailMapGen : compute(8, 8, 1) {
     bytecode_sym("kAcfaDetailGenCS");
     bytecode_file("acfa_detail_gen_cs.h");
 
+    preamble_hlsl {
+groupshared float3 gs_detail_tile[100];
+    }
+
     raw_hlsl {
-  if (dispatch_id.x >= width || dispatch_id.y >= height) {
+  uint w = max(width, 1u);
+  uint h = max(height, 1u);
+  float2 inv_size = 1.0 / float2(float(w), float(h));
+  uint base_x = group_id.x * 8u + w;
+  uint base_y = group_id.y * 8u + h;
+
+  [loop]
+  for (uint k = group_index; k < 100u; k += 64u) {
+    uint ly = k / 10u;
+    uint lx = k - ly * 10u;
+    uint wx = (base_x + lx - 1u) % w;
+    uint wy = (base_y + ly - 1u) % h;
+    float2 uv = (float2(wx, wy) + 0.5) * inv_size;
+    gs_detail_tile[k] = EvalDetailArchetype(uv, archetype);
+  }
+  GroupMemoryBarrierWithGroupSync();
+
+  if (dispatch_id.x >= w || dispatch_id.y >= h) {
     return;
   }
 
-  float2 inv_size = 1.0 / float2(float(width), float(height));
-  float2 uv = (float2(dispatch_id.xy) + 0.5) * inv_size;
-
-  float3 center = EvalDetailArchetype(uv, archetype);
-
-  // Wrapped central finite differences for exact seamless gradients.
-  float2 du = float2(inv_size.x, 0.0);
-  float2 dv = float2(0.0, inv_size.y);
-  float hx_p = EvalDetailArchetype(frac(uv + du), archetype).x;
-  float hx_m = EvalDetailArchetype(frac(uv - du + 1.0), archetype).x;
-  float hy_p = EvalDetailArchetype(frac(uv + dv), archetype).x;
-  float hy_m = EvalDetailArchetype(frac(uv - dv + 1.0), archetype).x;
+  uint c_idx = (group_thread_id.y + 1u) * 10u + (group_thread_id.x + 1u);
+  float3 center = gs_detail_tile[c_idx];
+  float hx_p = gs_detail_tile[c_idx + 1u].x;
+  float hx_m = gs_detail_tile[c_idx - 1u].x;
+  float hy_p = gs_detail_tile[c_idx + 10u].x;
+  float hy_m = gs_detail_tile[c_idx - 10u].x;
 
   float gx = (hx_p - hx_m) * slope_scale;
   float gy = (hy_p - hy_m) * slope_scale;
@@ -247,7 +326,8 @@ pass DetailMapGen : compute(8, 8, 1) {
 }
 
 // ============================================================================
-// Pass 2: Attenuated 2x2 Mip Downsample (Converges Cleanly to Neutral 0.5)
+// Pass 2: Slope-Space Mip Downsample + Slope-Variance -> Roughness Folding
+// (MapSynth trace_mips.wgsl LEADR identity: lost normal variance feeds +rough_delta)
 // ============================================================================
 pass DetailMapMip : compute(8, 8, 1) {
     cbuf(DetailMipConstants);
@@ -257,6 +337,14 @@ pass DetailMapMip : compute(8, 8, 1) {
     ipc_slot("acfa_detail_mip_cs");
     bytecode_sym("kAcfaDetailMipCS");
     bytecode_file("acfa_detail_mip_cs.h");
+
+    preamble_hlsl {
+float2 DecodeDetailSlope(float2 enc_n) {
+  float2 n = enc_n * 2.0 - 1.0;
+  float nz = sqrt(max(1.0 - dot(n, n), 0.04));
+  return -n / nz;
+}
+    }
 
     raw_hlsl {
   if (dispatch_id.x >= dst_w || dispatch_id.y >= dst_h) {
@@ -274,9 +362,32 @@ pass DetailMapMip : compute(8, 8, 1) {
   float4 s01 = g_MipSrc.Load(int3(p01, 0));
   float4 s11 = g_MipSrc.Load(int3(p11, 0));
 
-  float4 avg = 0.25 * (s00 + s10 + s01 + s11);
-  // Gently converge coarse mips toward neutral (0.5) so distant surfaces have zero bias/shimmer.
-  avg = lerp(avg, float4(0.5, 0.5, 0.5, 0.5), saturate(neutral_pull));
-  g_MipDst[dispatch_id.xy] = saturate(avg);
+  // Slope-space normal averaging + exact sub-texel slope variance: E[||s||^2] - ||E[s]||^2.
+  float2 sl00 = DecodeDetailSlope(s00.rg);
+  float2 sl10 = DecodeDetailSlope(s10.rg);
+  float2 sl01 = DecodeDetailSlope(s01.rg);
+  float2 sl11 = DecodeDetailSlope(s11.rg);
+  float2 mean_sl = 0.25 * (sl00 + sl10 + sl01 + sl11);
+  float sl_sq_avg = 0.25 * (dot(sl00, sl00) + dot(sl10, sl10) + dot(sl01, sl01) + dot(sl11, sl11));
+  float slope_var = max(sl_sq_avg - dot(mean_sl, mean_sl), 0.0);
+
+  float pull = saturate(neutral_pull);
+  // Attenuate slope cleanly toward neutral on coarse mips; lost variance folds into +rough_delta.
+  float keep_n = 1.0 - pull;
+  float fade_var = dot(mean_sl, mean_sl) * (1.0 - keep_n * keep_n);
+  float2 kept_sl = mean_sl * keep_n;
+  float3 n_mip = normalize(float3(-kept_sl, 1.0));
+  float2 enc_n = saturate(n_mip.xy * 0.5 + 0.5);
+
+  float avg_r = 0.25 * (s00.b + s10.b + s01.b + s11.b);
+  float avg_c = 0.25 * (s00.a + s10.a + s01.a + s11.a);
+
+  // Transfer sub-texel normal variance into positive roughness delta (B > 0.5), converging cleanly
+  // toward neutral 0.5 on very coarse mips so distant terrain/mechs keep zero DC shift.
+  float rough_bump = sqrt(saturate((slope_var + 0.25 * fade_var) * 0.28)) * 0.28 * keep_n;
+  float out_r = lerp(saturate(avg_r + rough_bump), 0.5, pull);
+  float out_c = lerp(avg_c, 0.5, pull);
+
+  g_MipDst[dispatch_id.xy] = saturate(float4(enc_n.x, enc_n.y, out_r, out_c));
     }
 }

@@ -154,8 +154,11 @@ resources {
     import g_Bc5Dst            : RawBuffer<R32U> state(UAV, restore: SRV, allow_uav);
     import g_AlbedoPackDst     : RawBuffer<R32U> state(UAV, restore: SRV, allow_uav);
     import g_OutRgba           : Tex2D<RGBA16F>  state(UAV, restore: SRV, allow_uav);
+    import g_OutSlope          : Tex2D<RG16F>    state(UAV, restore: SRV, allow_uav);
     import g_SpecMipSrc        : Tex2D<RGBA16F>  state(SRV, restore: SRV);
+    import g_SlopeMipSrc       : Tex2D<RG16F>    state(SRV, restore: SRV);
     import g_SpecMipDst        : Tex2D<RGBA16F>  state(UAV, restore: SRV, allow_uav);
+    import g_SlopeMipDst       : Tex2D<RG16F>    state(UAV, restore: SRV, allow_uav);
     import g_Bc3Dst            : RawBuffer<R32U> state(UAV, restore: SRV, allow_uav);
     import g_SpecAlbedoPackDst : RawBuffer<R32U> state(UAV, restore: SRV, allow_uav);
 }
@@ -412,7 +415,7 @@ float2 ScharrGradMip(Texture2D<float> tex, float2 uv, uint mip_w, uint mip_h) {
 }
 
 // ============================================================================
-// Pass 4: Normal Map Renormalizing Mip Downsample
+// Pass 4: Slope-Space Normal Map Mip Downsample (Unbiased Mean Tilt + Variance Damping)
 // ============================================================================
 pass SynthNormalNormMip : compute(8, 8, 1) {
     cbuf(SynthMipConstants);
@@ -424,8 +427,9 @@ pass SynthNormalNormMip : compute(8, 8, 1) {
     bytecode_file("acfa_synth_normal_norm_mip_cs.h");
 
     preamble_hlsl {
-float3 ReconstructNormal(float2 xy) {
-  return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+float2 NormalToSlope(float2 xy) {
+  float nz = sqrt(max(1.0 - dot(xy, xy), 0.04));
+  return -xy / nz;
 }
     }
 
@@ -442,14 +446,18 @@ float3 ReconstructNormal(float2 xy) {
   uint2 p01 = min(base + uint2(0u, 1u), max_src);
   uint2 p11 = min(base + uint2(1u, 1u), max_src);
 
-  float3 n00 = ReconstructNormal(g_NormSrc.Load(int3(p00, 0)));
-  float3 n10 = ReconstructNormal(g_NormSrc.Load(int3(p10, 0)));
-  float3 n01 = ReconstructNormal(g_NormSrc.Load(int3(p01, 0)));
-  float3 n11 = ReconstructNormal(g_NormSrc.Load(int3(p11, 0)));
+  float2 s00 = NormalToSlope(g_NormSrc.Load(int3(p00, 0)));
+  float2 s10 = NormalToSlope(g_NormSrc.Load(int3(p10, 0)));
+  float2 s01 = NormalToSlope(g_NormSrc.Load(int3(p01, 0)));
+  float2 s11 = NormalToSlope(g_NormSrc.Load(int3(p11, 0)));
 
-  float3 sum = 0.25 * (n00 + n10 + n01 + n11);
-  float len = length(sum);
-  g_NormDst[dispatch_id.xy] = (len > 1e-4) ? (sum.xy / max(len, 1e-4)) * saturate(len) : float2(0.0, 0.0);
+  float2 mean_s = 0.25 * (s00 + s10 + s01 + s11);
+  float s2_avg = 0.25 * (dot(s00, s00) + dot(s10, s10) + dot(s01, s01) + dot(s11, s11));
+  float slope_var = max(s2_avg - dot(mean_s, mean_s), 0.0);
+
+  float inv_len = rsqrt(dot(mean_s, mean_s) + 1.0);
+  float damp = rsqrt(1.0 + 0.35 * slope_var);
+  g_NormDst[dispatch_id.xy] = clamp((-mean_s * inv_len) * damp, float2(-0.98, -0.98), float2(0.98, 0.98));
     }
 }
 
@@ -530,12 +538,12 @@ pass SynthNormalAlbedoPack : compute(8, 8, 1) {
 }
 
 // ============================================================================
-// Pass 7: GGX F0 + Linear Roughness PBR Specular Map Synthesis
+// Pass 7: GGX F0 + Roughness + Tangent-Corrected Horizon AO + Slope Extraction
 // ============================================================================
 pass SynthSpecGen : compute(8, 8, 1) {
     cbuf(SynthSpecGenConstants);
     reads(g_Albedo, g_Spec);
-    writes(g_OutRgba);
+    writes(g_OutRgba, g_OutSlope);
     samplers(g_LinearWrap);
     dispatch(ceil_div(out_w, 8), ceil_div(out_h, 8), 1);
     ipc_slot("acfa_synth_spec_gen_cs");
@@ -549,6 +557,24 @@ float3 SampleAlbedo(float2 uv) {
 
 float Luma(float3 c) {
   return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Minimax atan(x) for x >= 0 (MapSynth material.rs; < 2e-6 error, branchless single-return for FXC /WX).
+float FastAtanPos(float x) {
+  float ax = max(x, 0.0);
+  bool swap = (ax > 1.0);
+  float t = swap ? (1.0 / max(ax, 1e-6)) : ax;
+  float u = t * t;
+  float p = t * (0.99997726 +
+                 u * (-0.33262347 +
+                      u * (0.19354346 +
+                           u * (-0.11643287 + u * (0.05265332 - 0.01172120 * u)))));
+  float res = swap ? (1.57079633 - p) : p;
+  return (x <= 0.0) ? 0.0 : res;
+}
+
+float FastAtanSigned(float x) {
+  return (x >= 0.0) ? FastAtanPos(x) : -FastAtanPos(-x);
 }
     }
 
@@ -579,18 +605,6 @@ float Luma(float3 c) {
     }
   }
 
-  float wide_sum = l_sum;
-  float2 r2 = inv_out * 2.0;
-  wide_sum += Luma(SampleAlbedo(uv + float2(-r2.x,  0.0)));
-  wide_sum += Luma(SampleAlbedo(uv + float2( r2.x,  0.0)));
-  wide_sum += Luma(SampleAlbedo(uv + float2( 0.0, -r2.y)));
-  wide_sum += Luma(SampleAlbedo(uv + float2( 0.0,  r2.y)));
-  wide_sum += Luma(SampleAlbedo(uv + float2(-r2.x, -r2.y)));
-  wide_sum += Luma(SampleAlbedo(uv + float2( r2.x, -r2.y)));
-  wide_sum += Luma(SampleAlbedo(uv + float2(-r2.x,  r2.y)));
-  wide_sum += Luma(SampleAlbedo(uv + float2( r2.x,  r2.y)));
-  float l_wide = wide_sum * (1.0 / 17.0);
-
   float l_mean = l_sum * (1.0 / 9.0);
   float l_var = max(l_sq_sum * (1.0 / 9.0) - l_mean * l_mean, 0.0);
   float l_std = sqrt(l_var);
@@ -599,8 +613,37 @@ float Luma(float3 c) {
   float gy = (l_grid[6] + 2.0 * l_grid[7] + l_grid[8]) - (l_grid[0] + 2.0 * l_grid[1] + l_grid[2]);
   float grad = sqrt(gx * gx + gy * gy) * 0.25;
 
-  float depression = max(l_wide - l_center, 0.0);
-  float cavity = clamp(1.0 - depression * (2.6 * cavity_strength), 0.20, 1.0);
+  // Local physical tangent slope in texel units (shared with horizon AO & SynthSpecMip).
+  float height_scale = 4.2;
+  float2 slope_xy = clamp(float2(l_grid[5] - l_grid[3], l_grid[7] - l_grid[1]) * (0.5 * height_scale),
+                          float2(-4.0, -4.0), float2(4.0, 4.0));
+
+  // Tangent-corrected 8-direction x 3-radius (2, 5, 11 px) horizon-angle cavity AO.
+  const float2 kDirs[8] = {
+    float2( 1.0,  0.0), float2(-1.0,  0.0), float2( 0.0,  1.0), float2( 0.0, -1.0),
+    float2( 0.70710678,  0.70710678), float2(-0.70710678,  0.70710678),
+    float2(-0.70710678, -0.70710678), float2( 0.70710678, -0.70710678)
+  };
+  const float kRadii[3] = { 2.0, 5.0, 11.0 };
+
+  float occ_sum = 0.0;
+  [unroll]
+  for (uint d = 0u; d < 8u; ++d) {
+    float2 dir = kDirs[d];
+    float tan_angle = FastAtanSigned(clamp(dot(slope_xy, dir), -2.5, 2.5));
+    float best_slope = -1.0e5;
+    [unroll]
+    for (uint ri = 0u; ri < 3u; ++ri) {
+      float rad = kRadii[ri];
+      float hh = Luma(SampleAlbedo(uv + dir * (rad * inv_out)));
+      float sl = (hh - l_center) * height_scale / rad;
+      best_slope = max(best_slope, sl);
+    }
+    float horizon_angle = FastAtanSigned(clamp(best_slope, -6.0, 6.0));
+    occ_sum += max(horizon_angle - max(tan_angle, 0.0), 0.0);
+  }
+  float occ_norm = occ_sum * (1.0 / (8.0 * 1.57079633));
+  float cavity = clamp(1.0 - occ_norm * (1.65 * cavity_strength), 0.18, 1.0);
 
   float c_max = max(c_center.r, max(c_center.g, c_center.b));
   float c_min = min(c_center.r, min(c_center.g, c_center.b));
@@ -615,28 +658,29 @@ float Luma(float3 c) {
 
   float grain = saturate(l_std * 4.5 + grad * 1.4);
 
-  float cool_metal = (1.0 - smoothstep(0.10, 0.32, sat)) *
-                     smoothstep(0.14, 0.55, l_center) *
+  // Unified V1/V2 metallic & roughness coefficients (minimizes V1->V2 hot-swap pop).
+  float cool_metal = (1.0 - smoothstep(0.10, 0.30, sat)) *
+                     smoothstep(0.12, 0.55, l_center) *
                      (1.0 - smoothstep(0.18, 0.52, grain));
   float warm_metal = smoothstep(0.18, 0.45, sat) *
                      smoothstep(0.08, 0.25, c_center.r - c_center.b) *
                      smoothstep(0.20, 0.55, c_center.g) *
                      (1.0 - smoothstep(0.16, 0.42, grain));
-  float raw_metal = max(cool_metal * 0.72, warm_metal * 0.85);
+  float raw_metal = max(cool_metal * 0.80, warm_metal * 0.88);
   if (has_tf1 != 0u && spec_fusion > 0.01) {
     float tf1_metal_cue = smoothstep(0.38, 0.82, tf1_luma) * (1.0 - smoothstep(0.28, 0.65, grain));
-    raw_metal = lerp(raw_metal, max(raw_metal, tf1_metal_cue), spec_fusion * 0.65);
+    raw_metal = lerp(raw_metal, max(raw_metal, tf1_metal_cue), spec_fusion * 0.60);
   }
   float metallic = saturate(raw_metal * metallic_sens * cavity);
 
-  float rough = 0.44 + 0.42 * grain + 0.18 * (1.0 - cavity) - 0.20 * metallic;
+  float rough = 0.44 + 0.42 * grain + 0.16 * (1.0 - cavity) - 0.20 * metallic;
   float earthy = smoothstep(0.25, 0.65, sat) * (1.0 - warm_metal) * (1.0 - smoothstep(0.45, 0.85, l_center));
   rough += 0.12 * earthy;
   if (has_tf1 != 0u && spec_fusion > 0.01) {
     float tf1_rough = lerp(0.88, 0.20, pow(saturate(tf1_luma), 0.75));
-    rough = lerp(rough, tf1_rough, spec_fusion * 0.45);
+    rough = lerp(rough, tf1_rough, spec_fusion * 0.35);
   }
-  rough = clamp(rough, 0.10, 0.96);
+  rough = clamp(rough, 0.08, 0.98);
 
   float dielectric_f0 = lerp(0.22, 0.44, saturate(1.0 - rough));
   float3 conductor_f0 = saturate(pow(max(c_center, 0.02), 1.15) * 0.92 + 0.06);
@@ -649,16 +693,17 @@ float Luma(float3 c) {
   }
 
   g_OutRgba[dispatch_id.xy] = float4(saturate(f0_rgb), rough);
+  g_OutSlope[dispatch_id.xy] = slope_xy;
     }
 }
 
 // ============================================================================
-// Pass 8: GGX NDF Variance-Preserving Roughness Mip Downsample
+// Pass 8: Slope-Variance-Preserving GGX Roughness Mip Downsample (LEADR / trace_mips)
 // ============================================================================
 pass SynthSpecMip : compute(8, 8, 1) {
     cbuf(SynthSpecMipConstants);
-    reads(g_SpecMipSrc);
-    writes(g_SpecMipDst);
+    reads(g_SpecMipSrc, g_SlopeMipSrc);
+    writes(g_SpecMipDst, g_SlopeMipDst);
     dispatch(ceil_div(dst_w, 8), ceil_div(dst_h, 8), 1);
     ipc_slot("acfa_synth_spec_mip_cs");
     bytecode_sym("kAcfaSynthSpecMipCS");
@@ -672,10 +717,20 @@ pass SynthSpecMip : compute(8, 8, 1) {
   uint2 max_src = uint2(max(src_w, 1u) - 1u, max(src_h, 1u) - 1u);
   uint2 base = dispatch_id.xy * 2u;
 
-  float4 s00 = g_SpecMipSrc.Load(int3(min(base + uint2(0u, 0u), max_src), 0));
-  float4 s10 = g_SpecMipSrc.Load(int3(min(base + uint2(1u, 0u), max_src), 0));
-  float4 s01 = g_SpecMipSrc.Load(int3(min(base + uint2(0u, 1u), max_src), 0));
-  float4 s11 = g_SpecMipSrc.Load(int3(min(base + uint2(1u, 1u), max_src), 0));
+  uint2 p00 = min(base + uint2(0u, 0u), max_src);
+  uint2 p10 = min(base + uint2(1u, 0u), max_src);
+  uint2 p01 = min(base + uint2(0u, 1u), max_src);
+  uint2 p11 = min(base + uint2(1u, 1u), max_src);
+
+  float4 s00 = g_SpecMipSrc.Load(int3(p00, 0));
+  float4 s10 = g_SpecMipSrc.Load(int3(p10, 0));
+  float4 s01 = g_SpecMipSrc.Load(int3(p01, 0));
+  float4 s11 = g_SpecMipSrc.Load(int3(p11, 0));
+
+  float2 sl00 = g_SlopeMipSrc.Load(int3(p00, 0));
+  float2 sl10 = g_SlopeMipSrc.Load(int3(p10, 0));
+  float2 sl01 = g_SlopeMipSrc.Load(int3(p01, 0));
+  float2 sl11 = g_SlopeMipSrc.Load(int3(p11, 0));
 
   float3 f0_avg = 0.25 * (s00.rgb + s10.rgb + s01.rgb + s11.rgb);
 
@@ -699,15 +754,21 @@ pass SynthSpecMip : compute(8, 8, 1) {
   float a2_3 = r3 * r3;
   a2_3 *= a2_3;
 
-  float a2_mip = clamp(0.25 * (a2_0 + a2_1 + a2_2 + a2_3) + 0.12 * r_var, 0.0004, 1.0);
+  float2 mean_sl = 0.25 * (sl00 + sl10 + sl01 + sl11);
+  float sl_sq_avg = 0.25 * (dot(sl00, sl00) + dot(sl10, sl10) + dot(sl01, sl01) + dot(sl11, sl11));
+  float slope_var = max(sl_sq_avg - dot(mean_sl, mean_sl), 0.0);
+
+  float a2_mip = clamp(0.25 * (a2_0 + a2_1 + a2_2 + a2_3) + 0.12 * r_var + 0.18 * slope_var,
+                       0.0004, 1.0);
   float r_mip = clamp(sqrt(sqrt(a2_mip)), 0.06, 0.98);
 
   g_SpecMipDst[dispatch_id.xy] = float4(saturate(f0_avg), r_mip);
+  g_SlopeMipDst[dispatch_id.xy] = mean_sl;
     }
 }
 
 // ============================================================================
-// Pass 9: GPU BC3 Specular/Roughness Compression (BC4 Alpha + BC1 Color)
+// Pass 9: GPU BC3 Specular/Roughness Compression (BC4 Alpha + PCA BC1 Color)
 // ============================================================================
 pass SynthSpecBc3 : compute(8, 8, 1) {
     cbuf(SynthBcEncodeConstants);
@@ -733,30 +794,60 @@ float3 UnpackRgb565(uint c) {
   return float3(r, g, b);
 }
 
+// 5-iteration covariance power-iteration PCA BC1 encoder (MapSynth trace_squeeze.wgsl).
 void EncodeBC1ColorBlock(float3 cols[16], out uint c_word, out uint idx_word) {
-  float3 cmin = float3(1.0, 1.0, 1.0);
-  float3 cmax = float3(0.0, 0.0, 0.0);
+  c_word = 0u;
+  idx_word = 0u;
+
+  float3 mean = float3(0.0, 0.0, 0.0);
   [unroll]
   for (uint i = 0u; i < 16u; ++i) {
-    float3 c = saturate(cols[i]);
-    cmin = min(cmin, c);
-    cmax = max(cmax, c);
+    cols[i] = saturate(cols[i]);
+    mean += cols[i] * (1.0 / 16.0);
   }
 
-  float3 inset = (cmax - cmin) * (1.0 / 16.0);
-  cmin = saturate(cmin + inset);
-  cmax = saturate(cmax - inset);
+  float3 xx = float3(0.0, 0.0, 0.0);
+  float3 xy = float3(0.0, 0.0, 0.0);
+  [unroll]
+  for (uint c_i = 0u; c_i < 16u; ++c_i) {
+    float3 d = cols[c_i] - mean;
+    xx += d * d;
+    xy += d * d.yzx;
+  }
 
-  uint c0 = PackRgb565(cmax);
-  uint c1 = PackRgb565(cmin);
-  if (c0 < c1) {
-    uint tmp = c0;
-    c0 = c1;
-    c1 = tmp;
+  uint c0 = PackRgb565(mean);
+  uint c1 = c0;
+  if (xx.x + xx.y + xx.z >= 1e-7) {
+    float3 pca_dir = float3(0.60, 0.65, 0.50);
+    [unroll]
+    for (uint it = 0u; it < 5u; ++it) {
+      float3 nxt = float3(xx.x * pca_dir.x + xy.x * pca_dir.y + xy.z * pca_dir.z,
+                          xy.x * pca_dir.x + xx.y * pca_dir.y + xy.y * pca_dir.z,
+                          xy.z * pca_dir.x + xy.y * pca_dir.y + xx.z * pca_dir.z);
+      pca_dir = nxt / max(length(nxt), 1e-9) + float3(1e-6, 1e-6, 1e-6);
+    }
+    pca_dir = normalize(pca_dir);
+
+    float lo = 9.0;
+    float hi = -9.0;
+    [unroll]
+    for (uint p_i = 0u; p_i < 16u; ++p_i) {
+      float proj = dot(cols[p_i] - mean, pca_dir);
+      lo = min(lo, proj);
+      hi = max(hi, proj);
+    }
+
+    float pull = (hi - lo) * (1.0 / 16.0);
+    c0 = PackRgb565(mean + pca_dir * (hi - pull));
+    c1 = PackRgb565(mean + pca_dir * (lo + pull));
+    if (c0 < c1) {
+      uint tmp = c0;
+      c0 = c1;
+      c1 = tmp;
+    }
   }
 
   c_word = c0 | (c1 << 16u);
-  idx_word = 0u;
 
   if (c0 != c1) {
     float3 e0 = UnpackRgb565(c0);
@@ -766,7 +857,7 @@ void EncodeBC1ColorBlock(float3 cols[16], out uint c_word, out uint idx_word) {
 
     [unroll]
     for (uint j = 0u; j < 16u; ++j) {
-      float t = saturate(dot(saturate(cols[j]) - e1, dir) / denom);
+      float t = saturate(dot(cols[j] - e1, dir) / denom);
       uint k = min(uint(round(t * 3.0)), 3u);
       uint code = (k == 3u) ? 0u : ((k == 2u) ? 2u : ((k == 1u) ? 3u : 1u));
       idx_word |= (code << (j * 2u));
