@@ -239,10 +239,15 @@ REX_DETOUR(AcfaShadowMgrUpdate, void, (rex::u32 shadow_mgr, rex::u32 camera, rex
     target_ext = orig_extrusion;
   }
 
-  // When DXR 1.1 RT Shadows or Phase 2 VSM is active, push AC:FA's guest PS shadow fade distance
-  // (c74.y) & outer cascade split (splits[4]) out to rt_shadow_max_dist so distant buildings and
-  // terrain aren't faded out by AC:FA's vanilla 1.7km-4.5km CSM fade curve!
-  if (bridge && bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u) {
+  // ACFA-05: Only extend CSM fade/split out to rt_shadow_max_dist when Clipmap VSM (mode 1)
+  // OR hardware DXR 1.1 RT Shadows (mode 2 && dxr_supported) is actually active; non-DXR GPUs
+  // with mode 2 in INI must keep normal CSM cascade splits instead of stretching C3 to 12 km.
+  const auto is_host_shadow_active = [](const rex::gpu::AcfaFoundationBridge* b) noexcept -> bool {
+    if (!b) return false;
+    const rex::u32 mode = b->shadow_backend_mode.load(std::memory_order_relaxed);
+    return (mode == 1u) || (mode == 2u && b->dxr_supported.load(std::memory_order_relaxed) != 0u);
+  };
+  if (is_host_shadow_active(bridge)) {
     const float rt_max =
         std::clamp(bridge->rt_shadow_max_dist.load(std::memory_order_relaxed), 500.0f, 30000.0f);
     if (target[4] < rt_max) {
@@ -905,9 +910,12 @@ REX_DETOUR(AcfaMsbUnpackDrawInfo, void, (rex::u32 draw_info, rex::u32 msb_part))
   } else if (ms.enable_all_map_shadows.load(std::memory_order_relaxed) != 0u) {
     // Always promote at load time when enabled (or keep tracked so live A/B toggle in
     // sub_8229CD10 can flip promoted casters ON/OFF in real time without mission reload).
+    const auto host_shadow_active =
+        bridge && (bridge->shadow_backend_mode.load(std::memory_order_relaxed) == 1u ||
+                   (bridge->shadow_backend_mode.load(std::memory_order_relaxed) == 2u &&
+                    bridge->dxr_supported.load(std::memory_order_relaxed) != 0u));
     const bool want_promote_recv =
-        ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u ||
-        (bridge && bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u);
+        ms.promote_shadow_receiver.load(std::memory_order_relaxed) != 0u || host_shadow_active;
     flags |= 0x0040u;
     if (want_promote_recv) {
       flags |= 0x0020u;
@@ -1079,7 +1087,10 @@ bool ShouldSynthesizeGuestSmd4() noexcept {
   // allocations per mission, speeds up loading, and prevents DLBiHeap churn / teardown
   // crashes on giant Arms Fort missions (m410, m360).
   if (const rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
-    if (bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u &&
+    const rex::u32 sbm = bridge->shadow_backend_mode.load(std::memory_order_relaxed);
+    const bool host_shadow_active =
+        (sbm == 1u) || (sbm == 2u && bridge->dxr_supported.load(std::memory_order_relaxed) != 0u);
+    if (host_shadow_active &&
         bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u) {
       return false;
     }
@@ -1342,8 +1353,11 @@ REX_EXTERN(__imp__AcfaDrawShadowCascades);
 REX_HOOK_RAW(AcfaDrawShadowCascades) {
   if (t_in_guest_shadow_pass_depth > 0) {
     if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
+      const rex::u32 sbm = bridge->shadow_backend_mode.load(std::memory_order_relaxed);
+      const bool host_shadow_active =
+          (sbm == 1u) || (sbm == 2u && bridge->dxr_supported.load(std::memory_order_relaxed) != 0u);
       const bool mode_wants_bypass =
-          bridge->shadow_backend_mode.load(std::memory_order_relaxed) != 0u &&
+          host_shadow_active &&
           bridge->rt_shadow_bypass_guest_csm.load(std::memory_order_relaxed) != 0u &&
           bridge->rt_shadows_active_this_frame.load(std::memory_order_relaxed) != 0u;
       if (mode_wants_bypass) {

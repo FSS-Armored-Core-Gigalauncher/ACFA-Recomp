@@ -4,6 +4,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <rex/gpu/xenos/d3d12/offline_precompiler.h>
 
@@ -17,6 +18,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
 // Request discrete high-performance GPU on NVIDIA Optimus / AMD PowerXpress hybrid laptops
 // so precompiled d3d12_pso_cache.plib matches acfa.exe and launcher gpu_probe.cpp.
 extern "C" {
@@ -65,27 +68,57 @@ std::filesystem::path PathFromUtf8(std::string_view utf8) {
       std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
 }
 
-bool ParseFlagValue(int argc, char** argv, int& i, std::string_view flag_name,
+bool ParseFlagValue(const std::vector<std::string>& args, size_t& i, std::string_view flag_name,
                     std::string& value_out) {
-  const std::string_view arg(argv[i]);
+  const std::string_view arg(args[i]);
   const std::string prefix = std::string(flag_name) + "=";
   if (arg.starts_with(prefix)) {
     value_out = StripSurroundingQuotes(arg.substr(prefix.size()));
     return true;
   }
-  if (arg == flag_name && i + 1 < argc) {
-    value_out = StripSurroundingQuotes(argv[++i]);
+  if (arg == flag_name && i + 1 < args.size()) {
+    value_out = StripSurroundingQuotes(args[++i]);
     return true;
   }
   return false;
 }
 
+std::vector<std::string> CollectUtf8Args(int argc, char** argv) {
+  std::vector<std::string> out;
+#if defined(_WIN32)
+  int wargc = 0;
+  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+  if (wargv && wargc > 0) {
+    out.reserve(static_cast<size_t>(wargc));
+    for (int i = 0; i < wargc; ++i) {
+      const int need = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+      if (need > 1) {
+        std::string s(static_cast<size_t>(need - 1), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), need, nullptr, nullptr);
+        out.push_back(std::move(s));
+      } else {
+        out.emplace_back();
+      }
+    }
+    LocalFree(wargv);
+    return out;
+  }
+#endif
+  out.reserve(static_cast<size_t>(argc > 0 ? argc : 0));
+  for (int i = 0; i < argc; ++i) {
+    out.emplace_back(argv[i] ? argv[i] : "");
+  }
+  return out;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  const std::vector<std::string> args = CollectUtf8Args(argc, argv);
+
   // Fast path: --version (<10ms, zero D3D12 initialization).
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
+  for (size_t i = 1; i < args.size(); ++i) {
+    const std::string_view arg(args[i]);
     if (arg == "--version") {
       const uint32_t ver = rex::gpu::d3d12::GetCombinedPipelineStorageVersion();
       EmitLine(std::format("PIPELINE_VERSION 0x{:08x}", ver));
@@ -100,8 +133,8 @@ int main(int argc, char** argv) {
   std::string catalog_str;
   std::string max_pbr_str;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg(argv[i]);
+  for (size_t i = 1; i < args.size(); ++i) {
+    const std::string_view arg(args[i]);
     if (arg == "--force") {
       opts.force = true;
     } else if (arg == "--bake-pbr") {
@@ -109,15 +142,15 @@ int main(int argc, char** argv) {
     } else if (arg == "--bake-pbr-only") {
       opts.bake_pbr = true;
       opts.bake_pbr_only = true;
-    } else if (ParseFlagValue(argc, argv, i, "--max-pbr-textures", max_pbr_str)) {
+    } else if (ParseFlagValue(args, i, "--max-pbr-textures", max_pbr_str)) {
       opts.max_pbr_textures = static_cast<uint32_t>(std::strtoul(max_pbr_str.c_str(), nullptr, 10));
-    } else if (ParseFlagValue(argc, argv, i, "--config_file", config_str)) {
+    } else if (ParseFlagValue(args, i, "--config_file", config_str)) {
       opts.config_file = PathFromUtf8(config_str);
-    } else if (ParseFlagValue(argc, argv, i, "--game_data_root", game_data_str)) {
+    } else if (ParseFlagValue(args, i, "--game_data_root", game_data_str)) {
       opts.game_data_root = PathFromUtf8(game_data_str);
-    } else if (ParseFlagValue(argc, argv, i, "--user_root", user_root_str)) {
+    } else if (ParseFlagValue(args, i, "--user_root", user_root_str)) {
       opts.user_root = PathFromUtf8(user_root_str);
-    } else if (ParseFlagValue(argc, argv, i, "--catalog", catalog_str)) {
+    } else if (ParseFlagValue(args, i, "--catalog", catalog_str)) {
       opts.catalog_path = PathFromUtf8(catalog_str);
     }
   }
