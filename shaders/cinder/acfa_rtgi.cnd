@@ -748,12 +748,12 @@ pass RtgiFinalizeArgs : compute(1, 1, 1) {
 
 // ============================================================================
 // Pass 4: DXR 1.1 ExecuteIndirect Screen-Probe L1-SH Trace (CS 6.5, DXC -O3 -WX)
-//   Portable [32, 1, 1] LDS-reduced kernel:
-//     ray_mode == 0: 16 rays/probe (2 probes per 32-thread group)
-//     ray_mode == 1: 32 rays/probe (1 probe per 32-thread group)
-//     ray_mode == 2: 1024-ray reference mode (1 probe per group, 32-iter loop)
+//   GPU-10: Portable [64, 1, 1] LDS-reduced kernel (full AMD Wave64 / 2x Wave32 occupancy):
+//     ray_mode == 0: 16 rays/probe (4 probes per 64-thread group)
+//     ray_mode == 1: 32 rays/probe (2 probes per 64-thread group)
+//     ray_mode == 2: 1024-ray reference mode (1 probe per 64-thread group, 16-iter loop)
 // ============================================================================
-pass RtgiTrace : compute(32, 1, 1) {
+pass RtgiTrace : compute(64, 1, 1) {
     target("dx12_sm65");
     cbuf(AcfaRtgiTraceConstants);
     reads(g_Tlas, g_RtgiActiveList, g_RtgiProbeGeom[curr], g_RtgiIndirectArgs,
@@ -765,10 +765,10 @@ pass RtgiTrace : compute(32, 1, 1) {
     bytecode_file("../d3d12_6_5/acfa_rtgi_trace_cs.h");
 
     preamble_hlsl {
-groupshared float4 gs_shR[32];
-groupshared float4 gs_shG[32];
-groupshared float4 gs_shB[32];
-groupshared float4 gs_meta[32]; // x=skyVis, y=hitDistSum, z=hitCount, w=ghostCount
+groupshared float4 gs_shR[64];
+groupshared float4 gs_shG[64];
+groupshared float4 gs_shB[64];
+groupshared float4 gs_meta[64]; // x=skyVis, y=hitDistSum, z=hitCount, w=ghostCount
 
 float3 CompressFireflyRgb(float3 c, float knee) {
   float3 p = GiSanitizeRgb(c, 32.0);
@@ -870,6 +870,12 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
   float accumT = 0.0;
   bool committedHit = false;
   float3 hitW = origin;
+  // ACFA-13: Cache Ghost-TLAS clip projection, UV, and LinearZ lookup so Tier 1 reuses them
+  // with zero redundant mul(trace_vp, hitW) or g_LinearZ.Load on committed hits.
+  float4 cachedClip = float4(0.0, 0.0, 0.0, 0.0);
+  float2 cachedUv = float2(-1.0, -1.0);
+  float cachedSceneZ = 65000.0;
+  bool hasCachedSceneZ = false;
 
   // Up to 2 steps so a screen-verified Ghost-TLAS hit can continue past the stale mesh to a real wall.
   [unroll]
@@ -896,13 +902,16 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
     // Ghost-TLAS check: if hit projects strictly inside screen frustum where 5-tap LinearZ is pure sky,
     // continue the ray past the stale culled mesh rather than falsely stamping sky over a real wall behind it!
     bool isGhost = false;
-    float4 gClip = mul(trace_vp, float4(hitW, 1.0));
-    if (gClip.w > depth_near) {
-      float2 gNdc = gClip.xy / gClip.w;
-      float2 gUv = float2(gNdc.x * 0.5 + 0.5, 0.5 - gNdc.y * 0.5);
-      if (gUv.x > 0.02 && gUv.x < 0.98 && gUv.y > 0.02 && gUv.y < 0.98) {
-        int2 dpx = RtgiClampPx(int2(gUv * float2(depth_size)), depth_size);
+    hasCachedSceneZ = false;
+    cachedClip = mul(trace_vp, float4(hitW, 1.0));
+    if (cachedClip.w > depth_near) {
+      float2 gNdc = cachedClip.xy / cachedClip.w;
+      cachedUv = float2(gNdc.x * 0.5 + 0.5, 0.5 - gNdc.y * 0.5);
+      if (cachedUv.x > 0.02 && cachedUv.x < 0.98 && cachedUv.y > 0.02 && cachedUv.y < 0.98) {
+        int2 dpx = RtgiClampPx(int2(cachedUv * float2(depth_size)), depth_size);
         float cz = g_LinearZ.Load(int3(dpx, 0));
+        cachedSceneZ = cz;
+        hasCachedSceneZ = true;
         if (cz >= 64000.0) {
           float zL = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(-2, 0), depth_size), 0));
           float zR = g_LinearZ.Load(int3(RtgiClampPx(dpx + int2(2, 0), depth_size), 0));
@@ -948,19 +957,18 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
     return;
   }
 
-  // Tier 1: Tight-gated Same-Frame On-Screen Direct HDR Radiance
+  // Tier 1: Tight-gated Same-Frame On-Screen Direct HDR Radiance (reusing Ghost-TLAS projection)
   float3 tier1Rgb = float3(0.0, 0.0, 0.0);
   float tier1W = 0.0;
-  float4 hClip = mul(trace_vp, float4(hitW, 1.0));
-  if (hClip.w > depth_near && color_size.x > 0u && color_size.y > 0u) {
-    float2 hNdc = hClip.xy / hClip.w;
-    float2 hitUv = float2(hNdc.x * 0.5 + 0.5, 0.5 - hNdc.y * 0.5);
+  if (cachedClip.w > depth_near && color_size.x > 0u && color_size.y > 0u) {
+    float2 hitUv = cachedUv;
     if (hitUv.x > 0.004 && hitUv.x < 0.996 && hitUv.y > 0.004 && hitUv.y < 0.996) {
-      int2 hDepthPx = RtgiClampPx(int2(hitUv * float2(depth_size)), depth_size);
-      float sceneZ = g_LinearZ.Load(int3(hDepthPx, 0));
+      float sceneZ = hasCachedSceneZ
+                         ? cachedSceneZ
+                         : g_LinearZ.Load(int3(RtgiClampPx(int2(hitUv * float2(depth_size)), depth_size), 0));
       // Tight bounded tolerance (2.5% capped at 4.0m) stops sunlight leaking through hangar walls!
-      float zTol = clamp(hClip.w * 0.025, 0.30, 4.0);
-      float zDiff = abs(sceneZ - hClip.w);
+      float zTol = clamp(cachedClip.w * 0.025, 0.30, 4.0);
+      float zDiff = abs(sceneZ - cachedClip.w);
       if (sceneZ < 64000.0 && zDiff < zTol) {
         bool sideOk = true;
         if (hasGbufN && gbufDim.x > 0u && gbufDim.y > 0u) {
@@ -1025,11 +1033,13 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
   uint lane = group_thread_id.x;
 
   bool is16Ray = (ray_mode == 0u);
-  uint halfId = is16Ray ? (lane >> 4u) : 0u;
-  uint rayInProbe = is16Ray ? (lane & 15u) : lane;
-  uint activeSlot = is16Ray ? (groupLinear * 2u + halfId) : groupLinear;
-  uint nRays = is16Ray ? 16u : ((ray_mode == 2u) ? 1024u : 32u);
-  uint iters = (ray_mode == 2u) ? 32u : 1u;
+  bool is32Ray = (ray_mode == 1u);
+  uint subProbe = is16Ray ? (lane >> 4u) : (is32Ray ? (lane >> 5u) : 0u);
+  uint rayInProbe = is16Ray ? (lane & 15u) : (is32Ray ? (lane & 31u) : lane);
+  uint activeSlot = is16Ray ? (groupLinear * 4u + subProbe)
+                            : (is32Ray ? (groupLinear * 2u + subProbe) : groupLinear);
+  uint nRays = is16Ray ? 16u : (is32Ray ? 32u : 1024u);
+  uint iters = (ray_mode == 2u) ? 16u : 1u;
 
   bool hasGbufN = (flags & kRtgiFlagHasGbufNormal) != 0u;
   bool hasGiHash = (flags & kRtgiFlagHasGiHash) != 0u;
@@ -1074,7 +1084,7 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
 
     [loop]
     for (uint it = 0u; it < iters; ++it) {
-      uint rIdx = it * 32u + rayInProbe;
+      uint rIdx = it * 64u + rayInProbe;
       float3 rayDir = UniformHemisphereStratified(nGeo, T, B, probeIdx, frame_index, rIdx, nRays);
       uint jh = RtgiPcg(probeIdx ^ (rIdx * 747796405u) ^ (frame_index * 2654435761u));
       float3 rayJit = float3(float(jh & 1023u), float((jh >> 10u) & 1023u), float((jh >> 20u) & 1023u)) * (1.0 / 1024.0);
@@ -1107,17 +1117,28 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
   GroupMemoryBarrierWithGroupSync();
 
   // Portable LDS tree reduction (zero wave-lane assumptions, 100% deterministic across all vendors).
-  if (!is16Ray) {
-    if (lane < 16u) {
-      gs_shR[lane] += gs_shR[lane + 16u];
-      gs_shG[lane] += gs_shG[lane + 16u];
-      gs_shB[lane] += gs_shB[lane + 16u];
-      gs_meta[lane] += gs_meta[lane + 16u];
+  uint localLane = rayInProbe;
+  uint baseLane = is16Ray ? (subProbe * 16u) : (is32Ray ? (subProbe * 32u) : 0u);
+
+  if (ray_mode == 2u) {
+    if (localLane < 32u) {
+      gs_shR[localLane] += gs_shR[localLane + 32u];
+      gs_shG[localLane] += gs_shG[localLane + 32u];
+      gs_shB[localLane] += gs_shB[localLane + 32u];
+      gs_meta[localLane] += gs_meta[localLane + 32u];
     }
     GroupMemoryBarrierWithGroupSync();
   }
-  uint localLane = is16Ray ? (lane & 15u) : lane;
-  uint baseLane = is16Ray ? (halfId * 16u) : 0u;
+  if (!is16Ray) {
+    if (localLane < 16u) {
+      uint i = baseLane + localLane;
+      gs_shR[i] += gs_shR[i + 16u];
+      gs_shG[i] += gs_shG[i + 16u];
+      gs_shB[i] += gs_shB[i + 16u];
+      gs_meta[i] += gs_meta[i + 16u];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
 
   if (localLane < 8u) {
     uint i = baseLane + localLane;
