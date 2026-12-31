@@ -156,6 +156,10 @@ cbuffer AcfaRtrTraceConstants layout(cbuffer16) {
     rtr_pad1           : u32;
 }
 
+cbuffer AcfaMatReflTable layout(cbuffer16) {
+    g_MatRefl : f32x4[333];
+}
+
 resources {
     import g_Tlas        : TLAS<R32U>                    state(SRV, restore: SRV);
     import g_Depth       : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
@@ -179,6 +183,12 @@ resources {
     import g_GiHashSrv   : RawBuffer<R32U>               state(SRV, restore: SRV);
     import g_SceneColor  : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_SkyOct      : Tex2D<RGBA16F>                state(SRV, restore: SRV);
+    import g_RtMeshTable : RawBuffer<R32U>               state(SRV, restore: SRV);
+    import g_RtSurfVerts : RawBuffer<R32U>               state(SRV, restore: SRV);
+    import g_RtSurfIndices : RawBuffer<R32U>             state(SRV, restore: SRV);
+    import g_RtSurfTriMat : RawBuffer<R32U>              state(SRV, restore: SRV);
+    import g_RtAlbedoArray : Tex2DArray<RGBA16F>         state(SRV, restore: SRV);
+    import g_RtFplusLights : Tex2D<RGBA32F>              state(SRV, restore: SRV);
     import g_RtrRawOut   : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
     import g_RtrHitOut   : Tex2D<RG16F>                  state(UAV, restore: SRV, allow_uav);
 
@@ -2489,9 +2499,11 @@ float3 OctDecodeRtao(float2 e) {
 pass RtrTrace : compute(8, 8, 1) {
     target("dx12_sm65");
     cbuf(AcfaRtrTraceConstants);
-    reads(g_Tlas, g_LinearZ, g_GbufNormal, g_GbufMat, g_ReflHdrPyr, g_EnvOct, g_DynVel, g_GiHashSrv, g_SkyOct);
+    cbuf(AcfaMatReflTable @b1);
+    reads(g_Tlas, g_LinearZ, g_GbufNormal, g_GbufMat, g_ReflHdrPyr, g_EnvOct, g_DynVel, g_GiHashSrv, g_SkyOct,
+          g_RtMeshTable, g_RtSurfVerts, g_RtSurfIndices, g_RtSurfTriMat, g_RtAlbedoArray, g_RtFplusLights);
     writes(g_RtrRawOut, g_RtrHitOut);
-    samplers(sLinearClamp);
+    samplers(sLinearClamp @s0, sLinearWrap @s1);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
     ipc_slot("acfa_rtr_trace_cs");
     bytecode_sym("acfa_rtr_trace_cs");
@@ -2513,19 +2525,6 @@ static const uint kRtrFlagHasSkyOct        = (1u << 10);
 static const uint kRtrFlagHasMatTable      = (1u << 11);
 static const uint kRtrFlagGlobalRtr        = (1u << 12);
 static const uint kRtrFlagPreserveExisting = (1u << 13);
-
-cbuffer AcfaMatReflTable : register(b1) {
-  float4 g_MatRefl[333];
-};
-
-// Phase B True 3D Off-Screen Hit Surface Pool + 512-Slice Albedo Array + Live Forward+ Point Lights
-ByteAddressBuffer      g_RtMeshTable   : register(t9);
-ByteAddressBuffer      g_RtSurfVerts   : register(t10);
-ByteAddressBuffer      g_RtSurfIndices : register(t11);
-ByteAddressBuffer      g_RtSurfTriMat  : register(t12);
-Texture2DArray<float4> g_RtAlbedoArray : register(t13);
-Texture2D<float4>      g_RtFplusLights : register(t14);
-SamplerState           sLinearWrap     : register(s1);
 
 static const float kRtrTwoPi = 6.28318530718;
 

@@ -126,6 +126,10 @@ cbuffer AcfaMeshSkinConstants layout(cbuffer16) {
     to_world            : f32x4x4;
 }
 
+cbuffer CurBones layout(cbuffer16) {
+    g_CurBones : f32x4[168];
+}
+
 resources {
     // ShadowMask inputs/outputs
     import g_Depth       : Tex2D<R32F, Depth<StandardZ>> state(SRV, restore: SRV);
@@ -1476,6 +1480,7 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
 // ============================================================================
 pass MeshSkin : compute(64, 1, 1) {
     cbuf(AcfaMeshSkinConstants);
+    cbuf(CurBones @b1);
     reads(g_SharedMem);
     writes(g_OutWorldVerts);
     dispatch(ceil_div(out_tri_count, 64), 1, 1);
@@ -1484,10 +1489,6 @@ pass MeshSkin : compute(64, 1, 1) {
     bytecode_file("acfa_mesh_skin_cs.h");
 
     preamble_hlsl {
-cbuffer CurBones : register(b1) {
-  float4 g_CurBones[168];
-};
-
 uint SwapEndianU32(uint v, uint endian) {
   uint r = v;
   if (endian == 1u || endian == 2u) {
