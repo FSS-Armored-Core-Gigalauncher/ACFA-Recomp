@@ -290,7 +290,8 @@ float2 WaterBayerVogelDisk(uint2 px) {
   float u0 = float(h & 0xFFFFu) * (1.0 / 65536.0);
   float u1 = float((h >> 16u) & 0xFFFFu) * (1.0 / 65536.0);
   float r = sqrt((float(b4) + u0) * (1.0 / 16.0));
-  float a = (float(b4) + u1) * 2.39996323;
+  // 16-stratum angular slice width is 2*pi/16 = 0.3927 rad (NOT golden angle 2.4 rad!).
+  float a = float(b4) * 2.39996323 + (u1 - 0.5) * 0.3926991;
   float s, c;
   sincos(a, s, c);
   return float2(r * c, r * s);
@@ -549,11 +550,11 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
     return;
   }
 
-  // Stage 2: Penumbra-adaptive uniform-tile fast skip for distant opaque pixels (linZ >= 60m) and
-  // uniform open ocean water (linZ >= 40m). Within close range or on ANY penumbra, shadow edge,
-  // depth discontinuity, shoreline (probeZ < 0), or 8x8 tile border, trace full-resolution.
-  const float fastSkipMinZ = isWaterOverlay ? 40.0 : 60.0;
-  if (linZ >= fastSkipMinZ) {
+  // Stage 2: Penumbra-adaptive uniform-tile fast skip for distant opaque pixels (linZ >= 60m).
+  // Never run 4-frame rotating 2x2 probe skip on water overlay: water uses a static 4x4 Bayer-Vogel
+  // pattern with no temporal denoiser, so rotating which 4 Bayer strata serve as probes caused
+  // 2x2 blocks inside wide penumbras to strobe between skipped (0/1) and traced every 4 frames!
+  if (!isWaterOverlay && linZ >= 60.0) {
     int cx0 = int(cellX);
     int cy0 = int(cellY);
     int dx = int(group_thread_id.x) - int(cellX * 2u + probeX);
