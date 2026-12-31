@@ -8,6 +8,8 @@ project(acfa LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+set(REXGLUE_ENABLE_ACFA ON CACHE BOOL "Enable AC:FA forward integration" FORCE)
+set(REXGLUE_ENABLE_ACVD OFF CACHE BOOL "Disable AC:VD Light Pre-Pass integration" FORCE)
 if (REXSDK_DIR)
   add_subdirectory("${REXSDK_DIR}" rexglue-sdk)
 else ()
@@ -140,10 +142,14 @@ if (WIN32 AND TARGET rexgpu-xenos-d3d12)
   set_target_properties(acfa_shader_compiler PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:acfa>"
   )
+  set(_acfa_sdk_inc "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk")
+  if (REXSDK_DIR)
+    set(_acfa_sdk_inc "${REXSDK_DIR}")
+  endif ()
   target_include_directories(acfa_shader_compiler PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/rexglue-sdk/thirdparty/stb"
+    "${_acfa_sdk_inc}/include"
+    "${_acfa_sdk_inc}/thirdparty/stb"
   )
   target_link_libraries(acfa_shader_compiler PRIVATE
     rex::gpu-xenos-d3d12
