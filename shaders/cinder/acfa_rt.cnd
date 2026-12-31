@@ -277,6 +277,25 @@ float2 StratifiedSunDisk(uint2 px, uint frameIdx, uint sampleIdx, uint nSamples)
   return float2(r * c, r * s);
 }
 
+float2 WaterBayerVogelDisk(uint2 px) {
+  // Temporally static 4x4 Bayer (4px period -> 99.98% attenuated by 9x9 sigma=2.6 LDS Gaussian)
+  // + isotropic 1/16-scale PCG sub-stratum jitter (kills all 16-step Mach bands AND has zero
+  // diagonal IGN waves, with residual variance below 8-bit R8_UNORM quantization!).
+  uint x = px.x & 3u;
+  uint y = px.y & 3u;
+  uint xy = x ^ y;
+  uint b4 = ((xy & 1u) << 3u) | ((y & 1u) << 2u) |
+            (((xy >> 1u) & 1u) << 1u) | ((y >> 1u) & 1u);
+  uint h = PcgHash2D(px);
+  float u0 = float(h & 0xFFFFu) * (1.0 / 65536.0);
+  float u1 = float((h >> 16u) & 0xFFFFu) * (1.0 / 65536.0);
+  float r = sqrt((float(b4) + u0) * (1.0 / 16.0));
+  float a = (float(b4) + u1) * 2.39996323;
+  float s, c;
+  sincos(a, s, c);
+  return float2(r * c, r * s);
+}
+
 void BuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
   float3 up = (abs(n.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
   t = normalize(cross(up, n));
@@ -290,7 +309,8 @@ groupshared float gs_probeZ[4][4];
 groupshared float gs_probeHit[4][4];
 
 float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
-                          float3 sunT, float3 sunB, float coneTan, uint nSamples) {
+                          float3 sunT, float3 sunB, float coneTan, uint nSamples,
+                          bool isWaterOverlay) {
   float rayTMin = max(0.02, 0.0005 * linZ);
   if (!all(isfinite(rayOrigin)) || !all(isfinite(sunDir)) || !(rayTMin < max_ray_dist)) {
     return float2(0.0, 0.0);
@@ -301,7 +321,8 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
   [unroll]
   for (uint s = 0u; s < 2u; ++s) {
     if (s >= nSamples) break;
-    float2 disk = StratifiedSunDisk(px, frame_index, s, nSamples) * coneTan;
+    float2 disk = (isWaterOverlay ? WaterBayerVogelDisk(px)
+                                  : StratifiedSunDisk(px, frame_index, s, nSamples)) * coneTan;
     float3 rayDirRaw = sunDir + sunT * disk.x + sunB * disk.y;
     float rLen2 = dot(rayDirRaw, rayDirRaw);
     if (!isfinite(rLen2) || rLen2 <= 1e-6) continue;
@@ -497,7 +518,7 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
 
   if (isProbe) {
     if (needsTrace) {
-      float2 res = TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples);
+      float2 res = TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples, isWaterOverlay);
       g_RawShadowHit[dispatch_id.xy] = res;
       gs_probeOcc[cellY][cellX] = res.x;
       gs_probeZ[cellY][cellX] = linZ;
@@ -575,7 +596,7 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
   }
 
   g_RawShadowHit[dispatch_id.xy] =
-      TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples);
+      TraceRtShadowPixel(dispatch_id.xy, linZ, rayOrigin, sunDir, sunT, sunB, coneTan, nSamples, isWaterOverlay);
     }
 }
 
@@ -626,6 +647,7 @@ groupshared float gs_rawD[16][16];
 groupshared float gs_linZ[16][16];
 groupshared float gs_occ[16][16];
 groupshared float gs_hit[12][12];
+groupshared float gs_wHit[16][8];
 
 float LinearizeDepth(float rawD, bool isRev) {
   float span = max(depth_far - depth_near, 1e-4);
@@ -640,8 +662,10 @@ float LinearizeDepth(float rawD, bool isRev) {
   const bool isIncremental = (flags & kFlagIncrementalFlush) != 0u;
   const float2 invOut = 1.0 / max(float2(1.0, 1.0), float2(output_size));
 
-  // Pass 3 (Single-Pass Water Shadow Filter): replaces Pass 0 + barrier + Pass 1 on water overlay.
-  // Non-water 8x8 tiles (~70% of screen) skip 100% of halo loads & filter math!
+  // Pass 3 (Single-Pass Contact-Hardening Separable 9x9 LDS Water Shadow Filter):
+  // Non-water 8x8 tiles (~70% of screen) skip 100% of halo loads & filter math; uniform lit/umbra
+  // water tiles skip the H+V passes; penumbra tiles run a water-masked separable 9x9 Gaussian
+  // blended by dilated blocker distance (crisp near ship/mech contacts, silky wide cliff penumbras).
   if (pass_mode == 3u) {
     if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
       gs_tileActive = 0u;
@@ -662,48 +686,128 @@ float LinearizeDepth(float rawD, bool isRev) {
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (gs_tileActive != 0u) {
-      int2 tileBase3 = int2(group_id.xy * 8u) - int2(1, 1);
+    if ((gs_tileActive & 1u) != 0u) {
+      int2 tileBase3 = int2(group_id.xy * 8u) - int2(4, 4);
       uint flat3 = group_thread_id.y * 8u + group_thread_id.x;
       [unroll]
-      for (uint wk = 0u; wk < 2u; ++wk) {
+      for (uint wk = 0u; wk < 4u; ++wk) {
         uint idx = flat3 + wk * 64u;
-        if (idx < 100u) {
-          uint ly = idx / 10u;
-          uint lx = idx - ly * 10u;
-          int2 sp = ClampPx(tileBase3 + int2((int)lx, (int)ly), output_size);
-          float sd = LoadCurDepth(sp);
-          float od = g_DepthHist_prev.Load(int3(sp, 0));
-          bool sw = (abs(sd - od) > 1e-6);
-          gs_occ[ly][lx] = sw ? saturate(g_RawShadowHit.Load(int3(sp, 0)).x) : -1.0;
+        uint ly = idx >> 4u;
+        uint lx = idx & 15u;
+        int2 sp = ClampPx(tileBase3 + int2((int)lx, (int)ly), output_size);
+        float sd = LoadCurDepth(sp);
+        float od = g_DepthHist_prev.Load(int3(sp, 0));
+        bool sw = (abs(sd - od) > 1e-6);
+        if (sw) {
+          float2 rawSH = g_RawShadowHit.Load(int3(sp, 0));
+          float occV = saturate(rawSH.x);
+          gs_occ[ly][lx] = occV;
+          gs_linZ[ly][lx] = max(rawSH.y, 0.0);
+          if (occV > 0.001) {
+            InterlockedOr(gs_tileActive, 2u);
+          }
+          if (occV < 0.999) {
+            InterlockedOr(gs_tileActive, 4u);
+          }
+        } else {
+          gs_occ[ly][lx] = -1.0;
+          gs_linZ[ly][lx] = 0.0;
         }
       }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (isWater3) {
-      bool isSky3 = isRev ? (rawD3 <= 1e-6) : (rawD3 >= 1.0 - 1e-6);
-      if (isSky3) {
-        g_ShadowMask[dispatch_id.xy] = 0.0;
+    if ((gs_tileActive & 1u) != 0u) {
+      if ((gs_tileActive & 6u) != 6u) {
+        // Uniform lit or uniform umbra water tile — skip separable H+V completely.
+        if (isWater3) {
+          bool isSky3 = isRev ? (rawD3 <= 1e-6) : (rawD3 >= 1.0 - 1e-6);
+          g_ShadowMask[dispatch_id.xy] = (isSky3 || (gs_tileActive & 2u) == 0u) ? 0.0 : 1.0;
+        }
       } else {
-        int cx3 = (int)group_thread_id.x + 1;
-        int cy3 = (int)group_thread_id.y + 1;
-        static const float kW3[3] = {0.25, 0.50, 0.25};
-        float wSum3 = 0.0;
-        float occSum3 = 0.0;
+        static const float kWide9[9] = {0.0366, 0.0771, 0.1285, 0.1695, 0.1766, 0.1695, 0.1285, 0.0771, 0.0366};
+        static const float kTight5[5] = {0.0880, 0.2420, 0.3400, 0.2420, 0.0880};
+
+        // Horizontal pass: 16 rows x 8 cols (2 iterations/thread).
+        int hx = (int)group_thread_id.x;
+        int hcx = hx + 4;
         [unroll]
-        for (int oy = -1; oy <= 1; ++oy) {
-          [unroll]
-          for (int ox = -1; ox <= 1; ++ox) {
-            float sOcc = gs_occ[cy3 + oy][cx3 + ox];
-            if (sOcc >= 0.0) {
-              float wt = kW3[ox + 1] * kW3[oy + 1];
-              occSum3 += sOcc * wt;
-              wSum3 += wt;
+        for (uint hk = 0u; hk < 2u; ++hk) {
+          int hy = (int)group_thread_id.y + (int)(hk * 8u);
+          if (gs_occ[hy][hcx] < 0.0) {
+            gs_rawD[hy][hx] = -1.0;
+            gs_rawD[hy][hx + 8] = -1.0;
+            gs_wHit[hy][hx] = 0.0;
+          } else {
+            float wSumW = 0.0;
+            float occSumW = 0.0;
+            float hMaxHit = 0.0;
+            [unroll]
+            for (int ox = -4; ox <= 4; ++ox) {
+              float sOcc = gs_occ[hy][hcx + ox];
+              if (sOcc >= 0.0) {
+                float wt = kWide9[ox + 4];
+                occSumW += sOcc * wt;
+                wSumW += wt;
+                hMaxHit = max(hMaxHit, gs_linZ[hy][hcx + ox]);
+              }
             }
+            float wSumT = 0.0;
+            float occSumT = 0.0;
+            [unroll]
+            for (int ox2 = -2; ox2 <= 2; ++ox2) {
+              float sOcc2 = gs_occ[hy][hcx + ox2];
+              if (sOcc2 >= 0.0) {
+                float wt2 = kTight5[ox2 + 2];
+                occSumT += sOcc2 * wt2;
+                wSumT += wt2;
+              }
+            }
+            gs_rawD[hy][hx] = occSumW / max(wSumW, 1e-5);
+            gs_rawD[hy][hx + 8] = occSumT / max(wSumT, 1e-5);
+            gs_wHit[hy][hx] = hMaxHit;
           }
         }
-        g_ShadowMask[dispatch_id.xy] = saturate(occSum3 / max(wSum3, 1e-5));
+        GroupMemoryBarrierWithGroupSync();
+
+        // Vertical pass: 8x8 tile.
+        if (isWater3) {
+          bool isSky3 = isRev ? (rawD3 <= 1e-6) : (rawD3 >= 1.0 - 1e-6);
+          if (isSky3) {
+            g_ShadowMask[dispatch_id.xy] = 0.0;
+          } else {
+            int vx = (int)group_thread_id.x;
+            int vy = (int)group_thread_id.y + 4;
+            float wSumVW = 0.0;
+            float occSumVW = 0.0;
+            float vMaxHit = 0.0;
+            [unroll]
+            for (int oy = -4; oy <= 4; ++oy) {
+              float sW = gs_rawD[vy + oy][vx];
+              if (sW >= 0.0) {
+                float wt = kWide9[oy + 4];
+                occSumVW += sW * wt;
+                wSumVW += wt;
+                vMaxHit = max(vMaxHit, gs_wHit[vy + oy][vx]);
+              }
+            }
+            float wSumVT = 0.0;
+            float occSumVT = 0.0;
+            [unroll]
+            for (int oy2 = -2; oy2 <= 2; ++oy2) {
+              float sT = gs_rawD[vy + oy2][vx + 8];
+              if (sT >= 0.0) {
+                float wt2 = kTight5[oy2 + 2];
+                occSumVT += sT * wt2;
+                wSumVT += wt2;
+              }
+            }
+            float resWide = occSumVW / max(wSumVW, 1e-5);
+            float resTight = occSumVT / max(wSumVT, 1e-5);
+            float penBlend = smoothstep(2.0, 14.0, vMaxHit);
+            g_ShadowMask[dispatch_id.xy] = saturate(lerp(resTight, resWide, penBlend));
+          }
+        }
       }
     }
   } else if (pass_mode == 1u) {
