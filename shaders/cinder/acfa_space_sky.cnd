@@ -1,0 +1,1253 @@
+// ============================================================================
+// Armored Core: For Answer (AC:FA) — Real-Space Observatory Skybox Cartridge
+// Mathematically exact ICRS J2000 <-> Galactic celestial renderer combining:
+//   Layer 1: ESO eso0932a 360 deg Optical Milky Way Panorama (CC BY 4.0) -> 1024^2x6x7 HDR Cube
+//   Layer 2: WCS-Registered Official NASA/STScI Hubble, JWST & ESO Deep-Sky Photos (512^2x8x7)
+//   Layer 3: Yale Bright Star Catalog (BSC5, Public Domain) 3D Parallax + Optical Bokeh + Planckian
+//   Glass Portal Composite: Direct SSR / DXR RT Reflection (g_ReflFinal) + Physical Fresnel (g_GbufNormal)
+//
+// Passes (SM 5.1 Compute, Cinder-owned D3D12 Root Signatures & Dispatch):
+//   0. SpaceSkyEquirectToCube    (cs_5_1) — 1-time 2x2 supersampled Galactic cubemap mip0 bake
+//   1. SpaceSkyCubeMipDownsample (cs_5_1) — 1-time 2x2 box mip chain (1024 -> 16) for smooth bokeh blur
+//   2. SpaceSkyStarClear         (cs_5_1) — Clear 32x32 screen-tile star counters
+//   3. SpaceSkyStarBin           (cs_5_1) — 3D parallax + scintillation + ICRS->World->Screen tile bin
+//   4. SpaceSkyRender            (cs_5_1) — Full-res Linear HDR sky + glass reflection composite
+//   5. SpaceSkyRenderInPlace     (cs_5_1) — Full-res Linear HDR sky + glass reflection (typed-UAV inplace)
+//
+// Verified against profile("acfa"): Standard-Z/Reversed-Z, Left-Handed (+Y up, +Z fwd), SM 5.1
+// ============================================================================
+
+effect AcfaSpaceSky
+    targets(dx12_sm51)
+    profile("acfa")
+
+shared_hlsl {
+static const float kSkyPi       = 3.14159265359;
+static const float kSkyTwoPi    = 6.28318530718;
+static const float kSkyInvPi    = 0.31830988618;
+static const float kSkyInvTwoPi = 0.15915494309;
+static const float kSkyLinearZ  = 64000.0;
+
+static const uint kMaxStarsPerTile  = 32u;
+static const uint kStarTileShift    = 5u;   // 32x32 px tiles
+static const uint kStarStrideBytes  = 32u;  // 2 x float4
+
+static const uint kSpaceFlagSwapRb          = (1u << 0);
+static const uint kSpaceFlagHasMwCube       = (1u << 1);
+static const uint kSpaceFlagHasDsoAtlas     = (1u << 2);
+static const uint kSpaceFlagHasStars        = (1u << 3);
+static const uint kSpaceFlagIsUnorm         = (1u << 4);
+static const uint kSpaceFlagDiffraction     = (1u << 5);
+static const uint kSpaceFlagCoordGrid       = (1u << 6);
+static const uint kSpaceFlagUse3DParallax   = (1u << 7);
+static const uint kSpaceFlagHasGbufMat      = (1u << 8);
+static const uint kSpaceFlagHasRefl         = (1u << 9);
+static const uint kSpaceFlagHasGbufNormal   = (1u << 10);
+
+float3 SpaceSrgbToLinear(float3 s) {
+  float3 c = saturate(s);
+  float3 lo = c * (1.0 / 12.92);
+  float3 hi = pow(max((c + 0.055) * (1.0 / 1.055), float3(0.0, 0.0, 0.0)), 2.4);
+  return lerp(lo, hi, step(0.04045, c));
+}
+
+float SpaceLuma(float3 c) {
+  return dot(max(c, float3(0.0, 0.0, 0.0)), float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SpaceSanitizeHdr(float3 c, float maxPeak) {
+  float3 res = float3(0.0, 0.0, 0.0);
+  if (all(isfinite(c))) {
+    res = max(c, float3(0.0, 0.0, 0.0));
+    float pk = max(res.r, max(res.g, res.b));
+    if (pk > maxPeak) {
+      float comp = maxPeak + (pk - maxPeak) / (1.0 + (pk - maxPeak) * 0.25);
+      res *= (comp / pk);
+    }
+  }
+  return res;
+}
+
+float3 SpaceCubeFaceDir(uint face, float2 uv01) {
+  float2 p = uv01 * 2.0 - 1.0;
+  float u = p.x;
+  float v = -p.y;
+  float3 d = float3(0.0, 0.0, 1.0);
+  if (face == 0u)      d = float3( 1.0,  v, -u);
+  else if (face == 1u) d = float3(-1.0,  v,  u);
+  else if (face == 2u) d = float3( u,  1.0, -v);
+  else if (face == 3u) d = float3( u, -1.0,  v);
+  else if (face == 4u) d = float3( u,  v,  1.0);
+  else                 d = float3(-u,  v, -1.0);
+  return normalize(d);
+}
+
+void SpaceBuildOrthoBasis(float3 n, out float3 t1, out float3 t2) {
+  float3 up = (abs(n.y) < 0.92) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+  t1 = normalize(cross(up, n));
+  t2 = cross(n, t1);
+}
+
+float SpaceStarBokehRadius(float vmag, float blur, float resScale) {
+  float brightT = saturate((2.2 - vmag) * 0.28);
+  return saturate(blur) * 6.5 * resScale * (1.0 + brightT * 0.30);
+}
+
+float SpaceStarHalfExtent(float vmag, float sigmaPx, float bokehR, float resScale) {
+  float haloExt = (vmag < 1.3) ? (32.0 * resScale)
+                : ((vmag < 2.6) ? (14.0 * resScale) : (sigmaPx * 3.8));
+  return clamp(ceil(max(max(sigmaPx * 4.0, haloExt), bokehR + sigmaPx * 3.0)), 3.0, 48.0);
+}
+}
+
+cbuffer AcfaSpaceSkyBakeConstants layout(cbuffer16) {
+    face_size    : u32;
+    face_idx     : u32;
+    hdr_boost    : f32;
+    black_floor  : f32;
+}
+
+cbuffer AcfaSpaceSkyMipConstants layout(cbuffer16) {
+    dst_size     : u32;
+    src_size     : u32;
+    pad0         : u32;
+    pad1         : u32;
+}
+
+cbuffer AcfaSpaceSkyStarBinConstants layout(cbuffer16) {
+    screen_size       : u32x2;
+    tile_count        : u32x2;
+    star_count        : u32;
+    flags             : u32;
+    fx                : f32;
+    fy                : f32;
+    cur_jitter_px     : f32x2;
+    mag_limit         : f32;
+    star_gain         : f32;
+    star_size_scale   : f32;
+    blur_amount       : f32;
+    twinkle_amount    : f32;
+    anim_time         : f32;
+    view_row0         : f32x4;
+    view_row1         : f32x4;
+    view_row2         : f32x4;
+    icrs_to_world_r0  : f32x4;
+    icrs_to_world_r1  : f32x4;
+    icrs_to_world_r2  : f32x4;
+    observer_pos_pc   : f32x4; // xyz = heliocentric ICRS parsecs, w = 1 if 3D parallax enabled
+    parallax_offset_w : f32x4; // xyz = bounded camera displacement * scale (world), w = parallax strength
+}
+
+cbuffer AcfaSpaceSkyRenderConstants layout(cbuffer16) {
+    screen_size        : u32x2;
+    depth_size         : u32x2;
+    tile_count         : u32x2;
+    dso_count          : u32;
+    flags              : u32;
+    inv_fx             : f32;
+    inv_fy             : f32;
+    cur_jitter_px      : f32x2;
+    milkyway_gain      : f32;
+    dso_gain           : f32;
+    star_gain          : f32;
+    exposure           : f32;
+    dso_scale          : f32;
+    glass_preserve     : f32;
+    horizon_fade       : f32;
+    saturation         : f32;
+    view_row0          : f32x4;
+    view_row1          : f32x4;
+    view_row2          : f32x4;
+    world_to_icrs_r0   : f32x4;
+    world_to_icrs_r1   : f32x4;
+    world_to_icrs_r2   : f32x4;
+    icrs_to_gal_r0     : f32x4;
+    icrs_to_gal_r1     : f32x4;
+    icrs_to_gal_r2     : f32x4;
+    portal_slot_mask   : u32x4; // 128-bit mask for Material Studio kFlagSpaceSkyPortal slots (0..110)
+    refl_size          : u32x2;
+    refl_blend         : f32;
+    refl_max_bright    : f32;
+    glass_fresnel      : f32;
+    glass_transmission : f32;
+    glass_tint         : f32;
+    blur_amount        : f32;
+    contrast           : f32;
+    twinkle_amount     : f32;
+    anim_time          : f32;
+    glass_refract      : f32;
+    parallax_offset_w  : f32x4;
+}
+
+cbuffer AcfaSpaceSkyDsoTable layout(cbuffer16) {
+    // 8 deep-sky objects x 4 float4s = 32 float4s (512 bytes):
+    //   [4*k + 0]: xyz = unit ICRS center dir, w = inv_half_tan (1 / tan(ang/2))
+    //   [4*k + 1]: xyz = unit ICRS tangent East (+U, PA-rotated), w = hdr_gain
+    //   [4*k + 2]: xyz = unit ICRS tangent North (+V, PA-rotated), w = black_floor
+    //   [4*k + 3]: x = vignette_inner, y = vignette_outer, z = slice_index, w = active(>0.5)
+    g_DsoEntries : f32x4[32];
+}
+
+resources {
+    import g_EquirectSrc    : Tex2D<RGBA8_UNORM,      Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_CubeFaceOut    : Tex2D<RGBA16F,          Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+    import g_MipSrc         : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_MipDst         : Tex2D<RGBA16F,          Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+
+    import g_StarCatalog    : RawBuffer<R32U>                           state(SRV, restore: SRV);
+    import g_StarTileMetaRw : RawBuffer<R32_TYPELESS>                   state(UAV, restore: SRV, allow_uav);
+    import g_StarTileDataRw : RawBuffer<R32_TYPELESS>                   state(UAV, restore: SRV, allow_uav);
+    import g_ProjStarsRw    : RawBuffer<R32_TYPELESS>                   state(UAV, restore: SRV, allow_uav);
+
+    import g_LinearZ        : Tex2D<R32F,             Depth<LinearZ>>   state(SRV, restore: SRV);
+    import g_MilkyWayCube   : TexCube<RGBA16F,        Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_DeepSkyAtlas   : Tex2DArray<RGBA16F,     Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_StarTileMeta   : RawBuffer<R32U>                           state(SRV, restore: SRV);
+    import g_StarTileData   : RawBuffer<R32U>                           state(SRV, restore: SRV);
+    import g_ProjStars      : RawBuffer<R32U>                           state(SRV, restore: SRV);
+    import g_SrcColor       : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_GbufMat        : Tex2D<RGBA8_UNORM,      Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_ReflFinal      : Tex2D<RGBA16F,          Color<LinearHDR>> state(SRV, restore: SRV);
+    import g_GbufNormal     : Tex2D<R10G10B10A2_UNORM, Normal<World>>   state(SRV, restore: SRV);
+    import g_Output         : Tex2D<RGBA16F,          Color<LinearHDR>> state(UAV, restore: SRV, allow_uav);
+}
+
+// ============================================================================
+// Pass 0: One-Time 2x2 Supersampled Galactic Equirectangular -> Cubemap Face Bake
+// Exact verified ESO eso0932a orientation:
+//   Galactic Center (l=0, b=0) -> u=0.5, v=0.5; l increases leftward (u = frac(0.5 - l/(2*pi)))
+// ============================================================================
+pass SpaceSkyEquirectToCube : compute(8, 8, 1) {
+    cbuf(AcfaSpaceSkyBakeConstants);
+    reads(g_EquirectSrc @t0);
+    writes(g_CubeFaceOut @u0);
+    samplers(sLinearWrap @s0);
+    dispatch(128, 128, 1);
+    ipc_slot("acfa_space_sky_bake_cube_cs");
+    bytecode_sym("kAcfaSpaceSkyBakeCubeCS");
+    bytecode_file("acfa_space_sky_bake_cube_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= face_size || dispatch_id.y >= face_size) {
+    return;
+  }
+  float invSz = 1.0 / max(float(face_size), 1.0);
+  float2 baseUv = (float2(dispatch_id.xy) + 0.5) * invSz;
+  float2 sub = float2(0.25, 0.25) * invSz;
+  static const float2 kOff[4] = {
+      float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0)
+  };
+
+  float3 accum = float3(0.0, 0.0, 0.0);
+  [unroll]
+  for (int i = 0; i < 4; ++i) {
+    float3 dGal = SpaceCubeFaceDir(face_idx, saturate(baseUv + kOff[i] * sub));
+    float lon = atan2(dGal.y, dGal.x);
+    float lat = asin(clamp(dGal.z, -1.0, 1.0));
+    float eqU = frac(0.5 - lon * kSkyInvTwoPi);
+    float eqV = clamp(0.5 - lat * kSkyInvPi, 0.0005, 0.9995);
+    float3 srgb = g_EquirectSrc.SampleLevel(sLinearWrap, float2(eqU, eqV), 0.0).rgb;
+    float3 lin = max(SpaceSrgbToLinear(srgb) - black_floor, float3(0.0, 0.0, 0.0));
+    float l = SpaceLuma(lin);
+    float expand = 1.0 + max(hdr_boost, 0.0) * smoothstep(0.18, 0.90, l);
+    accum += lin * expand;
+  }
+  float3 outRgb = SpaceSanitizeHdr(accum * 0.25, 16.0);
+  g_CubeFaceOut[dispatch_id.xy] = float4(outRgb, 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 1: One-Time 2x2 Box Mipmap Downsample for Smooth Cubemap Optical Blur
+// ============================================================================
+pass SpaceSkyCubeMipDownsample : compute(8, 8, 1) {
+    cbuf(AcfaSpaceSkyMipConstants);
+    reads(g_MipSrc @t0);
+    writes(g_MipDst @u0);
+    dispatch(64, 64, 1);
+    ipc_slot("acfa_space_sky_mip_cs");
+    bytecode_sym("kAcfaSpaceSkyMipCS");
+    bytecode_file("acfa_space_sky_mip_cs.h");
+
+    raw_hlsl {
+  if (dispatch_id.x >= dst_size || dispatch_id.y >= dst_size) {
+    return;
+  }
+  int maxS = max(int(src_size) - 1, 0);
+  int2 s0 = int2(dispatch_id.xy) * 2;
+  float3 c00 = g_MipSrc.Load(int3(clamp(s0 + int2(0, 0), int2(0, 0), int2(maxS, maxS)), 0)).rgb;
+  float3 c10 = g_MipSrc.Load(int3(clamp(s0 + int2(1, 0), int2(0, 0), int2(maxS, maxS)), 0)).rgb;
+  float3 c01 = g_MipSrc.Load(int3(clamp(s0 + int2(0, 1), int2(0, 0), int2(maxS, maxS)), 0)).rgb;
+  float3 c11 = g_MipSrc.Load(int3(clamp(s0 + int2(1, 1), int2(0, 0), int2(maxS, maxS)), 0)).rgb;
+  float3 avg = SpaceSanitizeHdr((c00 + c10 + c01 + c11) * 0.25, 16.0);
+  g_MipDst[dispatch_id.xy] = float4(avg, 1.0);
+    }
+}
+
+// ============================================================================
+// Pass 2: Clear Per-Tile Star Counts (32x32 Screen Tiles)
+// ============================================================================
+pass SpaceSkyStarClear : compute(64, 1, 1) {
+    cbuf(AcfaSpaceSkyStarBinConstants);
+    writes(g_StarTileMetaRw @u0);
+    dispatch(128, 1, 1);
+    ipc_slot("acfa_space_sky_star_clear_cs");
+    bytecode_sym("kAcfaSpaceSkyStarClearCS");
+    bytecode_file("acfa_space_sky_star_clear_cs.h");
+
+    raw_hlsl {
+  uint totalTiles = tile_count.x * tile_count.y;
+  uint idx = dispatch_id.x;
+  if (idx < totalTiles) {
+    g_StarTileMetaRw.Store(idx * 4u, 0u);
+  }
+    }
+}
+
+// ============================================================================
+// Pass 3: Project Yale BSC5 Stars (3D Parallax + Scintillation + Optical Bokeh)
+// ============================================================================
+pass SpaceSkyStarBin : compute(64, 1, 1) {
+    cbuf(AcfaSpaceSkyStarBinConstants);
+    reads(g_StarCatalog @t0);
+    writes(g_StarTileMetaRw @u0, g_StarTileDataRw @u1, g_ProjStarsRw @u2);
+    dispatch(144, 1, 1);
+    ipc_slot("acfa_space_sky_star_bin_cs");
+    bytecode_sym("kAcfaSpaceSkyStarBinCS");
+    bytecode_file("acfa_space_sky_star_bin_cs.h");
+
+    raw_hlsl {
+  uint idx = dispatch_id.x;
+  if (idx >= star_count || screen_size.x == 0u || screen_size.y == 0u ||
+      tile_count.x == 0u || tile_count.y == 0u) {
+    return;
+  }
+
+  uint off = idx * kStarStrideBytes;
+  float4 posVmag = asfloat(g_StarCatalog.Load4(off + 0u));
+  float4 rgbAbsM = asfloat(g_StarCatalog.Load4(off + 16u));
+
+  float distPcReal = max(length(posVmag.xyz), 1.0);
+  float3 dirIcrs;
+  float vmag;
+  bool use3D = ((flags & kSpaceFlagUse3DParallax) != 0u) && (observer_pos_pc.w > 0.5);
+  if (use3D) {
+    float3 relPc = posVmag.xyz - observer_pos_pc.xyz;
+    float d2 = dot(relPc, relPc);
+    float distPc = max(sqrt(max(d2, 1e-6)), 0.02);
+    dirIcrs = relPc / distPc;
+    // Exact distance modulus: m_V = M_V + 5 * log10(d_pc / 10)
+    vmag = rgbAbsM.w + 5.0 * (log2(distPc * 0.1) * 0.30102999566);
+  } else {
+    float len2 = dot(posVmag.xyz, posVmag.xyz);
+    dirIcrs = (len2 > 1e-12) ? (posVmag.xyz * rsqrt(len2)) : float3(1.0, 0.0, 0.0);
+    vmag = posVmag.w;
+  }
+
+  if (vmag > mag_limit) {
+    return;
+  }
+
+  // Exact ICRS J2000 -> AC:FA World Space -> AC:FA View Space (Left-Handed, +Z forward)
+  float3 dirW = float3(dot(icrs_to_world_r0.xyz, dirIcrs),
+                       dot(icrs_to_world_r1.xyz, dirIcrs),
+                       dot(icrs_to_world_r2.xyz, dirIcrs));
+
+  // Optional smooth real-distance-weighted camera parallax (nearby BSC5 stars shift more than distant supergiants)
+  if (parallax_offset_w.w > 1e-4) {
+    float nearFactor = lerp(0.55, 1.85, saturate(1.0 - log2(max(distPcReal, 2.0)) * 0.10));
+    float3 perpP = parallax_offset_w.xyz - dirW * dot(parallax_offset_w.xyz, dirW);
+    dirW = normalize(dirW - perpP * nearFactor);
+  }
+
+  float3 dirV = float3(dot(view_row0.xyz, dirW),
+                       dot(view_row1.xyz, dirW),
+                       dot(view_row2.xyz, dirW));
+  if (dirV.z <= 0.02) {
+    return;
+  }
+
+  float invZ = 1.0 / dirV.z;
+  float ndcX = dirV.x * invZ * fx;
+  float ndcY = dirV.y * invZ * fy;
+  float2 uv = float2(ndcX * 0.5 + 0.5, 0.5 - ndcY * 0.5);
+  float2 spx = uv * float2(screen_size) + cur_jitter_px;
+
+  // Exact Pogson photometric flux: F = gain * 10^(-0.4 * (V - 1.5)) = gain * 2^(-1.32877124 * (V - 1.5))
+  float flux = max(star_gain, 0.0) * exp2(-1.32877124 * (vmag - 1.5));
+  if (twinkle_amount > 1e-4) {
+    float ph = float(idx) * 1.61803399;
+    float freq = 2.4 + frac(sin(ph) * 43758.5453) * 5.2;
+    float tw1 = 0.5 + 0.5 * sin(anim_time * freq + ph * kSkyTwoPi);
+    float tw2 = 0.5 + 0.5 * cos(anim_time * (freq * 1.37) + ph * 11.13);
+    float modTw = lerp(1.0, 0.45 + 0.95 * (tw1 * 0.65 + tw2 * 0.35), saturate(twinkle_amount));
+    flux *= modTw;
+  }
+  if (flux > 28.0) {
+    flux = 28.0 + (flux - 28.0) / (1.0 + (flux - 28.0) * 0.08);
+  }
+  if (flux < 0.0015) {
+    return;
+  }
+
+  float resScale = clamp(float(screen_size.y) / 1080.0, 0.75, 2.5);
+  float brightT = saturate((2.2 - vmag) * 0.28);
+  float sigmaPx = lerp(0.55, 1.30, brightT) * clamp(star_size_scale, 0.4, 3.0) * resScale;
+  float bokehR = SpaceStarBokehRadius(vmag, blur_amount, resScale);
+  float halfExt = SpaceStarHalfExtent(vmag, sigmaPx, bokehR, resScale);
+
+  if (spx.x < -halfExt || spx.x >= float(screen_size.x) + halfExt ||
+      spx.y < -halfExt || spx.y >= float(screen_size.y) + halfExt) {
+    return;
+  }
+
+  float3 rgb = max(rgbAbsM.rgb, float3(0.0, 0.0, 0.0));
+  g_ProjStarsRw.Store4(off + 0u, asuint(float4(spx.x, spx.y, sigmaPx, flux)));
+  g_ProjStarsRw.Store4(off + 16u, asuint(float4(rgb.r, rgb.g, rgb.b, vmag)));
+
+  int minTx = clamp((int)floor((spx.x - halfExt) / 32.0), 0, (int)tile_count.x - 1);
+  int maxTx = clamp((int)floor((spx.x + halfExt) / 32.0), 0, (int)tile_count.x - 1);
+  int minTy = clamp((int)floor((spx.y - halfExt) / 32.0), 0, (int)tile_count.y - 1);
+  int maxTy = clamp((int)floor((spx.y + halfExt) / 32.0), 0, (int)tile_count.y - 1);
+
+  [loop]
+  for (int ty = minTy; ty <= maxTy; ++ty) {
+    [loop]
+    for (int tx = minTx; tx <= maxTx; ++tx) {
+      uint tileIdx = uint(ty) * tile_count.x + uint(tx);
+      uint slot = 0u;
+      g_StarTileMetaRw.InterlockedAdd(tileIdx * 4u, 1u, slot);
+      if (slot < kMaxStarsPerTile) {
+        g_StarTileDataRw.Store((tileIdx * kMaxStarsPerTile + slot) * 4u, idx);
+      }
+    }
+  }
+    }
+}
+
+// ============================================================================
+// Pass 4: Full-Res Space Sky + Physical SSR/RT Glass Reflection Composite
+// ============================================================================
+pass SpaceSkyRender : compute(8, 8, 1) {
+    cbuf(AcfaSpaceSkyRenderConstants);
+    cbuf(AcfaSpaceSkyDsoTable @b1);
+    reads(g_LinearZ @t0, g_MilkyWayCube @t1, g_DeepSkyAtlas @t2,
+          g_StarTileMeta @t3, g_StarTileData @t4, g_ProjStars @t5, g_SrcColor @t6,
+          g_GbufMat @t7, g_ReflFinal @t8, g_GbufNormal @t9);
+    writes(g_Output @u0);
+    samplers(sLinearCube @s0, sClampLinear @s1);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_space_sky_render_cs");
+    bytecode_sym("kAcfaSpaceSkyRenderCS");
+    bytecode_file("acfa_space_sky_render_cs.h");
+
+    preamble_hlsl {
+float3 EvalAnalyticMilkyWayFallback(float3 dGal) {
+  float b = abs(dGal.z);
+  float band = exp(-b * b * 32.0);
+  float bulge = exp(-dot(dGal - float3(1.0, 0.0, 0.0), dGal - float3(1.0, 0.0, 0.0)) * 5.0);
+  float dust = 1.0 - 0.65 * exp(-b * b * 240.0) * saturate(0.5 + 0.5 * dGal.x);
+  return float3(0.004, 0.005, 0.009) +
+         float3(0.045, 0.052, 0.070) * band * dust +
+         float3(0.140, 0.115, 0.088) * bulge * dust;
+}
+
+float3 EvalCelestialGridOverlay(float3 dIcrs, float3 dGal) {
+  float3 grid = float3(0.0, 0.0, 0.0);
+  float galEq = smoothstep(0.0045, 0.0012, abs(dGal.z));
+  grid += float3(0.55, 0.38, 0.10) * galEq;
+  float gcAng = acos(clamp(dGal.x, -1.0, 1.0));
+  float gcRing = smoothstep(0.0035, 0.0010, abs(gcAng - 0.035));
+  grid += float3(0.95, 0.72, 0.20) * gcRing;
+
+  float ra = atan2(dIcrs.y, dIcrs.x);
+  float dec = asin(clamp(dIcrs.z, -1.0, 1.0));
+  float raStep = kSkyPi / 12.0;
+  float decStep = kSkyPi / 12.0;
+  float raFrac = abs(frac(ra / raStep + 0.5) - 0.5) * raStep * max(cos(dec), 0.08);
+  float decFrac = abs(frac(dec / decStep + 0.5) - 0.5) * decStep;
+  float icrsLine = max(smoothstep(0.0030, 0.0008, raFrac),
+                       smoothstep(0.0030, 0.0008, decFrac));
+  grid += float3(0.06, 0.26, 0.38) * icrsLine;
+  return grid;
+}
+
+float3 SampleMilkyWayBlurred(float3 dGal, float blur) {
+  float3 mw = float3(0.0, 0.0, 0.0);
+  if (blur <= 0.015) {
+    mw = g_MilkyWayCube.SampleLevel(sLinearCube, dGal, 0.0).rgb;
+  } else {
+    float lod = max(blur * 5.0 - 0.45, 0.0);
+    float rad = blur * 0.018;
+    float3 t1, t2;
+    SpaceBuildOrthoBasis(dGal, t1, t2);
+    float3 c0 = g_MilkyWayCube.SampleLevel(sLinearCube, dGal, lod).rgb;
+    float3 c1 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal + t1 * rad), lod).rgb;
+    float3 c2 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal - t1 * rad), lod).rgb;
+    float3 c3 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal + t2 * rad), lod).rgb;
+    float3 c4 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal - t2 * rad), lod).rgb;
+    mw = c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
+  }
+  return SpaceSanitizeHdr(mw, 16.0);
+}
+
+float3 SampleDsoBlurred(float2 tuv, float sliceIdx, float blur) {
+  float3 photo = float3(0.0, 0.0, 0.0);
+  if (blur <= 0.015) {
+    photo = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(tuv, sliceIdx), 0.0).rgb;
+  } else {
+    float lod = max(blur * 4.5 - 0.45, 0.0);
+    float r = blur * 0.028;
+    float3 c0 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(tuv, sliceIdx), lod).rgb;
+    float3 c1 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv + float2(r, 0.0)), sliceIdx), lod).rgb;
+    float3 c2 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv - float2(r, 0.0)), sliceIdx), lod).rgb;
+    float3 c3 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv + float2(0.0, r)), sliceIdx), lod).rgb;
+    float3 c4 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv - float2(0.0, r)), sliceIdx), lod).rgb;
+    photo = c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
+  }
+  return SpaceSanitizeHdr(photo, 12.0);
+}
+
+float3 EvalSpaceSkyPixel(int2 px, float2 uv, bool isGlassPortal, float3 glassNw, bool hasGlassN, out float3 outDirW) {
+  float2 invSz = 1.0 / max(float2(screen_size), float2(1.0, 1.0));
+  float2 uvUnjit = uv - cur_jitter_px * invSz;
+  float2 ndc = float2(uvUnjit.x * 2.0 - 1.0, 1.0 - uvUnjit.y * 2.0);
+  float3 dirV = normalize(float3(ndc.x * inv_fx, ndc.y * inv_fy, 1.0));
+  float3 dirW = normalize(view_row0.xyz * dirV.x + view_row1.xyz * dirV.y + view_row2.xyz * dirV.z);
+  outDirW = dirW;
+
+  // Optional subtle thick armored-glass Snell optical refraction on window portals
+  float3 sampleDirW = dirW;
+  if (isGlassPortal && hasGlassN && glass_refract > 1e-4) {
+    float ndvRaw = dot(glassNw, -dirW);
+    float3 nFace = (ndvRaw >= 0.0) ? glassNw : -glassNw;
+    float ndvAbs = saturate(abs(ndvRaw));
+    sampleDirW = normalize(sampleDirW - nFace * ((1.0 - ndvAbs) * glass_refract * 0.045));
+  }
+
+  // Optional smooth multi-layer camera-translation parallax (MW=0.30x, DSO=0.65x, Stars=0.55..1.85x)
+  float3 dirW_mw = sampleDirW;
+  float3 dirW_dso = sampleDirW;
+  if (parallax_offset_w.w > 1e-4) {
+    float3 perpP = parallax_offset_w.xyz - sampleDirW * dot(parallax_offset_w.xyz, sampleDirW);
+    dirW_mw = normalize(sampleDirW + perpP * 0.30);
+    dirW_dso = normalize(sampleDirW + perpP * 0.65);
+  }
+
+  float3 dirIcrsMw = normalize(float3(dot(world_to_icrs_r0.xyz, dirW_mw),
+                                      dot(world_to_icrs_r1.xyz, dirW_mw),
+                                      dot(world_to_icrs_r2.xyz, dirW_mw)));
+  float3 dirGalMw = normalize(float3(dot(icrs_to_gal_r0.xyz, dirIcrsMw),
+                                     dot(icrs_to_gal_r1.xyz, dirIcrsMw),
+                                     dot(icrs_to_gal_r2.xyz, dirIcrsMw)));
+  float3 dirIcrsDso = normalize(float3(dot(world_to_icrs_r0.xyz, dirW_dso),
+                                       dot(world_to_icrs_r1.xyz, dirW_dso),
+                                       dot(world_to_icrs_r2.xyz, dirW_dso)));
+
+  float blur = saturate(blur_amount);
+
+  // Layer 1: Official ESO eso0932a 360 deg Optical Milky Way Cubemap (Mipmapped + Bokeh Filter)
+  float3 skyRgb = float3(0.0, 0.0, 0.0);
+  if ((flags & kSpaceFlagHasMwCube) != 0u) {
+    skyRgb += SampleMilkyWayBlurred(dirGalMw, blur) * max(milkyway_gain, 0.0);
+  } else {
+    skyRgb += EvalAnalyticMilkyWayFallback(dirGalMw) * max(milkyway_gain, 0.0);
+  }
+
+  // Layer 2: WCS-Registered Official NASA/STScI & ESO Deep-Sky Photographs (Mipmapped + Bokeh)
+  if ((flags & kSpaceFlagHasDsoAtlas) != 0u && dso_count > 0u && dso_gain > 1e-4) {
+    uint nDso = min(dso_count, 8u);
+    float invScale = 1.0 / max(dso_scale, 0.25);
+    [loop]
+    for (uint k = 0u; k < nDso; ++k) {
+      float4 d0 = g_DsoEntries[k * 4u + 0u];
+      float4 d3 = g_DsoEntries[k * 4u + 3u];
+      if (d3.w < 0.5) {
+        continue;
+      }
+      float nd = dot(dirIcrsDso, d0.xyz);
+      if (nd > 0.55) {
+        float4 d1 = g_DsoEntries[k * 4u + 1u];
+        float4 d2 = g_DsoEntries[k * 4u + 2u];
+        float invHalfTan = d0.w * invScale;
+        float2 xi = float2(dot(dirIcrsDso, d1.xyz), dot(dirIcrsDso, d2.xyz)) / nd;
+        float2 p = xi * invHalfTan;
+        if (abs(p.x) < 1.0 && abs(p.y) < 1.0) {
+          float rad = length(p);
+          float vOut = min(1.0, max(d3.y, d3.x + 0.01) + blur * 0.06);
+          float vig = 1.0 - smoothstep(d3.x, vOut, rad);
+          if (vig > 1e-4) {
+            float2 tuv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+            float3 photo = SampleDsoBlurred(tuv, d3.z, blur);
+            photo = max(photo - d2.w, float3(0.0, 0.0, 0.0));
+            skyRgb += photo * (vig * d1.w * dso_gain);
+          }
+        }
+      }
+    }
+  }
+
+  // Layer 3: Tiled Analytic Yale BSC5 Physical HDR Starfield with Circular Optical Bokeh
+  if ((flags & kSpaceFlagHasStars) != 0u && tile_count.x > 0u && tile_count.y > 0u) {
+    uint tx = min(uint(px.x) >> kStarTileShift, tile_count.x - 1u);
+    uint ty = min(uint(px.y) >> kStarTileShift, tile_count.y - 1u);
+    uint tileIdx = ty * tile_count.x + tx;
+    uint cnt = min(g_StarTileMeta.Load(tileIdx * 4u), kMaxStarsPerTile);
+    float2 fpx = float2(px) + 0.5;
+    bool wantSpikes = (flags & kSpaceFlagDiffraction) != 0u;
+    float resScale = clamp(float(screen_size.y) / 1080.0, 0.75, 2.5);
+    float spikeVis = 1.0 - smoothstep(0.0, 0.45, blur);
+
+    [loop]
+    for (uint s = 0u; s < cnt; ++s) {
+      uint starIdx = g_StarTileData.Load((tileIdx * kMaxStarsPerTile + s) * 4u);
+      uint off = starIdx * kStarStrideBytes;
+      float4 geom = asfloat(g_ProjStars.Load4(off + 0u));
+      float4 colM = asfloat(g_ProjStars.Load4(off + 16u));
+
+      float2 dp = fpx - geom.xy;
+      float r2 = dot(dp, dp);
+      float sigma = max(geom.z, 0.35);
+      float vmag = colM.w;
+      float bokehR = SpaceStarBokehRadius(vmag, blur, resScale);
+      float maxR = max(SpaceStarHalfExtent(vmag, sigma, bokehR, resScale) - 1.5, 2.0);
+      if (r2 >= maxR * maxR) {
+        continue;
+      }
+
+      float dist = sqrt(r2);
+      float edgeWin = 1.0 - smoothstep(maxR * 0.35, maxR, dist);
+      float sigmaEff = sigma + blur * 1.45 * resScale;
+      float inv2Sig2 = 0.5 / (sigmaEff * sigmaEff);
+      float psf = exp(-r2 * inv2Sig2);
+      if (blur > 0.01) {
+        float softScale = (sigma * sigma) / max(sigmaEff * sigmaEff, 0.25);
+        psf *= lerp(1.0, lerp(softScale, sqrt(softScale), 0.55), saturate(blur * 2.0));
+        if (blur > 0.18) {
+          float softEdge = max(sigma * 1.15, bokehR * 0.32);
+          float disc = 1.0 - smoothstep(max(bokehR - softEdge, 0.0), bokehR + softEdge, dist);
+          float ringT = saturate(dist / max(bokehR, 0.5));
+          disc *= lerp(0.90, 1.12, ringT * ringT * blur);
+          float areaNorm = (sigma * sigma) / max(bokehR * bokehR * 0.55 + sigma * sigma, 0.25);
+          float bokehNorm = lerp(areaNorm, sqrt(areaNorm), 0.58);
+          float discMix = smoothstep(0.18, 0.55, blur);
+          psf = lerp(psf, disc * bokehNorm * 1.20, discMix);
+        }
+      }
+
+      if (vmag < 2.6 && spikeVis > 0.01) {
+        psf += 0.042 * exp(-dist / (sigma * 2.25)) * spikeVis;
+        if (wantSpikes && vmag < 1.35) {
+          float spkStr = saturate((1.35 - vmag) * 0.55) * 0.040 * spikeVis;
+          float sx = exp(-abs(dp.y) * 1.85 - abs(dp.x) * 0.18);
+          float sy = exp(-abs(dp.x) * 1.85 - abs(dp.y) * 0.18);
+          psf += spkStr * (sx + sy);
+        }
+      }
+      skyRgb += colM.rgb * (geom.w * psf * edgeWin);
+    }
+  }
+
+  // Deep-space contrast curve around linear HDR midtone pivot 0.12
+  float cPow = clamp(contrast, 0.5, 2.0);
+  if (abs(cPow - 1.0) > 1e-3) {
+    float l0 = max(SpaceLuma(skyRgb), 1e-5);
+    float l1 = 0.12 * pow(l0 / 0.12, cPow);
+    float scaleC = clamp(l1 / l0, 0.15, 3.5);
+    skyRgb *= scaleC;
+  }
+
+  // Saturation + global HDR exposure + optional nadir darkening
+  float luma = SpaceLuma(skyRgb);
+  skyRgb = max(lerp(luma.xxx, skyRgb, clamp(saturation, 0.0, 2.0)), float3(0.0, 0.0, 0.0));
+  skyRgb *= max(exposure, 0.0);
+
+  if (horizon_fade > 1e-4) {
+    float nadirFade = smoothstep(-0.85, 0.05, dirW.y);
+    skyRgb *= lerp(1.0, nadirFade, saturate(horizon_fade));
+  }
+
+  if ((flags & kSpaceFlagCoordGrid) != 0u) {
+    skyRgb += EvalCelestialGridOverlay(dirIcrsMw, dirGalMw);
+  }
+
+  return SpaceSanitizeHdr(skyRgb, 32.0);
+}
+
+bool IsSpaceSkyPortalPixel(int2 dpx) {
+  bool hit = false;
+  if ((flags & kSpaceFlagHasGbufMat) != 0u) {
+    float4 gm = g_GbufMat.Load(int3(dpx, 0));
+    uint a8 = uint(gm.a * 255.0 + 0.5);
+    if (a8 >= 144u && a8 < 255u) {
+      uint slot = a8 - 144u;
+      uint word = slot >> 5u;
+      uint bit = 1u << (slot & 31u);
+      uint maskVal = (word == 0u) ? portal_slot_mask.x
+                   : ((word == 1u) ? portal_slot_mask.y
+                   : ((word == 2u) ? portal_slot_mask.z : portal_slot_mask.w));
+      hit = ((maskVal & bit) != 0u);
+    }
+  }
+  return hit;
+}
+
+float4 SampleSpaceSkyRefl(int2 px, float2 uv, float linZ) {
+  float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
+  if ((flags & kSpaceFlagHasRefl) != 0u && refl_size.x > 0u && refl_size.y > 0u) {
+    if (refl_size.x == screen_size.x && refl_size.y == screen_size.y) {
+      reflTap = g_ReflFinal.Load(int3(px, 0));
+    } else {
+      float2 rPos = uv * float2(refl_size) - 0.5;
+      int2 basePx = int2(floor(rPos));
+      float2 fPos = rPos - float2(basePx);
+      int2 maxR = int2(int(refl_size.x) - 1, int(refl_size.y) - 1);
+      int2 maxD = int2(int(max(depth_size.x, 1u)) - 1, int(max(depth_size.y, 1u)) - 1);
+      float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+      float sumW = 0.0;
+      [unroll]
+      for (int dy = 0; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx) {
+          int2 tp = clamp(basePx + int2(dx, dy), int2(0, 0), maxR);
+          float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                     ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+          int2 dtp = clamp(tp * 2, int2(0, 0), maxD);
+          float tz = g_LinearZ.Load(int3(dtp, 0));
+          float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+          float w = wB * ((tz < kSkyLinearZ) ? exp2(-dz * dz * 3.0) : 0.0);
+          sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+          sumW += w;
+        }
+      }
+      int2 fallbackPx = clamp(int2(uv * float2(refl_size)), int2(0, 0), maxR);
+      reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(fallbackPx, 0));
+    }
+  }
+  return reflTap;
+}
+
+float3 CompositeSpaceUnderGlass(int2 px, float2 uv, float linZ, float3 srcRgb, float3 spaceRgb,
+                                bool isSolidGlassPortal, float3 dirW, float3 glassNw, bool hasGlassN) {
+  float3 res = spaceRgb;
+  float srcLuma = SpaceLuma(srcRgb);
+  if (isSolidGlassPortal) {
+    float clarity = saturate(glass_transmission);
+    float gp = saturate(glass_preserve);
+    float rb = max(refl_blend, 0.0);
+
+    // Armored-glass optical tint (-1 cool cyan-blue .. 0 neutral .. +1 warm gold-amber)
+    float3 tintCol = float3(1.0, 1.0, 1.0);
+    if (glass_tint < -1e-4) {
+      tintCol = lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.92, 1.12), saturate(-glass_tint));
+    } else if (glass_tint > 1e-4) {
+      tintCol = lerp(float3(1.0, 1.0, 1.0), float3(1.14, 0.95, 0.76), saturate(glass_tint));
+    }
+
+    // Physical Schlick Fresnel on window pane normal (g_GbufNormal)
+    float fFactor = 1.0;
+    if (hasGlassN && glass_fresnel > 1e-4) {
+      float ndv = saturate(abs(dot(glassNw, -dirW)));
+      float oneMinusNdv = 1.0 - ndv;
+      float fCurve = lerp(0.28, 1.45, oneMinusNdv * oneMinusNdv * oneMinusNdv);
+      fFactor = lerp(1.0, fCurve, saturate(glass_fresnel)) *
+                (1.0 + max(glass_fresnel - 1.0, 0.0) * (0.30 + 1.20 * oneMinusNdv));
+    }
+
+    // Direct SSR / DXR RT reflection sampling from g_ReflFinal
+    float4 reflTap = SampleSpaceSkyRefl(px, uv, linZ);
+    float reflConf = saturate(reflTap.a);
+    float3 reflTerm = float3(0.0, 0.0, 0.0);
+    float reflOcc = 0.0;
+    float3 baseSurf = srcRgb;
+
+    if ((flags & kSpaceFlagHasRefl) != 0u && reflConf > 0.002) {
+      float3 reflCol = max(reflTap.rgb / max(reflConf, 1e-4), float3(0.0, 0.0, 0.0));
+      // Soft knee matching UnifiedComposite so bright NEXT/light reflections stay clean
+      float maxR = max(refl_max_bright, 0.25);
+      float knee = maxR * 0.55;
+      float pk = max(reflCol.r, max(reflCol.g, reflCol.b));
+      if (pk > knee) {
+        float head = max(maxR - knee, 0.05);
+        float ex = pk - knee;
+        reflCol *= ((knee + (ex * head) / (ex + head)) / pk);
+      }
+      float reflGain = rb * fFactor;
+      reflTerm = reflCol * (reflConf * reflGain);
+      reflOcc = saturate(reflGain * reflConf * 0.28);
+      // Avoid double-counting UnifiedComposite's reflection in base glass surface
+      baseSurf = max(srcRgb - reflCol * (reflConf * 0.40), float3(0.0, 0.0, 0.0));
+    } else if (rb > 1e-4) {
+      // Fallback when SSR/RT are disabled: preserve native window specular & BPCEM reflections
+      float hiMask = smoothstep(0.015, 0.14, srcLuma);
+      reflTerm = srcRgb * (rb * fFactor * 0.65 * hiMask);
+      reflOcc = saturate(rb * fFactor * 0.18 * hiMask);
+    }
+
+    float3 transmitted = spaceRgb * tintCol * (clarity * (1.0 - reflOcc));
+    float3 glassBody = baseSurf * lerp(1.0, gp * 0.65, clarity);
+    float3 portalRgb = transmitted + reflTerm * clarity + glassBody;
+    res = lerp(srcRgb, portalRgb, smoothstep(0.0, 0.08, clarity));
+  } else if (srcLuma > 0.002 && glass_preserve > 1e-4) {
+    // Open sky: preserve translucent ZWrite=0 glass / light beams / additive glow at sky depth
+    float occ = saturate(srcLuma * glass_preserve * 2.5);
+    res = srcRgb + spaceRgb * (1.0 - occ * 0.65);
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= screen_size.x || dispatch_id.y >= screen_size.y) {
+    return;
+  }
+  int2 px = int2(dispatch_id.xy);
+  float4 src = g_SrcColor.Load(int3(px, 0));
+  float2 uv = (float2(px) + 0.5) / max(float2(screen_size), float2(1.0, 1.0));
+  int2 dpx = clamp(int2(uv * float2(depth_size)), int2(0, 0),
+                   int2(int(max(depth_size.x, 1u)) - 1, int(max(depth_size.y, 1u)) - 1));
+  float linZ = g_LinearZ.Load(int3(dpx, 0));
+  bool isOpenSky = (linZ >= kSkyLinearZ);
+  bool isGlassPortal = (!isOpenSky) && IsSpaceSkyPortalPixel(dpx);
+  if (!isOpenSky && !isGlassPortal) {
+    g_Output[px] = src;
+    return;
+  }
+
+  float3 glassNw = float3(0.0, 1.0, 0.0);
+  bool hasGlassN = false;
+  if (isGlassPortal && (flags & kSpaceFlagHasGbufNormal) != 0u) {
+    float4 gn = g_GbufNormal.Load(int3(dpx, 0));
+    float3 nDec = gn.xyz * 2.0 - 1.0;
+    float nLen2 = dot(nDec, nDec);
+    if (nLen2 > 0.05) {
+      glassNw = nDec * rsqrt(nLen2);
+      hasGlassN = true;
+    }
+  }
+
+  bool swapRb = (flags & kSpaceFlagSwapRb) != 0u;
+  float3 srcRgb = swapRb ? src.bgr : src.rgb;
+  float3 dirW = float3(0.0, 0.0, 1.0);
+  float3 spaceRgb = EvalSpaceSkyPixel(px, uv, isGlassPortal, glassNw, hasGlassN, dirW);
+  float3 outRgb = CompositeSpaceUnderGlass(px, uv, linZ, srcRgb, spaceRgb, isGlassPortal,
+                                           dirW, glassNw, hasGlassN);
+  if ((flags & kSpaceFlagIsUnorm) != 0u) {
+    outRgb = saturate(outRgb / (1.0 + outRgb));
+  }
+  if (swapRb) {
+    outRgb = outRgb.bgr;
+  }
+  g_Output[px] = float4(outRgb, src.a);
+    }
+}
+
+// ============================================================================
+// Pass 5: Typed-UAV In-Place Variant (Zero Full-Res Copy on Modern GPUs)
+// ============================================================================
+pass SpaceSkyRenderInPlace : compute(8, 8, 1) {
+    cbuf(AcfaSpaceSkyRenderConstants);
+    cbuf(AcfaSpaceSkyDsoTable @b1);
+    reads(g_LinearZ @t0, g_MilkyWayCube @t1, g_DeepSkyAtlas @t2,
+          g_StarTileMeta @t3, g_StarTileData @t4, g_ProjStars @t5,
+          g_GbufMat @t6, g_ReflFinal @t7, g_GbufNormal @t8);
+    writes(g_Output @u0);
+    samplers(sLinearCube @s0, sClampLinear @s1);
+    dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
+    ipc_slot("acfa_space_sky_render_inplace_cs");
+    bytecode_sym("kAcfaSpaceSkyRenderInPlaceCS");
+    bytecode_file("acfa_space_sky_render_inplace_cs.h");
+
+    preamble_hlsl {
+float3 EvalAnalyticMilkyWayFallback(float3 dGal) {
+  float b = abs(dGal.z);
+  float band = exp(-b * b * 32.0);
+  float bulge = exp(-dot(dGal - float3(1.0, 0.0, 0.0), dGal - float3(1.0, 0.0, 0.0)) * 5.0);
+  float dust = 1.0 - 0.65 * exp(-b * b * 240.0) * saturate(0.5 + 0.5 * dGal.x);
+  return float3(0.004, 0.005, 0.009) +
+         float3(0.045, 0.052, 0.070) * band * dust +
+         float3(0.140, 0.115, 0.088) * bulge * dust;
+}
+
+float3 EvalCelestialGridOverlay(float3 dIcrs, float3 dGal) {
+  float3 grid = float3(0.0, 0.0, 0.0);
+  float galEq = smoothstep(0.0045, 0.0012, abs(dGal.z));
+  grid += float3(0.55, 0.38, 0.10) * galEq;
+  float gcAng = acos(clamp(dGal.x, -1.0, 1.0));
+  float gcRing = smoothstep(0.0035, 0.0010, abs(gcAng - 0.035));
+  grid += float3(0.95, 0.72, 0.20) * gcRing;
+
+  float ra = atan2(dIcrs.y, dIcrs.x);
+  float dec = asin(clamp(dIcrs.z, -1.0, 1.0));
+  float raStep = kSkyPi / 12.0;
+  float decStep = kSkyPi / 12.0;
+  float raFrac = abs(frac(ra / raStep + 0.5) - 0.5) * raStep * max(cos(dec), 0.08);
+  float decFrac = abs(frac(dec / decStep + 0.5) - 0.5) * decStep;
+  float icrsLine = max(smoothstep(0.0030, 0.0008, raFrac),
+                       smoothstep(0.0030, 0.0008, decFrac));
+  grid += float3(0.06, 0.26, 0.38) * icrsLine;
+  return grid;
+}
+
+float3 SampleMilkyWayBlurred(float3 dGal, float blur) {
+  float3 mw = float3(0.0, 0.0, 0.0);
+  if (blur <= 0.015) {
+    mw = g_MilkyWayCube.SampleLevel(sLinearCube, dGal, 0.0).rgb;
+  } else {
+    float lod = max(blur * 5.0 - 0.45, 0.0);
+    float rad = blur * 0.018;
+    float3 t1, t2;
+    SpaceBuildOrthoBasis(dGal, t1, t2);
+    float3 c0 = g_MilkyWayCube.SampleLevel(sLinearCube, dGal, lod).rgb;
+    float3 c1 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal + t1 * rad), lod).rgb;
+    float3 c2 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal - t1 * rad), lod).rgb;
+    float3 c3 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal + t2 * rad), lod).rgb;
+    float3 c4 = g_MilkyWayCube.SampleLevel(sLinearCube, normalize(dGal - t2 * rad), lod).rgb;
+    mw = c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
+  }
+  return SpaceSanitizeHdr(mw, 16.0);
+}
+
+float3 SampleDsoBlurred(float2 tuv, float sliceIdx, float blur) {
+  float3 photo = float3(0.0, 0.0, 0.0);
+  if (blur <= 0.015) {
+    photo = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(tuv, sliceIdx), 0.0).rgb;
+  } else {
+    float lod = max(blur * 4.5 - 0.45, 0.0);
+    float r = blur * 0.028;
+    float3 c0 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(tuv, sliceIdx), lod).rgb;
+    float3 c1 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv + float2(r, 0.0)), sliceIdx), lod).rgb;
+    float3 c2 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv - float2(r, 0.0)), sliceIdx), lod).rgb;
+    float3 c3 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv + float2(0.0, r)), sliceIdx), lod).rgb;
+    float3 c4 = g_DeepSkyAtlas.SampleLevel(sClampLinear, float3(saturate(tuv - float2(0.0, r)), sliceIdx), lod).rgb;
+    photo = c0 * 0.28 + (c1 + c2 + c3 + c4) * 0.18;
+  }
+  return SpaceSanitizeHdr(photo, 12.0);
+}
+
+float3 EvalSpaceSkyPixel(int2 px, float2 uv, bool isGlassPortal, float3 glassNw, bool hasGlassN, out float3 outDirW) {
+  float2 invSz = 1.0 / max(float2(screen_size), float2(1.0, 1.0));
+  float2 uvUnjit = uv - cur_jitter_px * invSz;
+  float2 ndc = float2(uvUnjit.x * 2.0 - 1.0, 1.0 - uvUnjit.y * 2.0);
+  float3 dirV = normalize(float3(ndc.x * inv_fx, ndc.y * inv_fy, 1.0));
+  float3 dirW = normalize(view_row0.xyz * dirV.x + view_row1.xyz * dirV.y + view_row2.xyz * dirV.z);
+  outDirW = dirW;
+
+  float3 sampleDirW = dirW;
+  if (isGlassPortal && hasGlassN && glass_refract > 1e-4) {
+    float ndvRaw = dot(glassNw, -dirW);
+    float3 nFace = (ndvRaw >= 0.0) ? glassNw : -glassNw;
+    float ndvAbs = saturate(abs(ndvRaw));
+    sampleDirW = normalize(sampleDirW - nFace * ((1.0 - ndvAbs) * glass_refract * 0.045));
+  }
+
+  float3 dirW_mw = sampleDirW;
+  float3 dirW_dso = sampleDirW;
+  if (parallax_offset_w.w > 1e-4) {
+    float3 perpP = parallax_offset_w.xyz - sampleDirW * dot(parallax_offset_w.xyz, sampleDirW);
+    dirW_mw = normalize(sampleDirW + perpP * 0.30);
+    dirW_dso = normalize(sampleDirW + perpP * 0.65);
+  }
+
+  float3 dirIcrsMw = normalize(float3(dot(world_to_icrs_r0.xyz, dirW_mw),
+                                      dot(world_to_icrs_r1.xyz, dirW_mw),
+                                      dot(world_to_icrs_r2.xyz, dirW_mw)));
+  float3 dirGalMw = normalize(float3(dot(icrs_to_gal_r0.xyz, dirIcrsMw),
+                                     dot(icrs_to_gal_r1.xyz, dirIcrsMw),
+                                     dot(icrs_to_gal_r2.xyz, dirIcrsMw)));
+  float3 dirIcrsDso = normalize(float3(dot(world_to_icrs_r0.xyz, dirW_dso),
+                                       dot(world_to_icrs_r1.xyz, dirW_dso),
+                                       dot(world_to_icrs_r2.xyz, dirW_dso)));
+
+  float blur = saturate(blur_amount);
+
+  float3 skyRgb = float3(0.0, 0.0, 0.0);
+  if ((flags & kSpaceFlagHasMwCube) != 0u) {
+    skyRgb += SampleMilkyWayBlurred(dirGalMw, blur) * max(milkyway_gain, 0.0);
+  } else {
+    skyRgb += EvalAnalyticMilkyWayFallback(dirGalMw) * max(milkyway_gain, 0.0);
+  }
+
+  if ((flags & kSpaceFlagHasDsoAtlas) != 0u && dso_count > 0u && dso_gain > 1e-4) {
+    uint nDso = min(dso_count, 8u);
+    float invScale = 1.0 / max(dso_scale, 0.25);
+    [loop]
+    for (uint k = 0u; k < nDso; ++k) {
+      float4 d0 = g_DsoEntries[k * 4u + 0u];
+      float4 d3 = g_DsoEntries[k * 4u + 3u];
+      if (d3.w < 0.5) {
+        continue;
+      }
+      float nd = dot(dirIcrsDso, d0.xyz);
+      if (nd > 0.55) {
+        float4 d1 = g_DsoEntries[k * 4u + 1u];
+        float4 d2 = g_DsoEntries[k * 4u + 2u];
+        float invHalfTan = d0.w * invScale;
+        float2 xi = float2(dot(dirIcrsDso, d1.xyz), dot(dirIcrsDso, d2.xyz)) / nd;
+        float2 p = xi * invHalfTan;
+        if (abs(p.x) < 1.0 && abs(p.y) < 1.0) {
+          float rad = length(p);
+          float vOut = min(1.0, max(d3.y, d3.x + 0.01) + blur * 0.06);
+          float vig = 1.0 - smoothstep(d3.x, vOut, rad);
+          if (vig > 1e-4) {
+            float2 tuv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+            float3 photo = SampleDsoBlurred(tuv, d3.z, blur);
+            photo = max(photo - d2.w, float3(0.0, 0.0, 0.0));
+            skyRgb += photo * (vig * d1.w * dso_gain);
+          }
+        }
+      }
+    }
+  }
+
+  if ((flags & kSpaceFlagHasStars) != 0u && tile_count.x > 0u && tile_count.y > 0u) {
+    uint tx = min(uint(px.x) >> kStarTileShift, tile_count.x - 1u);
+    uint ty = min(uint(px.y) >> kStarTileShift, tile_count.y - 1u);
+    uint tileIdx = ty * tile_count.x + tx;
+    uint cnt = min(g_StarTileMeta.Load(tileIdx * 4u), kMaxStarsPerTile);
+    float2 fpx = float2(px) + 0.5;
+    bool wantSpikes = (flags & kSpaceFlagDiffraction) != 0u;
+    float resScale = clamp(float(screen_size.y) / 1080.0, 0.75, 2.5);
+    float spikeVis = 1.0 - smoothstep(0.0, 0.45, blur);
+
+    [loop]
+    for (uint s = 0u; s < cnt; ++s) {
+      uint starIdx = g_StarTileData.Load((tileIdx * kMaxStarsPerTile + s) * 4u);
+      uint off = starIdx * kStarStrideBytes;
+      float4 geom = asfloat(g_ProjStars.Load4(off + 0u));
+      float4 colM = asfloat(g_ProjStars.Load4(off + 16u));
+
+      float2 dp = fpx - geom.xy;
+      float r2 = dot(dp, dp);
+      float sigma = max(geom.z, 0.35);
+      float vmag = colM.w;
+      float bokehR = SpaceStarBokehRadius(vmag, blur, resScale);
+      float maxR = max(SpaceStarHalfExtent(vmag, sigma, bokehR, resScale) - 1.5, 2.0);
+      if (r2 >= maxR * maxR) {
+        continue;
+      }
+
+      float dist = sqrt(r2);
+      float edgeWin = 1.0 - smoothstep(maxR * 0.35, maxR, dist);
+      float sigmaEff = sigma + blur * 1.45 * resScale;
+      float inv2Sig2 = 0.5 / (sigmaEff * sigmaEff);
+      float psf = exp(-r2 * inv2Sig2);
+      if (blur > 0.01) {
+        float softScale = (sigma * sigma) / max(sigmaEff * sigmaEff, 0.25);
+        psf *= lerp(1.0, lerp(softScale, sqrt(softScale), 0.55), saturate(blur * 2.0));
+        if (blur > 0.18) {
+          float softEdge = max(sigma * 1.15, bokehR * 0.32);
+          float disc = 1.0 - smoothstep(max(bokehR - softEdge, 0.0), bokehR + softEdge, dist);
+          float ringT = saturate(dist / max(bokehR, 0.5));
+          disc *= lerp(0.90, 1.12, ringT * ringT * blur);
+          float areaNorm = (sigma * sigma) / max(bokehR * bokehR * 0.55 + sigma * sigma, 0.25);
+          float bokehNorm = lerp(areaNorm, sqrt(areaNorm), 0.58);
+          float discMix = smoothstep(0.18, 0.55, blur);
+          psf = lerp(psf, disc * bokehNorm * 1.20, discMix);
+        }
+      }
+
+      if (vmag < 2.6 && spikeVis > 0.01) {
+        psf += 0.042 * exp(-dist / (sigma * 2.25)) * spikeVis;
+        if (wantSpikes && vmag < 1.35) {
+          float spkStr = saturate((1.35 - vmag) * 0.55) * 0.040 * spikeVis;
+          float sx = exp(-abs(dp.y) * 1.85 - abs(dp.x) * 0.18);
+          float sy = exp(-abs(dp.x) * 1.85 - abs(dp.y) * 0.18);
+          psf += spkStr * (sx + sy);
+        }
+      }
+      skyRgb += colM.rgb * (geom.w * psf * edgeWin);
+    }
+  }
+
+  float cPow = clamp(contrast, 0.5, 2.0);
+  if (abs(cPow - 1.0) > 1e-3) {
+    float l0 = max(SpaceLuma(skyRgb), 1e-5);
+    float l1 = 0.12 * pow(l0 / 0.12, cPow);
+    float scaleC = clamp(l1 / l0, 0.15, 3.5);
+    skyRgb *= scaleC;
+  }
+
+  float luma = SpaceLuma(skyRgb);
+  skyRgb = max(lerp(luma.xxx, skyRgb, clamp(saturation, 0.0, 2.0)), float3(0.0, 0.0, 0.0));
+  skyRgb *= max(exposure, 0.0);
+
+  if (horizon_fade > 1e-4) {
+    float nadirFade = smoothstep(-0.85, 0.05, dirW.y);
+    skyRgb *= lerp(1.0, nadirFade, saturate(horizon_fade));
+  }
+
+  if ((flags & kSpaceFlagCoordGrid) != 0u) {
+    skyRgb += EvalCelestialGridOverlay(dirIcrsMw, dirGalMw);
+  }
+
+  return SpaceSanitizeHdr(skyRgb, 32.0);
+}
+
+bool IsSpaceSkyPortalPixel(int2 dpx) {
+  bool hit = false;
+  if ((flags & kSpaceFlagHasGbufMat) != 0u) {
+    float4 gm = g_GbufMat.Load(int3(dpx, 0));
+    uint a8 = uint(gm.a * 255.0 + 0.5);
+    if (a8 >= 144u && a8 < 255u) {
+      uint slot = a8 - 144u;
+      uint word = slot >> 5u;
+      uint bit = 1u << (slot & 31u);
+      uint maskVal = (word == 0u) ? portal_slot_mask.x
+                   : ((word == 1u) ? portal_slot_mask.y
+                   : ((word == 2u) ? portal_slot_mask.z : portal_slot_mask.w));
+      hit = ((maskVal & bit) != 0u);
+    }
+  }
+  return hit;
+}
+
+float4 SampleSpaceSkyRefl(int2 px, float2 uv, float linZ) {
+  float4 reflTap = float4(0.0, 0.0, 0.0, 0.0);
+  if ((flags & kSpaceFlagHasRefl) != 0u && refl_size.x > 0u && refl_size.y > 0u) {
+    if (refl_size.x == screen_size.x && refl_size.y == screen_size.y) {
+      reflTap = g_ReflFinal.Load(int3(px, 0));
+    } else {
+      float2 rPos = uv * float2(refl_size) - 0.5;
+      int2 basePx = int2(floor(rPos));
+      float2 fPos = rPos - float2(basePx);
+      int2 maxR = int2(int(refl_size.x) - 1, int(refl_size.y) - 1);
+      int2 maxD = int2(int(max(depth_size.x, 1u)) - 1, int(max(depth_size.y, 1u)) - 1);
+      float4 sumR = float4(0.0, 0.0, 0.0, 0.0);
+      float sumW = 0.0;
+      [unroll]
+      for (int dy = 0; dy <= 1; ++dy) {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx) {
+          int2 tp = clamp(basePx + int2(dx, dy), int2(0, 0), maxR);
+          float wB = ((dx == 0) ? (1.0 - fPos.x) : fPos.x) *
+                     ((dy == 0) ? (1.0 - fPos.y) : fPos.y);
+          int2 dtp = clamp(tp * 2, int2(0, 0), maxD);
+          float tz = g_LinearZ.Load(int3(dtp, 0));
+          float dz = abs(tz - linZ) / max(linZ * 0.04, 0.12);
+          float w = wB * ((tz < kSkyLinearZ) ? exp2(-dz * dz * 3.0) : 0.0);
+          sumR += g_ReflFinal.Load(int3(tp, 0)) * w;
+          sumW += w;
+        }
+      }
+      int2 fallbackPx = clamp(int2(uv * float2(refl_size)), int2(0, 0), maxR);
+      reflTap = (sumW > 1e-4) ? (sumR / sumW) : g_ReflFinal.Load(int3(fallbackPx, 0));
+    }
+  }
+  return reflTap;
+}
+
+float3 CompositeSpaceUnderGlass(int2 px, float2 uv, float linZ, float3 srcRgb, float3 spaceRgb,
+                                bool isSolidGlassPortal, float3 dirW, float3 glassNw, bool hasGlassN) {
+  float3 res = spaceRgb;
+  float srcLuma = SpaceLuma(srcRgb);
+  if (isSolidGlassPortal) {
+    float clarity = saturate(glass_transmission);
+    float gp = saturate(glass_preserve);
+    float rb = max(refl_blend, 0.0);
+
+    float3 tintCol = float3(1.0, 1.0, 1.0);
+    if (glass_tint < -1e-4) {
+      tintCol = lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.92, 1.12), saturate(-glass_tint));
+    } else if (glass_tint > 1e-4) {
+      tintCol = lerp(float3(1.0, 1.0, 1.0), float3(1.14, 0.95, 0.76), saturate(glass_tint));
+    }
+
+    float fFactor = 1.0;
+    if (hasGlassN && glass_fresnel > 1e-4) {
+      float ndv = saturate(abs(dot(glassNw, -dirW)));
+      float oneMinusNdv = 1.0 - ndv;
+      float fCurve = lerp(0.28, 1.45, oneMinusNdv * oneMinusNdv * oneMinusNdv);
+      fFactor = lerp(1.0, fCurve, saturate(glass_fresnel)) *
+                (1.0 + max(glass_fresnel - 1.0, 0.0) * (0.30 + 1.20 * oneMinusNdv));
+    }
+
+    float4 reflTap = SampleSpaceSkyRefl(px, uv, linZ);
+    float reflConf = saturate(reflTap.a);
+    float3 reflTerm = float3(0.0, 0.0, 0.0);
+    float reflOcc = 0.0;
+    float3 baseSurf = srcRgb;
+
+    if ((flags & kSpaceFlagHasRefl) != 0u && reflConf > 0.002) {
+      float3 reflCol = max(reflTap.rgb / max(reflConf, 1e-4), float3(0.0, 0.0, 0.0));
+      float maxR = max(refl_max_bright, 0.25);
+      float knee = maxR * 0.55;
+      float pk = max(reflCol.r, max(reflCol.g, reflCol.b));
+      if (pk > knee) {
+        float head = max(maxR - knee, 0.05);
+        float ex = pk - knee;
+        reflCol *= ((knee + (ex * head) / (ex + head)) / pk);
+      }
+      float reflGain = rb * fFactor;
+      reflTerm = reflCol * (reflConf * reflGain);
+      reflOcc = saturate(reflGain * reflConf * 0.28);
+      baseSurf = max(srcRgb - reflCol * (reflConf * 0.40), float3(0.0, 0.0, 0.0));
+    } else if (rb > 1e-4) {
+      float hiMask = smoothstep(0.015, 0.14, srcLuma);
+      reflTerm = srcRgb * (rb * fFactor * 0.65 * hiMask);
+      reflOcc = saturate(rb * fFactor * 0.18 * hiMask);
+    }
+
+    float3 transmitted = spaceRgb * tintCol * (clarity * (1.0 - reflOcc));
+    float3 glassBody = baseSurf * lerp(1.0, gp * 0.65, clarity);
+    float3 portalRgb = transmitted + reflTerm * clarity + glassBody;
+    res = lerp(srcRgb, portalRgb, smoothstep(0.0, 0.08, clarity));
+  } else if (srcLuma > 0.002 && glass_preserve > 1e-4) {
+    float occ = saturate(srcLuma * glass_preserve * 2.5);
+    res = srcRgb + spaceRgb * (1.0 - occ * 0.65);
+  }
+  return res;
+}
+    }
+
+    raw_hlsl {
+  if (dispatch_id.x >= screen_size.x || dispatch_id.y >= screen_size.y) {
+    return;
+  }
+  int2 px = int2(dispatch_id.xy);
+  float2 uv = (float2(px) + 0.5) / max(float2(screen_size), float2(1.0, 1.0));
+  int2 dpx = clamp(int2(uv * float2(depth_size)), int2(0, 0),
+                   int2(int(max(depth_size.x, 1u)) - 1, int(max(depth_size.y, 1u)) - 1));
+  float linZ = g_LinearZ.Load(int3(dpx, 0));
+  bool isOpenSky = (linZ >= kSkyLinearZ);
+  bool isGlassPortal = (!isOpenSky) && IsSpaceSkyPortalPixel(dpx);
+  if (!isOpenSky && !isGlassPortal) {
+    return;
+  }
+
+  float3 glassNw = float3(0.0, 1.0, 0.0);
+  bool hasGlassN = false;
+  if (isGlassPortal && (flags & kSpaceFlagHasGbufNormal) != 0u) {
+    float4 gn = g_GbufNormal.Load(int3(dpx, 0));
+    float3 nDec = gn.xyz * 2.0 - 1.0;
+    float nLen2 = dot(nDec, nDec);
+    if (nLen2 > 0.05) {
+      glassNw = nDec * rsqrt(nLen2);
+      hasGlassN = true;
+    }
+  }
+
+  float4 src = g_Output[px];
+  bool swapRb = (flags & kSpaceFlagSwapRb) != 0u;
+  float3 srcRgb = swapRb ? src.bgr : src.rgb;
+  float3 dirW = float3(0.0, 0.0, 1.0);
+  float3 spaceRgb = EvalSpaceSkyPixel(px, uv, isGlassPortal, glassNw, hasGlassN, dirW);
+  float3 outRgb = CompositeSpaceUnderGlass(px, uv, linZ, srcRgb, spaceRgb, isGlassPortal,
+                                           dirW, glassNw, hasGlassN);
+  if ((flags & kSpaceFlagIsUnorm) != 0u) {
+    outRgb = saturate(outRgb / (1.0 + outRgb));
+  }
+  if (swapRb) {
+    outRgb = outRgb.bgr;
+  }
+  g_Output[px] = float4(outRgb, src.a);
+    }
+}
+
+schedule Main {
+    run SpaceSkyEquirectToCube;
+    run SpaceSkyCubeMipDownsample;
+    run SpaceSkyStarClear;
+    run SpaceSkyStarBin;
+    run SpaceSkyRender;
+}

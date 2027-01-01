@@ -58,7 +58,7 @@ cbuffer AcfaPlanarResolveConstants layout(cbuffer16) {
 }
 
 cbuffer AcfaMatReflTable layout(cbuffer16) {
-    g_MatRefl : f32x4[333];
+    g_MatRefl : f32x4[444];
 }
 
 resources {
@@ -187,7 +187,7 @@ float3 EstimateFlatNormalPd(int2 dpx, float2 uv, float zC, float3 pC, float3 fal
           continue;
         }
         uint matSlot = matA8 - 144u;
-        uint matMode = (uint)round(g_MatRefl[matSlot * 3u + 0u].x);
+        uint matMode = (uint)round(g_MatRefl[matSlot * 4u + 0u].x);
         if (matMode != 4u && matMode != 5u) {
           continue;
         }
@@ -509,8 +509,8 @@ float4 LoadPlanarSlot(uint idx, int2 p, uint2 rtSz) {
     return;
   }
   uint matSlot = matA8 - 144u;
-  float4 mr0 = g_MatRefl[matSlot * 3u + 0u];
-  float4 mr1 = g_MatRefl[matSlot * 3u + 1u];
+  float4 mr0 = g_MatRefl[matSlot * 4u + 0u];
+  float4 mr1 = g_MatRefl[matSlot * 4u + 1u];
   uint matMode = (uint)round(mr0.x);
   if (matMode != 4u && matMode != 5u) {
     if (!preserveExisting) {

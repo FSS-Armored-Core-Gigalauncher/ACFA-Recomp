@@ -4,6 +4,7 @@
 #include "acfa_material_studio.h"
 #include "acfa_mission_presets.h"
 #include "acfa_point_lights.h"
+#include "acfa_space_sky.h"
 #include "acfa_workbench_ipc.h"
 
 #include <algorithm>
@@ -841,6 +842,69 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << bridge.fplus_shadow_blur_enabled.load(std::memory_order_relaxed) << '\n';
   out << "fplus_shadow_volfog="
       << bridge.fplus_shadow_volfog.load(std::memory_order_relaxed) << '\n';
+
+  out << "\n[space_sky]\n";
+  out << "space_sky_enabled=" << bridge.space_sky_enabled.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_replace_vanilla="
+      << bridge.space_sky_replace_vanilla.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_preset=" << bridge.space_sky_preset.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_obs_lat_deg=" << bridge.space_sky_obs_lat_deg.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_obs_lon_deg=" << bridge.space_sky_obs_lon_deg.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_use_live_utc="
+      << bridge.space_sky_use_live_utc.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_time_scale=" << bridge.space_sky_time_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_use_3d_parallax="
+      << bridge.space_sky_use_3d_parallax.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_obs_pc_x=" << bridge.space_sky_obs_pc_x.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_obs_pc_y=" << bridge.space_sky_obs_pc_y.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_obs_pc_z=" << bridge.space_sky_obs_pc_z.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_world_yaw_deg="
+      << bridge.space_sky_world_yaw_deg.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_world_pitch_deg="
+      << bridge.space_sky_world_pitch_deg.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_world_roll_deg="
+      << bridge.space_sky_world_roll_deg.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_exposure=" << bridge.space_sky_exposure.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_milkyway_gain="
+      << bridge.space_sky_milkyway_gain.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_dso_gain=" << bridge.space_sky_dso_gain.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_dso_scale=" << bridge.space_sky_dso_scale.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_star_gain=" << bridge.space_sky_star_gain.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_star_size=" << bridge.space_sky_star_size.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_mag_limit=" << bridge.space_sky_mag_limit.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_saturation=" << bridge.space_sky_saturation.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_glass_preserve="
+      << bridge.space_sky_glass_preserve.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_refl_blend="
+      << bridge.space_sky_refl_blend.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_glass_fresnel="
+      << bridge.space_sky_glass_fresnel.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_glass_transmission="
+      << bridge.space_sky_glass_transmission.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_glass_tint="
+      << bridge.space_sky_glass_tint.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_blur=" << bridge.space_sky_blur.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_dof_auto=" << bridge.space_sky_dof_auto.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_parallax=" << bridge.space_sky_parallax.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_contrast=" << bridge.space_sky_contrast.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_twinkle=" << bridge.space_sky_twinkle.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_horizon_fade=" << bridge.space_sky_horizon_fade.load(std::memory_order_relaxed)
+      << '\n';
+  out << "space_sky_diffraction_spikes="
+      << bridge.space_sky_diffraction_spikes.load(std::memory_order_relaxed) << '\n';
+  out << "space_sky_coord_grid=" << bridge.space_sky_coord_grid.load(std::memory_order_relaxed)
+      << '\n';
 
   if (!visual_only) {
     out << "\n[ui]\n";
@@ -1728,6 +1792,76 @@ bool LoadF6SettingsFromPath(AcfaFoundationBridge& bridge, const std::filesystem:
       ParseAndStoreUint(val, 0u, 1u, bridge.fplus_shadow_blur_enabled);
     } else if (key == "fplus_shadow_volfog") {
       ParseAndStoreUint(val, 0u, 1u, bridge.fplus_shadow_volfog);
+    } else if (key == "space_sky_enabled") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_enabled);
+    } else if (key == "space_sky_replace_vanilla") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_replace_vanilla);
+    } else if (key == "space_sky_preset") {
+      ParseAndStoreUint(val, 0u, 6u, bridge.space_sky_preset);
+    } else if (key == "space_sky_obs_lat_deg") {
+      ParseAndStoreFloat(val, -89.9f, 89.9f, bridge.space_sky_obs_lat_deg);
+    } else if (key == "space_sky_obs_lon_deg") {
+      ParseAndStoreFloat(val, -180.0f, 180.0f, bridge.space_sky_obs_lon_deg);
+    } else if (key == "space_sky_use_live_utc") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_use_live_utc);
+    } else if (key == "space_sky_time_scale") {
+      ParseAndStoreFloat(val, -30.0f, 30.0f, bridge.space_sky_time_scale);
+    } else if (key == "space_sky_use_3d_parallax") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_use_3d_parallax);
+    } else if (key == "space_sky_obs_pc_x") {
+      ParseAndStoreFloat(val, -5000.0f, 5000.0f, bridge.space_sky_obs_pc_x);
+    } else if (key == "space_sky_obs_pc_y") {
+      ParseAndStoreFloat(val, -5000.0f, 5000.0f, bridge.space_sky_obs_pc_y);
+    } else if (key == "space_sky_obs_pc_z") {
+      ParseAndStoreFloat(val, -5000.0f, 5000.0f, bridge.space_sky_obs_pc_z);
+    } else if (key == "space_sky_world_yaw_deg") {
+      ParseAndStoreFloat(val, -180.0f, 180.0f, bridge.space_sky_world_yaw_deg);
+    } else if (key == "space_sky_world_pitch_deg") {
+      ParseAndStoreFloat(val, -90.0f, 90.0f, bridge.space_sky_world_pitch_deg);
+    } else if (key == "space_sky_world_roll_deg") {
+      ParseAndStoreFloat(val, -180.0f, 180.0f, bridge.space_sky_world_roll_deg);
+    } else if (key == "space_sky_exposure") {
+      ParseAndStoreFloat(val, 0.0f, 6.0f, bridge.space_sky_exposure);
+    } else if (key == "space_sky_milkyway_gain") {
+      ParseAndStoreFloat(val, 0.0f, 6.0f, bridge.space_sky_milkyway_gain);
+    } else if (key == "space_sky_dso_gain") {
+      ParseAndStoreFloat(val, 0.0f, 6.0f, bridge.space_sky_dso_gain);
+    } else if (key == "space_sky_dso_scale") {
+      ParseAndStoreFloat(val, 0.25f, 4.0f, bridge.space_sky_dso_scale);
+    } else if (key == "space_sky_star_gain") {
+      ParseAndStoreFloat(val, 0.0f, 10.0f, bridge.space_sky_star_gain);
+    } else if (key == "space_sky_star_size") {
+      ParseAndStoreFloat(val, 0.4f, 3.0f, bridge.space_sky_star_size);
+    } else if (key == "space_sky_mag_limit") {
+      ParseAndStoreFloat(val, 1.0f, 8.5f, bridge.space_sky_mag_limit);
+    } else if (key == "space_sky_saturation") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.space_sky_saturation);
+    } else if (key == "space_sky_glass_preserve") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.space_sky_glass_preserve);
+    } else if (key == "space_sky_refl_blend") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.space_sky_refl_blend);
+    } else if (key == "space_sky_glass_fresnel") {
+      ParseAndStoreFloat(val, 0.0f, 1.5f, bridge.space_sky_glass_fresnel);
+    } else if (key == "space_sky_glass_transmission") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.space_sky_glass_transmission);
+    } else if (key == "space_sky_glass_tint") {
+      ParseAndStoreFloat(val, -1.0f, 1.0f, bridge.space_sky_glass_tint);
+    } else if (key == "space_sky_blur") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.space_sky_blur);
+    } else if (key == "space_sky_dof_auto") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_dof_auto);
+    } else if (key == "space_sky_parallax") {
+      ParseAndStoreFloat(val, 0.0f, 2.0f, bridge.space_sky_parallax);
+    } else if (key == "space_sky_contrast") {
+      ParseAndStoreFloat(val, 0.5f, 2.0f, bridge.space_sky_contrast);
+    } else if (key == "space_sky_twinkle") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.space_sky_twinkle);
+    } else if (key == "space_sky_horizon_fade") {
+      ParseAndStoreFloat(val, 0.0f, 1.0f, bridge.space_sky_horizon_fade);
+    } else if (key == "space_sky_diffraction_spikes") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_diffraction_spikes);
+    } else if (key == "space_sky_coord_grid") {
+      ParseAndStoreUint(val, 0u, 1u, bridge.space_sky_coord_grid);
     } else if (key == "ui_dev_mode") {
       if (!visual_only) {
         ParseAndStoreUint(val, 0u, 1u, g_ui_dev_mode);
@@ -2516,6 +2650,81 @@ void ResetF6SettingsToDefaults(AcfaFoundationBridge& bridge) {
       std::memory_order_relaxed);
   bridge.fplus_shadow_volfog.store(
       defaults.fplus_shadow_volfog.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_enabled.store(defaults.space_sky_enabled.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.space_sky_replace_vanilla.store(
+      defaults.space_sky_replace_vanilla.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.space_sky_preset.store(defaults.space_sky_preset.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
+  bridge.space_sky_obs_lat_deg.store(defaults.space_sky_obs_lat_deg.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.space_sky_obs_lon_deg.store(defaults.space_sky_obs_lon_deg.load(std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+  bridge.space_sky_use_live_utc.store(
+      defaults.space_sky_use_live_utc.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_time_scale.store(defaults.space_sky_time_scale.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.space_sky_use_3d_parallax.store(
+      defaults.space_sky_use_3d_parallax.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.space_sky_obs_pc_x.store(defaults.space_sky_obs_pc_x.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_obs_pc_y.store(defaults.space_sky_obs_pc_y.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_obs_pc_z.store(defaults.space_sky_obs_pc_z.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_world_yaw_deg.store(
+      defaults.space_sky_world_yaw_deg.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_world_pitch_deg.store(
+      defaults.space_sky_world_pitch_deg.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.space_sky_world_roll_deg.store(
+      defaults.space_sky_world_roll_deg.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_exposure.store(defaults.space_sky_exposure.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_milkyway_gain.store(
+      defaults.space_sky_milkyway_gain.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_dso_gain.store(defaults.space_sky_dso_gain.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_dso_scale.store(defaults.space_sky_dso_scale.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.space_sky_star_gain.store(defaults.space_sky_star_gain.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.space_sky_star_size.store(defaults.space_sky_star_size.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.space_sky_mag_limit.store(defaults.space_sky_mag_limit.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+  bridge.space_sky_saturation.store(defaults.space_sky_saturation.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
+  bridge.space_sky_glass_preserve.store(
+      defaults.space_sky_glass_preserve.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_refl_blend.store(
+      defaults.space_sky_refl_blend.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_glass_fresnel.store(
+      defaults.space_sky_glass_fresnel.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_glass_transmission.store(
+      defaults.space_sky_glass_transmission.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.space_sky_glass_tint.store(
+      defaults.space_sky_glass_tint.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_blur.store(defaults.space_sky_blur.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+  bridge.space_sky_dof_auto.store(defaults.space_sky_dof_auto.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_parallax.store(defaults.space_sky_parallax.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_contrast.store(defaults.space_sky_contrast.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+  bridge.space_sky_twinkle.store(defaults.space_sky_twinkle.load(std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+  bridge.space_sky_horizon_fade.store(
+      defaults.space_sky_horizon_fade.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  bridge.space_sky_diffraction_spikes.store(
+      defaults.space_sky_diffraction_spikes.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  bridge.space_sky_coord_grid.store(defaults.space_sky_coord_grid.load(std::memory_order_relaxed),
+                                    std::memory_order_relaxed);
 }
 
 void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
@@ -2530,6 +2739,7 @@ void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
         snap.in_mission ? snap.map_id : "garage",
         snap.in_mission ? snap.map_name : "Garage / Menu", bridge);
     AcfaMaterialStudioManager::Get().EnsureLoaded(bridge);
+    AcfaSpaceSkyManager::Get().EnsureLoaded(bridge);
   }
 }
 
@@ -2735,6 +2945,7 @@ PresetLoadTier ApplyVisualPresetFor(std::string_view mission_id, std::string_vie
       map_id.empty() ? "garage" : map_id,
       map_info ? map_info->map_name : (map_id.empty() ? "Garage / Menu" : map_id), bridge);
   AcfaCubemapManager::Get().EnsureLoaded(bridge);
+  AcfaSpaceSkyManager::Get().EnsureLoaded(bridge);
   AcfaMaterialStudioManager::Get().PublishToBridge(bridge);
   return tier;
 }
@@ -5177,6 +5388,204 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
                 act_tot, act_cus, act_nat, act_sh, tx, ty);
           } else {
             ImGui::TextDisabled("Forward+: Standby (0 active lights)");
+          }
+          ImGui::PopID();
+        }
+
+        if (ImGui::CollapsingHeader("Real-Space Observatory Skybox (ICRS J2000 / Galactic)")) {
+          ImGui::PushID("space_sky");
+          bool ss_on = bridge->space_sky_enabled.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Enable Real-Space Skybox (B7 Observatory)", &ss_on)) {
+            bridge->space_sky_enabled.store(ss_on ? 1u : 0u, std::memory_order_relaxed);
+            if (ss_on) {
+              AcfaSpaceSkyManager::Get().EnsureLoaded(bridge);
+            }
+          }
+          ImGui::SetItemTooltip(
+              "Replaces empty deep-space sky pixels (e.g. B7 orbital void) with exact ICRS J2000 "
+              "<-> Galactic coordinates, ESO eso0932a Milky Way (CC BY 4.0), NASA/STScI/ESO "
+              "deep-sky photography, and 9,096 real Yale BSC5 stars.");
+          if (ss_on) {
+            AcfaSpaceSkyManager::Get().EnsureLoaded(bridge);
+          }
+          bool ss_rep = bridge->space_sky_replace_vanilla.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Replace Vanilla Skybox Dome (Outdoor Maps)", &ss_rep)) {
+            bridge->space_sky_replace_vanilla.store(ss_rep ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Not needed on B7 (which has no skybox dome). Enable on outdoor missions to skip "
+              "the vanilla sky dome and view real space anywhere.");
+
+          int ss_preset = static_cast<int>(
+              std::min(bridge->space_sky_preset.load(std::memory_order_relaxed), 6u));
+          const char* ss_presets[] = {
+              "0: Galactic Core Observatory (B7 Default)",
+              "1: Earth Orbit — Live Real-Time UTC Sidereal",
+              "2: Andromeda (M31) & Perseus Arm",
+              "3: Orion Spur — 3D Parallax (200 pc)",
+              "4: Magellanic Southern Sky (LMC & Carina)",
+              "5: Galactic Halo (+2,500 pc Above Disk)",
+              "6: Custom Astronomical Coordinates",
+          };
+          if (ImGui::Combo("Astronomical Viewpoint", &ss_preset, ss_presets, 7)) {
+            bridge->space_sky_preset.store(static_cast<uint32_t>(ss_preset),
+                                           std::memory_order_relaxed);
+          }
+
+          if (ss_preset == 1 || ss_preset == 6) {
+            SliderFloatWithRevert("Observer Latitude (deg)", bridge->space_sky_obs_lat_deg,
+                                  defs.space_sky_obs_lat_deg.load(std::memory_order_relaxed),
+                                  -89.9f, 89.9f, "%.2f deg");
+            SliderFloatWithRevert("Observer Longitude (deg)", bridge->space_sky_obs_lon_deg,
+                                  defs.space_sky_obs_lon_deg.load(std::memory_order_relaxed),
+                                  -180.0f, 180.0f, "%.2f deg");
+            if (ss_preset == 6) {
+              bool live_utc = bridge->space_sky_use_live_utc.load(std::memory_order_relaxed) != 0u;
+              if (ImGui::Checkbox("Use Live System UTC Clock (GMST -> LST)", &live_utc)) {
+                bridge->space_sky_use_live_utc.store(live_utc ? 1u : 0u, std::memory_order_relaxed);
+              }
+              bool use_3d =
+                  bridge->space_sky_use_3d_parallax.load(std::memory_order_relaxed) != 0u;
+              if (ImGui::Checkbox("Enable 3D Galactic Parsec Parallax", &use_3d)) {
+                bridge->space_sky_use_3d_parallax.store(use_3d ? 1u : 0u,
+                                                        std::memory_order_relaxed);
+              }
+              if (use_3d) {
+                SliderFloatWithRevert("Observer ICRS X (pc)", bridge->space_sky_obs_pc_x,
+                                      defs.space_sky_obs_pc_x.load(std::memory_order_relaxed),
+                                      -3000.0f, 3000.0f, "%.1f pc");
+                SliderFloatWithRevert("Observer ICRS Y (pc)", bridge->space_sky_obs_pc_y,
+                                      defs.space_sky_obs_pc_y.load(std::memory_order_relaxed),
+                                      -3000.0f, 3000.0f, "%.1f pc");
+                SliderFloatWithRevert("Observer ICRS Z (pc)", bridge->space_sky_obs_pc_z,
+                                      defs.space_sky_obs_pc_z.load(std::memory_order_relaxed),
+                                      -3000.0f, 3000.0f, "%.1f pc");
+              }
+            }
+          }
+
+          SliderFloatWithRevert("Orbital Rotation Rate (deg/s)", bridge->space_sky_time_scale,
+                                defs.space_sky_time_scale.load(std::memory_order_relaxed), -10.0f,
+                                10.0f, "%.3f deg/s", 0,
+                                "0 = locked sidereal sky; positive/negative drifts slowly.");
+          ImGui::Separator();
+          ImGui::TextDisabled("Map World Alignment & Photometry:");
+          SliderFloatWithRevert("World Yaw (deg)", bridge->space_sky_world_yaw_deg,
+                                defs.space_sky_world_yaw_deg.load(std::memory_order_relaxed),
+                                -180.0f, 180.0f, "%.1f deg");
+          SliderFloatWithRevert("World Pitch (deg)", bridge->space_sky_world_pitch_deg,
+                                defs.space_sky_world_pitch_deg.load(std::memory_order_relaxed),
+                                -90.0f, 90.0f, "%.1f deg");
+          SliderFloatWithRevert("World Roll (deg)", bridge->space_sky_world_roll_deg,
+                                defs.space_sky_world_roll_deg.load(std::memory_order_relaxed),
+                                -180.0f, 180.0f, "%.1f deg");
+          SliderFloatWithRevert("HDR Exposure", bridge->space_sky_exposure,
+                                defs.space_sky_exposure.load(std::memory_order_relaxed), 0.0f, 4.0f);
+          SliderFloatWithRevert("Milky Way Gain (ESO)", bridge->space_sky_milkyway_gain,
+                                defs.space_sky_milkyway_gain.load(std::memory_order_relaxed), 0.0f,
+                                4.0f);
+          SliderFloatWithRevert("Deep-Sky Photos Gain", bridge->space_sky_dso_gain,
+                                defs.space_sky_dso_gain.load(std::memory_order_relaxed), 0.0f, 4.0f);
+          SliderFloatWithRevert("DSO Angular Scale", bridge->space_sky_dso_scale,
+                                defs.space_sky_dso_scale.load(std::memory_order_relaxed), 0.5f,
+                                3.0f, "%.2fx", 0, "1.00x = mathematically true sky angular diameter");
+          SliderFloatWithRevert("Starfield Flux Gain (BSC5)", bridge->space_sky_star_gain,
+                                defs.space_sky_star_gain.load(std::memory_order_relaxed), 0.0f,
+                                5.0f);
+          SliderFloatWithRevert("Star PSF Size", bridge->space_sky_star_size,
+                                defs.space_sky_star_size.load(std::memory_order_relaxed), 0.5f,
+                                2.5f);
+          SliderFloatWithRevert("Magnitude Limit (V)", bridge->space_sky_mag_limit,
+                                defs.space_sky_mag_limit.load(std::memory_order_relaxed), 2.0f,
+                                7.5f, "%.2f mag", 0, "6.50 = dark-site naked eye limit");
+          SliderFloatWithRevert("Color Saturation", bridge->space_sky_saturation,
+                                defs.space_sky_saturation.load(std::memory_order_relaxed), 0.0f,
+                                2.0f);
+          SliderFloatWithRevert("Deep-Space Contrast", bridge->space_sky_contrast,
+                                defs.space_sky_contrast.load(std::memory_order_relaxed), 0.5f, 2.0f,
+                                "%.2f", 0,
+                                "1.00 = linear calibrated; >1 deepens dark dust rifts & core punch.");
+
+          ImGui::Separator();
+          ImGui::TextDisabled("Window Glass, Reflections & Optics (SSR / RT / DoF):");
+          SliderFloatWithRevert("Reflection Blend (SSR / RT)", bridge->space_sky_refl_blend,
+                                defs.space_sky_refl_blend.load(std::memory_order_relaxed), 0.0f,
+                                2.0f, "%.2fx", 0,
+                                "Blends live SSR or DXR RT window reflections directly over deep "
+                                "space (0 = clear space, 1 = physical glass, 2 = strong mirror).");
+          SliderFloatWithRevert("Glass Fresnel Curve", bridge->space_sky_glass_fresnel,
+                                defs.space_sky_glass_fresnel.load(std::memory_order_relaxed), 0.0f,
+                                1.5f, "%.2f", 0,
+                                "Physical Schlick Fresnel: clearer straight-on, stronger reflections "
+                                "at grazing angles (0 = uniform across angle).");
+          SliderFloatWithRevert("Glass Clarity / Transmission",
+                                bridge->space_sky_glass_transmission,
+                                defs.space_sky_glass_transmission.load(std::memory_order_relaxed),
+                                0.0f, 1.0f, "%.2f", 0,
+                                "0 = opaque original window, 1 = crystal-clear space viewport.");
+          SliderFloatWithRevert("Glass Surface / Grime", bridge->space_sky_glass_preserve,
+                                defs.space_sky_glass_preserve.load(std::memory_order_relaxed), 0.0f,
+                                2.0f, "%.2f", 0,
+                                "Preserves physical window surface body/grime and open-sky "
+                                "translucent glow.");
+          SliderFloatWithRevert("Glass Tint (Cool <-> Warm)", bridge->space_sky_glass_tint,
+                                defs.space_sky_glass_tint.load(std::memory_order_relaxed), -1.0f,
+                                1.0f, "%.2f", 0,
+                                "Subtle armored glass tint: negative = cool cyan, positive = warm "
+                                "gold visor.");
+          SliderFloatWithRevert("Optical Blur / DoF Match", bridge->space_sky_blur,
+                                defs.space_sky_blur.load(std::memory_order_relaxed), 0.0f, 1.0f,
+                                "%.2f", 0,
+                                "Cinematic lens defocus: softens Milky Way & DSO mipmaps and turns "
+                                "stars into soft circular bokeh discs.");
+          bool ss_dof_auto = bridge->space_sky_dof_auto.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Auto-Match Scene Depth of Field", &ss_dof_auto)) {
+            bridge->space_sky_dof_auto.store(ss_dof_auto ? 1u : 0u, std::memory_order_relaxed);
+          }
+          ImGui::SetItemTooltip(
+              "Automatically adds extra optical defocus matching AC:FA's live far-field DoF.");
+          SliderFloatWithRevert("3D Depth Parallax", bridge->space_sky_parallax,
+                                defs.space_sky_parallax.load(std::memory_order_relaxed), 0.0f, 2.0f,
+                                "%.2fx", 0,
+                                "Real BSC5-distance-weighted multi-layer star/DSO/Milky-Way "
+                                "parallax + armored-glass refraction as your NEXT moves (0 = exact "
+                                "static infinity).");
+          SliderFloatWithRevert("Star Scintillation / Twinkle", bridge->space_sky_twinkle,
+                                defs.space_sky_twinkle.load(std::memory_order_relaxed), 0.0f, 1.0f,
+                                "%.2f", 0,
+                                "Subtle per-star optical scintillation shimmer (0 = vacuum still).");
+          SliderFloatWithRevert("Nadir Horizon Fade", bridge->space_sky_horizon_fade,
+                                defs.space_sky_horizon_fade.load(std::memory_order_relaxed), 0.0f,
+                                1.0f);
+
+          bool ss_spikes =
+              bridge->space_sky_diffraction_spikes.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("Optical Diffraction Spikes (V < 1.35)", &ss_spikes)) {
+            bridge->space_sky_diffraction_spikes.store(ss_spikes ? 1u : 0u,
+                                                       std::memory_order_relaxed);
+          }
+          ImGui::SameLine();
+          bool ss_grid = bridge->space_sky_coord_grid.load(std::memory_order_relaxed) != 0u;
+          if (ImGui::Checkbox("ICRS + Galactic Grid", &ss_grid)) {
+            bridge->space_sky_coord_grid.store(ss_grid ? 1u : 0u, std::memory_order_relaxed);
+          }
+
+          if (ImGui::SmallButton("Reload Space Assets")) {
+            AcfaSpaceSkyManager::Get().ReloadAssets(bridge);
+          }
+          const bool ss_active =
+              bridge->space_sky_active_this_frame.load(std::memory_order_relaxed) != 0u;
+          const uint32_t ss_stars =
+              bridge->space_sky_star_count.load(std::memory_order_relaxed);
+          const uint32_t ss_dsos = bridge->space_sky_dso_count.load(std::memory_order_relaxed);
+          const bool ss_mw = bridge->space_sky_mw_ready.load(std::memory_order_relaxed) != 0u;
+          ImGui::SameLine();
+          if (ss_active) {
+            ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                               "Active | MW:%s | Stars:%u | DSOs:%u", ss_mw ? "ESO" : "Analytic",
+                               ss_stars, ss_dsos);
+          } else {
+            ImGui::TextDisabled("%s", AcfaSpaceSkyManager::Get().GetStatusText().c_str());
           }
           ImGui::PopID();
         }
@@ -9731,6 +10140,24 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
               "shadowing or uneven baked shading on map geometry (e.g. B7 pillars).");
         }
 
+        // Per-surface Real-Space Observatory Window Portal toggle
+        {
+          bool space_portal =
+              (e.flags & rex::gpu::AcfaMaterialOverrideEntry::kFlagSpaceSkyPortal) != 0u;
+          if (ImGui::Checkbox("Space Sky Window Portal (See-Through to Deep Space)", &space_portal)) {
+            if (space_portal) {
+              e.flags |= rex::gpu::AcfaMaterialOverrideEntry::kFlagSpaceSkyPortal;
+            } else {
+              e.flags &= ~rex::gpu::AcfaMaterialOverrideEntry::kFlagSpaceSkyPortal;
+            }
+            changed = true;
+          }
+          ImGui::SetItemTooltip(
+              "Marks solid Z-writing exterior glass panels (e.g. B7 tunnel & atrium windows) so "
+              "the Real-Space Observatory renders the Milky Way, stars & deep-sky photos right "
+              "through the glass while preserving its reflections and highlights.");
+        }
+
         // One-Click Surface Material Presets
         ImGui::SeparatorText("Quick Material Presets");
         if (ImGui::SmallButton("Reflective Glass")) {
@@ -10129,6 +10556,39 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
                 "0.00 = full bumped normals (wavy hammered metal), 0.55 = default stabilized, "
                 "1.00 = razor-flat architectural glass/mirror plane.");
 
+            if (eff_mode == 3u) {
+              ImGui::SeparatorText("RT Reflection Angle & Orientation");
+              int rtr_om = static_cast<int>(std::min<uint8_t>(e.refl_orient_mode, 2u));
+              const char* kRtrOrientModes[] = {"Auto (Surface Angle)", "Force Vertical Wall",
+                                               "Force Horizontal Floor"};
+              if (ImGui::Combo("RT Orientation##rtr_om", &rtr_om, kRtrOrientModes, 3)) {
+                e.refl_orient_mode = static_cast<uint8_t>(rtr_om);
+                changed = true;
+              }
+              ImGui::SetItemTooltip(
+                  "Override the virtual mirror normal for this surface's RT reflections "
+                  "(e.g. Force Vertical Wall turns angled windows into straight wall mirrors).");
+              changed |= ImGui::SliderFloat("Reflection Pitch / Tilt##rtr_pitch",
+                                            &e.refl_pitch_deg, -60.0f, 60.0f, "%+.1f deg");
+              ImGui::SetItemTooltip(
+                  "Tilts the RT reflection angle up (+) or down (-) on this surface.");
+              changed |= ImGui::SliderFloat("Reflection Yaw##rtr_yaw", &e.refl_yaw_deg, -90.0f,
+                                            90.0f, "%+.1f deg");
+              ImGui::SetItemTooltip(
+                  "Rotates the RT reflection angle horizontally left/right around world Up.");
+              changed |= ImGui::SliderFloat("Reflection Roll / Orient##rtr_roll", &e.refl_roll_deg,
+                                            -180.0f, 180.0f, "%+.1f deg");
+              ImGui::SetItemTooltip(
+                  "Rotates the RT reflection image orientation around the mirror axis.");
+              if (ImGui::SmallButton("Reset RT Angles##rtr_angles")) {
+                e.refl_orient_mode = 0u;
+                e.refl_pitch_deg = 0.0f;
+                e.refl_yaw_deg = 0.0f;
+                e.refl_roll_deg = 0.0f;
+                changed = true;
+              }
+            }
+
             bool use_tint_ov = (e.refl_tint_override >= 0.0f);
             if (ImGui::Checkbox("Override Reflection Tint", &use_tint_ov)) {
               e.refl_tint_override = use_tint_ov ? 0.0f : -1.0f;
@@ -10175,6 +10635,10 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
                 e.refl_normal_flatten = 0.55f;
                 e.refl_ssr_thickness = 0.0f;
                 e.glass_refl_boost = 0.0f;
+                e.refl_orient_mode = 0u;
+                e.refl_pitch_deg = 0.0f;
+                e.refl_yaw_deg = 0.0f;
+                e.refl_roll_deg = 0.0f;
                 changed = true;
               }
               ImGui::TreePop();

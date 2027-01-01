@@ -59,6 +59,7 @@ cbuffer AcfaRubiconAaPrepConstants layout(cbuffer16) {
     cur_to_prev_clip      : f32x4x4;
     cur_jitter_px         : f32x2;
     prev_jitter_px        : f32x2;
+    space_sky_portal_mask : u32x4;
 }
 
 cbuffer AcfaRubiconAaResolveConstants layout(cbuffer16) {
@@ -97,6 +98,7 @@ resources {
     import g_SceneDepth      : Tex2D<R32F,    Depth<StandardZ>> state(SRV, restore: SRV);
     import g_DynVel          : Tex2D<RG16F,   Color<LinearHDR>> state(SRV, restore: SRV);
     import g_DynVelDepth     : Tex2D<R32F,    Depth<StandardZ>> state(SRV, restore: SRV);
+    import g_GbufMat         : Tex2D<RGBA8_UNORM, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_AreaTex         : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_SearchTex       : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
     import g_Edges           : Tex2D<RGBA16F, Color<LinearHDR>> state(SRV, restore: SRV);
@@ -590,7 +592,7 @@ pass SmaaBlend : compute(8, 8, 1) {
 // ============================================================================
 pass RubiconAaPrep : compute(8, 8, 1) {
     cbuf(AcfaRubiconAaPrepConstants);
-    reads(g_SceneColor, g_PreVfxColor, g_SceneDepth, g_Mv[prev], g_LinZ[prev], g_DynVel, g_DynVelDepth);
+    reads(g_SceneColor, g_PreVfxColor, g_SceneDepth, g_Mv[prev], g_LinZ[prev], g_DynVel, g_DynVelDepth, g_GbufMat);
     writes(g_DualAux, g_Mv[curr], g_LinZ[curr], g_RawDepthOut);
     samplers(sClampLinear, sClampPoint);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
@@ -610,6 +612,25 @@ static const uint kFlagWantReactive = (1u << 7);
 static const uint kFlagSingleTileDepth = (1u << 8);
 static const uint kFlagCopyDlssColorIn = (1u << 9);
 static const uint kFlagSkipRawDepthWrite = (1u << 10);
+static const uint kFlagHasSpaceSkyPortals = (1u << 11);
+
+bool IsAaSpaceSkyPortalPixel(int2 dpx) {
+  bool hit = false;
+  if ((flags & kFlagHasSpaceSkyPortals) != 0u) {
+    float4 gm = g_GbufMat.Load(int3(dpx, 0));
+    uint a8 = uint(gm.a * 255.0 + 0.5);
+    if (a8 >= 144u && a8 < 255u) {
+      uint slot = a8 - 144u;
+      uint word = slot >> 5u;
+      uint bit = 1u << (slot & 31u);
+      uint maskVal = (word == 0u) ? space_sky_portal_mask.x
+                   : ((word == 1u) ? space_sky_portal_mask.y
+                   : ((word == 2u) ? space_sky_portal_mask.z : space_sky_portal_mask.w));
+      hit = ((maskVal & bit) != 0u);
+    }
+  }
+  return hit;
+}
 
 groupshared float gs_rawZ[10][10];
 
@@ -722,7 +743,11 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
 
   float2 mvUvSrc = (float2(bestPx) + 0.5) * invDepthSize;
   float2 mvUvUnjit = mvUvSrc - cur_jitter_px * invDepthSize;
-  float reprojRawZ = IsSkyDepth(bestRaw, isReversed) ? (isReversed ? 1e-5 : 0.99999) : bestRaw;
+  bool centerIsPortal = (!isSky) && IsAaSpaceSkyPortalPixel(depthPx);
+  bool bestIsSky = IsSkyDepth(bestRaw, isReversed);
+  bool bestIsPortal = (!bestIsSky) && IsAaSpaceSkyPortalPixel(bestPx);
+  bool bestIsSkyOrPortal = bestIsSky || bestIsPortal;
+  float reprojRawZ = bestIsSkyOrPortal ? (isReversed ? 1e-5 : 0.99999) : bestRaw;
 
   float2 staticMv = float2(0.0, 0.0);
   float4 clipPos = float4(mvUvUnjit.x * 2.0 - 1.0, 1.0 - mvUvUnjit.y * 2.0, reprojRawZ, 1.0);
@@ -741,7 +766,7 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
   float isDynamic = 0.0;
   float disocc = 0.0;
 
-  if (hasDynVel && !IsSkyDepth(bestRaw, isReversed)) {
+  if (hasDynVel && !bestIsSkyOrPortal) {
     float2 dynMv = g_DynVel.Load(int3(bestPx, 0));
     if (dynMv.x != 0.0 || dynMv.y != 0.0) {
       float dynZ = g_DynVelDepth.Load(int3(bestPx, 0));
@@ -761,6 +786,11 @@ float LoadDepthSeamSafe(int2 px, bool isReversed) {
         }
       }
     }
+  }
+
+  if (centerIsPortal) {
+    isSky = true;
+    rawCenter = isReversed ? 0.0 : 1.0;
   }
 
   if ((flags & kFlagDlssMinimal) != 0u) {

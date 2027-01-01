@@ -45,6 +45,9 @@ This project (`ACFA-Recomp`) is licensed under the **BSD 3-Clause License** (see
 | **Vulkan-Headers** | KhronosGroup/Vulkan-Headers | `Apache-2.0 OR MIT` | Vulkan backend headers | [licenses/Vulkan-Headers/LICENSE.md](licenses/Vulkan-Headers/LICENSE.md) |
 | **VulkanMemoryAllocator** | GPUOpen-LibrariesAndSDKs/VMA | `MIT` | Vulkan backend allocator | [licenses/VulkanMemoryAllocator/LICENSE.txt](licenses/VulkanMemoryAllocator/LICENSE.txt) |
 | **xxHash** | Cyan4973/xxHash | `BSD-2-Clause` | Fast hashing | [licenses/xxHash/LICENSE](licenses/xxHash/LICENSE) |
+| **Yale Bright Star Catalog (BSC5, 5th Revised Ed. / CDS V/50)** | D. Hoffleit & W. H. Warren Jr. (Yale / CDS) | Public Domain (`CC0` / factual astrometric data) | Baked 9,096-star catalog (`config/space_sky/bsc5.acfastar`) | [config/space_sky/ATTRIBUTIONS.txt](config/space_sky/ATTRIBUTIONS.txt) |
+| **ESO GigaGalaxy Zoom 360° Milky Way (`eso0932a`) & LMC** | ESO / S. Brunier; ESO / B. Bardon | `CC-BY-4.0` | Real-Space Observatory skybox (`config/space_sky/milkyway_eso0932a.jpg`, `dso/lmc_magellanic.jpg`) | https://creativecommons.org/licenses/by/4.0/ & [config/space_sky/ATTRIBUTIONS.txt](config/space_sky/ATTRIBUTIONS.txt) |
+| **NASA / ESA / CSA / STScI Hubble & JWST Deep-Sky Imagery** (`heic1112f`, `heic0601a`, `heic0707a`, `weic2216a`, `heic0506a`, `opo0328a`, `heic1808a`) | NASA, ESA, CSA, STScI, NOIRLab (see `ATTRIBUTIONS.txt` for per-image credits) | Public Domain (NASA/STScI) / `CC-BY-4.0` (ESA/Hubble, ESA/Webb) | WCS-registered deep-sky photography (`config/space_sky/dso/*.jpg`) | https://creativecommons.org/licenses/by/4.0/ & [config/space_sky/ATTRIBUTIONS.txt](config/space_sky/ATTRIBUTIONS.txt) |
 
 ---
 

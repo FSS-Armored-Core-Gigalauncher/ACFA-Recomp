@@ -163,7 +163,7 @@ cbuffer AcfaRtAlbedoBlitConstants layout(cbuffer16) {
 }
 
 cbuffer AcfaMatReflTable layout(cbuffer16) {
-    g_MatRefl : f32x4[333];
+    g_MatRefl : f32x4[444];
 }
 
 resources {
@@ -508,8 +508,8 @@ float3 ReconstructGeomNormalAndPlanarity(int2 depthPx, float zC, float2 invDepth
   uint matA8 = (uint)round(saturate(matMask) * 255.0);
   bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
   uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
-  float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
-  float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+  float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 4u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+  float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 4u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
   uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
   bool wantSsrPx = (matMode == 2u) || (matMode == 3u && fallbackRtr) || (matMode == 0u && globalSsr);
 
@@ -1885,16 +1885,16 @@ float4 ReduceOct2x2(float4 a, float4 b, float4 c, float4 d) {
 }
 
 // ============================================================================
-// Pass 8: 1-Dispatch 128x128 6-Mip Diffuse Albedo Slice Blit -> Texture2DArray
+// Pass 8: 1-Dispatch 256x256 6-Mip Diffuse Albedo Slice Blit -> Texture2DArray
 // Copies a live X360 tf0 diffuse texture into our owned 512-slice RT Albedo Array
-// (sRGB->Linear + 6-mip box pyramid in 1 dispatch, 0 guest-cache eviction risk!).
+// (sRGB->Linear + 6-mip box pyramid 256..8 in 1 dispatch, 0 guest-cache eviction risk!).
 // ============================================================================
 pass RtAlbedoBlit : compute(16, 16, 1) {
     cbuf(AcfaRtAlbedoBlitConstants);
     reads(g_AlbedoSrc @t0);
     writes(g_AlbedoOut.mip[0..5]);
     samplers(sAlbClampLinear @s0);
-    dispatch(4, 4, 1);
+    dispatch(8, 8, 1);
     ipc_slot("acfa_rt_albedo_blit_cs");
     bytecode_sym("kAcfaRtAlbedoBlitCS");
     bytecode_file("acfa_rt_albedo_blit_cs.h");
@@ -1905,13 +1905,15 @@ groupshared float4 gs_alb[16][16];
 float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
   float4 res = float4(0.32, 0.32, 0.34, 1.0);
   if (!clearNeutral) {
-    float2 uv = (float2(p) + 0.5) * (1.0 / 128.0);
+    float2 uv = (float2(p) + 0.5) * (1.0 / 256.0);
     float4 c = g_AlbedoSrc.SampleLevel(sAlbClampLinear, uv, 0.0);
     c = all(isfinite(c)) ? saturate(c) : float4(0.32, 0.32, 0.34, 1.0);
     if (toLinear) {
       c.rgb = pow(max(c.rgb, float3(0.0, 0.0, 0.0)), 2.2);
     }
-    res = c;
+    // Always stamp alpha = 1.0 on populated slices so RtrTrace can unambiguously distinguish
+    // populated slices (a > 0.5) from zero-initialized unpopulated slices (0,0,0,0).
+    res = float4(c.rgb, 1.0);
   }
   return res;
 }
@@ -1927,7 +1929,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
   float4 s10 = SampleAlbedoTex(base0 + uint2(1u, 0u), clearNeutral, toLinear);
   float4 s01 = SampleAlbedoTex(base0 + uint2(0u, 1u), clearNeutral, toLinear);
   float4 s11 = SampleAlbedoTex(base0 + uint2(1u, 1u), clearNeutral, toLinear);
-  if (base0.x + 1u < 128u && base0.y + 1u < 128u) {
+  if (base0.x + 1u < 256u && base0.y + 1u < 256u) {
     g_AlbedoOut_mip0[uint3(base0 + uint2(0u, 0u), sl)] = s00;
     g_AlbedoOut_mip0[uint3(base0 + uint2(1u, 0u), sl)] = s10;
     g_AlbedoOut_mip0[uint3(base0 + uint2(0u, 1u), sl)] = s01;
@@ -1935,7 +1937,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
   }
 
   float4 m1 = (s00 + s10 + s01 + s11) * 0.25;
-  if (dispatch_id.x < 64u && dispatch_id.y < 64u) {
+  if (dispatch_id.x < 128u && dispatch_id.y < 128u) {
     g_AlbedoOut_mip1[uint3(dispatch_id.xy, sl)] = m1;
   }
   gs_alb[group_thread_id.y][group_thread_id.x] = m1;
@@ -1948,7 +1950,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
                  gs_alb[group_thread_id.y + 1u][group_thread_id.x + 1u]) * 0.25;
     gs_alb[group_thread_id.y][group_thread_id.x] = m2;
     uint2 p2 = dispatch_id.xy >> 1u;
-    if (p2.x < 32u && p2.y < 32u) {
+    if (p2.x < 64u && p2.y < 64u) {
       g_AlbedoOut_mip2[uint3(p2, sl)] = m2;
     }
   }
@@ -1961,7 +1963,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
                  gs_alb[group_thread_id.y + 2u][group_thread_id.x + 2u]) * 0.25;
     gs_alb[group_thread_id.y][group_thread_id.x] = m3;
     uint2 p3 = dispatch_id.xy >> 2u;
-    if (p3.x < 16u && p3.y < 16u) {
+    if (p3.x < 32u && p3.y < 32u) {
       g_AlbedoOut_mip3[uint3(p3, sl)] = m3;
     }
   }
@@ -1974,7 +1976,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
                  gs_alb[group_thread_id.y + 4u][group_thread_id.x + 4u]) * 0.25;
     gs_alb[group_thread_id.y][group_thread_id.x] = m4;
     uint2 p4 = dispatch_id.xy >> 3u;
-    if (p4.x < 8u && p4.y < 8u) {
+    if (p4.x < 16u && p4.y < 16u) {
       g_AlbedoOut_mip4[uint3(p4, sl)] = m4;
     }
   }
@@ -1983,7 +1985,7 @@ float4 SampleAlbedoTex(uint2 p, bool clearNeutral, bool toLinear) {
   if (group_thread_id.x == 0u && group_thread_id.y == 0u) {
     float4 m5 = (gs_alb[0][0] + gs_alb[0][8] + gs_alb[8][0] + gs_alb[8][8]) * 0.25;
     uint2 p5 = dispatch_id.xy >> 4u;
-    if (p5.x < 4u && p5.y < 4u) {
+    if (p5.x < 8u && p5.y < 8u) {
       g_AlbedoOut_mip5[uint3(p5, sl)] = m5;
     }
   }

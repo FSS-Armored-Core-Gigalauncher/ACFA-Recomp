@@ -252,6 +252,17 @@ bool AcfaMaterialStudioManager::LoadFromPathLocked(const std::filesystem::path& 
       ParseFloatSafe(v, cur.entry.refl_normal_flatten);
     } else if (k == "refl_ssr_thickness") {
       ParseFloatSafe(v, cur.entry.refl_ssr_thickness);
+    } else if (k == "refl_orient_mode") {
+      uint32_t om = 0u;
+      if (ParseU32Safe(v, om)) {
+        cur.entry.refl_orient_mode = static_cast<uint8_t>(om <= 2u ? om : 0u);
+      }
+    } else if (k == "refl_pitch_deg") {
+      ParseFloatSafe(v, cur.entry.refl_pitch_deg);
+    } else if (k == "refl_yaw_deg") {
+      ParseFloatSafe(v, cur.entry.refl_yaw_deg);
+    } else if (k == "refl_roll_deg") {
+      ParseFloatSafe(v, cur.entry.refl_roll_deg);
     } else if (k == "cubemap_name") {
       cur.cubemap_name = v;
     } else if (k == "cubemap_mode") {
@@ -334,6 +345,10 @@ bool AcfaMaterialStudioManager::SaveToDisk(std::filesystem::path* out_path) {
       out << "refl_tint_override=" << e.refl_tint_override << "\n";
       out << "refl_normal_flatten=" << e.refl_normal_flatten << "\n";
       out << "refl_ssr_thickness=" << e.refl_ssr_thickness << "\n";
+      out << "refl_orient_mode=" << static_cast<uint32_t>(e.refl_orient_mode) << "\n";
+      out << "refl_pitch_deg=" << e.refl_pitch_deg << "\n";
+      out << "refl_yaw_deg=" << e.refl_yaw_deg << "\n";
+      out << "refl_roll_deg=" << e.refl_roll_deg << "\n";
       if (!m.cubemap_name.empty()) {
         out << "cubemap_name=" << m.cubemap_name << "\n";
         out << "cubemap_mode=" << static_cast<uint32_t>(e.cubemap_mode) << "\n";

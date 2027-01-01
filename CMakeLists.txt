@@ -65,9 +65,9 @@ add_library(acfa_common OBJECT ${ACFA_HOST_SOURCES})
 rexglue_setup_host_library(acfa_common)
 
 if (WIN32)
-  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
+  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
 else ()
-  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
+  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
 endif ()
 
 rexglue_setup_target(acfa)
@@ -160,6 +160,9 @@ add_custom_command(TARGET acfa POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/config/pointlights"
     "$<TARGET_FILE_DIR:acfa>/config/pointlights"
+  COMMAND ${CMAKE_COMMAND} -E copy_directory
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/space_sky"
+    "$<TARGET_FILE_DIR:acfa>/config/space_sky"
   COMMENT "Deploying runtime config files for acfa"
   VERBATIM
 )

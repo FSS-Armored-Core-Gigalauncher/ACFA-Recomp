@@ -145,6 +145,8 @@ cbuffer AcfaRtrTraceConstants layout(cbuffer16) {
     sun_color_rgb      : f32x4;
     sky_ambient_rgb    : f32x4;
     ground_ambient_rgb : f32x4;
+    fill_dir_world     : f32x4;
+    fill_color_rgb     : f32x4;
     view_row0          : f32x4;
     view_row1          : f32x4;
     view_row2          : f32x4;
@@ -152,12 +154,12 @@ cbuffer AcfaRtrTraceConstants layout(cbuffer16) {
     prev_vp            : f32x4x4;
     fplus_light_count  : u32;
     rtr_debug_mode     : u32;
-    rtr_extra_flags    : u32; // bit0=hasSurfBufs, bit1=hasAlbedoArr, bit2=hasFplusLights, bit3=curFrameHdr
-    rtr_pad1           : u32;
+    rtr_extra_flags    : u32; // bit0=hasSurfBufs, bit1=hasAlbedoArr, bit2=hasFplusLights, bit3=curFrameHdr, bit4=hasDynGeom, bit5=hasGbufAlbedo, bit6=rtgiActive
+    dyn_inst_count     : u32; // bits 0..15 = live dyn inst count, bits 16..31 = total live dyn geom count
 }
 
 cbuffer AcfaMatReflTable layout(cbuffer16) {
-    g_MatRefl : f32x4[333];
+    g_MatRefl : f32x4[444];
 }
 
 resources {
@@ -189,8 +191,11 @@ resources {
     import g_RtSurfTriMat : RawBuffer<R32U>              state(SRV, restore: SRV);
     import g_RtAlbedoArray : Tex2DArray<RGBA16F>         state(SRV, restore: SRV);
     import g_RtFplusLights : Tex2D<RGBA32F>              state(SRV, restore: SRV);
-    import g_RtrRawOut   : Tex2D<RGBA16F>                state(UAV, restore: SRV, allow_uav);
-    import g_RtrHitOut   : Tex2D<RG16F>                  state(UAV, restore: SRV, allow_uav);
+    import g_GbufAlbedo    : Tex2D<R8G8B8A8_UNORM>       state(SRV, restore: SRV);
+    import g_RtDynMeta     : RawBuffer<R32U>             state(SRV, restore: SRV);
+    import g_RtDynVerts    : RawBuffer<R32U>             state(SRV, restore: SRV);
+    import g_RtrRawOut     : Tex2D<RGBA16F>              state(UAV, restore: SRV, allow_uav);
+    import g_RtrHitOut     : Tex2D<RG16F>                state(UAV, restore: SRV, allow_uav);
 
     frame_local g_RawShadowHit   : Tex2D<RG16F>   size(Viewport);
     frame_local g_RtaoRaw        : Tex2D<RG16F>   size(Viewport);
@@ -2606,7 +2611,8 @@ pass RtrTrace : compute(8, 8, 1) {
     cbuf(AcfaRtrTraceConstants);
     cbuf(AcfaMatReflTable @b1);
     reads(g_Tlas, g_LinearZ, g_GbufNormal, g_GbufMat, g_ReflHdrPyr, g_EnvOct, g_DynVel, g_GiHashSrv, g_SkyOct,
-          g_RtMeshTable, g_RtSurfVerts, g_RtSurfIndices, g_RtSurfTriMat, g_RtAlbedoArray, g_RtFplusLights);
+          g_RtMeshTable, g_RtSurfVerts, g_RtSurfIndices, g_RtSurfTriMat, g_RtAlbedoArray, g_RtFplusLights,
+          g_GbufAlbedo, g_RtDynMeta, g_RtDynVerts);
     writes(g_RtrRawOut, g_RtrHitOut);
     samplers(sLinearClamp @s0, sLinearWrap @s1);
     dispatch(ceil_div(Viewport.x, 8), ceil_div(Viewport.y, 8), 1);
@@ -2729,11 +2735,11 @@ float3 EvalSkyFallback(float3 dirW, float rough) {
                                                       : float3(0.20, 0.28, 0.42);
   float3 gndC = ((flags & kRtrFlagHasLighting) != 0u) ? max(ground_ambient_rgb.rgb, float3(0.03, 0.03, 0.04))
                                                       : float3(0.07, 0.07, 0.08);
-  float3 hemi = lerp(gndC, skyC * 1.35, saturate(dirW.y * 0.5 + 0.5));
+  float3 hemi = lerp(gndC, skyC * 1.15, saturate(dirW.y * 0.5 + 0.5)) * 0.5;
   float nds = saturate(dot(dirW, sun_dir_world.xyz));
   float sunExp = lerp(192.0, 14.0, saturate(rough));
   float3 sunC = ((flags & kRtrFlagHasLighting) != 0u) ? sun_color_rgb.rgb : float3(1.0, 0.92, 0.78);
-  return hemi + sunC * (pow(nds, sunExp) * lerp(2.2, 0.25, saturate(rough)));
+  return hemi + sunC * (pow(nds, sunExp) * lerp(1.1, 0.12, saturate(rough)));
 }
 
 // Smooth, continuous front-to-back premultiplied SkyOct composite (ZERO binary mip-snapping,
@@ -2781,7 +2787,11 @@ float3 SampleSkyDomeRtr(float3 dirW, float fineMip, float rough, bool hasSkyOct)
     }
   }
   if (accA < 0.999) {
-    float3 fb = EvalSkyFallback(dirW, rough);
+    // If g_SkyOct is active yet 100% empty even at mip 5 (enclosed indoor facility / B7 space
+    // portal map with zero open daytime sky pixels), return deep dark void instead of a giant
+    // bright tan/white EvalSkyFallback chunk inside reflected windows!
+    float3 fb = (hasSkyOct && accA < 0.002) ? float3(0.003, 0.003, 0.004)
+                                            : EvalSkyFallback(dirW, rough);
     accRgb += fb * (1.0 - accA);
   }
   return accRgb;
@@ -2931,8 +2941,15 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
   uint matA8 = (uint)round(saturate(matMask) * 255.0);
   bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
   uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
-  float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
-  float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+  float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 4u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+  float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 4u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+  float4 mr3 = hasMatOv ? g_MatRefl[matSlot * 4u + 3u] : float4(0.0, 0.0, 0.0, 0.0);
+  uint rtrOrientMode = hasMatOv ? (uint)round(max(mr3.w, 0.0)) : 0u;
+  float rtrPitchRad = mr3.x;
+  float rtrYawRad = mr3.y;
+  float rtrRollRad = mr3.z;
+  bool hasCustomOrient = (rtrOrientMode != 0u) || (abs(rtrPitchRad) > 1e-4) ||
+                         (abs(rtrYawRad) > 1e-4) || (abs(rtrRollRad) > 1e-4);
   uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR
   bool wantRtrPx = (matMode == 3u) || (matMode == 0u && globalRtr);
 
@@ -3012,6 +3029,35 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
     }
   }
 
+  // Per-material Material Studio RT Reflection Angle & Orientation override (0=Auto, 1=Wall, 2=Floor + Pitch/Yaw)
+  if (hasCustomOrient) {
+    if (rtrOrientMode == 1u) {
+      float2 horiz = Nw.xz;
+      float hl2 = dot(horiz, horiz);
+      if (hl2 > 1e-5) {
+        Nw = float3(horiz.x * rsqrt(hl2), 0.0, horiz.y * rsqrt(hl2));
+      }
+    } else if (rtrOrientMode == 2u) {
+      Nw = float3(0.0, (Nw.y >= 0.0) ? 1.0 : -1.0, 0.0);
+    }
+    if (abs(rtrPitchRad) > 1e-4) {
+      float3 wUp = (abs(Nw.y) < 0.99) ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 1.0);
+      float3 sRight = normalize(cross(wUp, Nw));
+      float3 sUp = normalize(cross(Nw, sRight));
+      float sp, cp;
+      sincos(rtrPitchRad, sp, cp);
+      Nw = normalize(Nw * cp + sUp * sp);
+    }
+    if (abs(rtrYawRad) > 1e-4) {
+      float sy, cy;
+      sincos(rtrYawRad, sy, cy);
+      Nw = normalize(float3(Nw.x * cy + Nw.z * sy, Nw.y, -Nw.x * sy + Nw.z * cy));
+    }
+    if (dot(Nw, Vw) < 0.02) {
+      Nw = normalize(Nw + Vw * (0.02 - dot(Nw, Vw)));
+    }
+  }
+
   uint nRays = (roughness < 0.12) ? 1u : clamp(ray_count, 1u, 2u);
   float alpha = clamp(roughness * roughness, 0.002, 0.85);
   float3 Tw, Bw;
@@ -3019,8 +3065,19 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
   float3 Ve = float3(dot(Vw, Tw), dot(Vw, Bw), max(dot(Vw, Nw), 1e-4));
 
   uint dynW = 0u, dynH = 0u;
+  bool originIsDyn = false;
   if (hasDynMv) {
     g_DynVel.GetDimensions(dynW, dynH);
+    if (dynW > 0u && dynH > 0u) {
+      int2 oVpx = ClampPxRtr(int2(uvOut * float2(dynW, dynH)), uint2(dynW, dynH));
+      float2 oMv = g_DynVel.Load(int3(oVpx, 0));
+      originIsDyn = (abs(oMv.x) > 1e-6 || abs(oMv.y) > 1e-6);
+    }
+  }
+  uint gbufAlbW = 0u, gbufAlbH = 0u;
+  const bool hasGbufAlbedo = (rtr_extra_flags & 32u) != 0u;
+  if (hasGbufAlbedo) {
+    g_GbufAlbedo.GetDimensions(gbufAlbW, gbufAlbH);
   }
 
   float3 accumCol = float3(0.0, 0.0, 0.0);
@@ -3042,14 +3099,28 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
       float3 Hw = normalize(Tw * H_local.x + Bw * H_local.y + Nw * H_local.z);
       Rw = reflect(-Vw, Hw);
     }
-    if (dot(Rw, Ngw) <= 0.004) {
-      Rw = normalize(Rw + Ngw * (0.008 - dot(Rw, Ngw)));
+    if (abs(rtrRollRad) > 1e-4) {
+      float sr, cr;
+      sincos(rtrRollRad, sr, cr);
+      Rw = normalize(Rw * cr + cross(Nw, Rw) * sr + Nw * (dot(Nw, Rw) * (1.0 - cr)));
+    }
+    if (!hasCustomOrient) {
+      if (dot(Rw, Ngw) <= 0.004) {
+        Rw = normalize(Rw + Ngw * (0.008 - dot(Rw, Ngw)));
+      }
+    } else if (dot(Rw, Nw) <= 0.004) {
+      Rw = normalize(Rw + Nw * (0.008 - dot(Rw, Nw)));
     }
 
     float originBias = max(bias_normal, z * bias_dist_scale);
-    float3 rOrigin = worldPos + Ngw * originBias + Rw * (originBias * 0.35);
+    float3 rOrigin = (hasCustomOrient && dot(Rw, Ngw) < 0.02)
+                         ? (worldPos + Ngw * originBias + Rw * max(originBias * 2.5, 0.35))
+                         : (worldPos + Ngw * originBias + Rw * (originBias * 0.35));
     float rTMax = max(effMaxDist, 1.0);
-    float rTMin = min(0.05, rTMax * 0.5);
+    // Keep contact-accurate 0.05m TMin on static glass/mirrors/floors; widen TMin slightly when
+    // originating from a curved moving actor so glossy NEXT armor never self-hits its BLAS.
+    float rTMin = originIsDyn ? min(max(0.35, originBias * 2.5), rTMax * 0.5)
+                              : min(0.05, rTMax * 0.5);
     bool treatAsSkyMiss = true;
     RayDesc ray;
     ray.Origin = rOrigin;
@@ -3061,6 +3132,7 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
     bool hitIsActor = false;
     float hitT = effMaxDist;
     uint hitInstId = 0x007FFFFFu;
+    uint hitGeomIdx = 0u;
     uint hitPrimIdx = 0u;
     float2 hitBary = float2(0.0, 0.0);
     float3x4 hitW2O = float3x4(1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0);
@@ -3075,39 +3147,16 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
         hitT = q.CommittedRayT();
         hitInstId = q.CommittedInstanceID();
         hitIsActor = (hitInstId & 0x00800000u) != 0u;
+        hitGeomIdx = q.CommittedGeometryIndex();
         hitPrimIdx = q.CommittedPrimitiveIndex();
         hitBary = q.CommittedTriangleBarycentrics();
         hitW2O = q.CommittedWorldToObject3x4();
       }
     }
 
-    // Phase A Fix #1: Retrace static geometry (0x01) BEFORE Tier-1 screen projection whenever a
-    // ray hits the 3rd-person player NEXT in front of the camera — so the real wall behind the
-    // mech STILL gets full crisp Tier-1 on-screen color (zero mech-shaped disocclusion cutouts!).
-    if (!treatAsSkyMiss && hitIsActor) {
-      float3 tmpHitW = ray.Origin + Rw * hitT;
-      float3 camToHit = tmpHitW - cam_pos_world.xyz;
-      float hitCamDist = length(camToHit);
-      float hitFwd = dot(camToHit, view_row2.xyz);
-      float3 hitPerpV = camToHit - view_row2.xyz * hitFwd;
-      bool isPlayerMechZone = (hitCamDist < 34.0) ||
-                              (hitFwd > 0.0 && hitFwd < 46.0 && dot(hitPerpV, hitPerpV) < (17.0 * 17.0));
-      if (isPlayerMechZone) {
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> qStatic;
-        qStatic.TraceRayInline(g_Tlas, RAY_FLAG_FORCE_OPAQUE, 0x01u, ray);
-        qStatic.Proceed();
-        if (qStatic.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-          hitT = qStatic.CommittedRayT();
-          hitInstId = qStatic.CommittedInstanceID();
-          hitPrimIdx = qStatic.CommittedPrimitiveIndex();
-          hitBary = qStatic.CommittedTriangleBarycentrics();
-          hitW2O = qStatic.CommittedWorldToObject3x4();
-          hitIsActor = false;
-        } else {
-          treatAsSkyMiss = true;
-        }
-      }
-    }
+    // Note: Do NOT delete the player NEXT from RT reflections! Rays bouncing off glass/mirrors
+    // along Rw = reflect(-Vw, Nw) MUST hit the player's mech to produce a true physically angled
+    // mirror reflection (and Tier-2 disocclusion cutouts are solved by fixing Tier-2 lighting/albedo!).
 
     float3 rayCol = float3(0.0, 0.0, 0.0);
     float rayDist = effMaxDist;
@@ -3117,12 +3166,20 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
     const bool hasAlbedoArr = (rtr_extra_flags & 2u) != 0u;
     const bool hasFplusLights = (rtr_extra_flags & 4u) != 0u;
     const bool isCurFrameHdr = (rtr_extra_flags & 8u) != 0u;
+    const bool hasDynGeom = (rtr_extra_flags & 16u) != 0u;
+    const bool rtgiActive = (rtr_extra_flags & 64u) != 0u;
+    const uint liveDynInstCount = dyn_inst_count & 0xFFFFu;
+    const uint liveDynGeomCount = dyn_inst_count >> 16u;
 
     if (!treatAsSkyMiss) {
       rayDist = hitT;
       float3 hitW = ray.Origin + Rw * hitT;
       float3 onScreenCol = float3(0.0, 0.0, 0.0);
       float onScreenWeight = 0.0;
+      bool tier1HasScreenInfo = false;
+      float2 tier1HitUv = float2(0.0, 0.0);
+      float tier1HitCamZ = 0.0;
+      float tier1SceneZ = 65000.0;
 
       // Tier 1 + Ghost-TLAS Guard (skipped when rtr_debug_mode == 1..3 so Tier 2 can be calibrated 1:1):
       if (rtr_debug_mode == 0u || rtr_debug_mode == 4u) {
@@ -3133,6 +3190,10 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
           if (hitUv.x > 0.005 && hitUv.x < 0.995 && hitUv.y > 0.005 && hitUv.y < 0.995) {
             int2 hDepthPx = ClampPxRtr(int2(hitUv * float2(depth_size)), depth_size);
             float sceneZ = g_LinearZ.Load(int3(hDepthPx, 0));
+            tier1HasScreenInfo = true;
+            tier1HitUv = hitUv;
+            tier1HitCamZ = cClip.w;
+            tier1SceneZ = sceneZ;
             if (sceneZ >= 64000.0 && hitUv.x > 0.02 && hitUv.x < 0.98 &&
                 hitUv.y > 0.02 && hitUv.y < 0.98) {
               float zL2 = g_LinearZ.Load(int3(ClampPxRtr(hDepthPx + int2(-2, 0), depth_size), 0));
@@ -3202,18 +3263,19 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
         }
       }
 
-      // Phase B: True 3D Textured + Point-Lit Off-Screen TLAS Surface Shading!
-      // Eliminates blurry 0-depth EnvOct soup on static geometry completely: interpolates exact
-      // FLVER0 normal/UV/vertex-color, samples the 512-slice 128x128 Texture2DArray, and shades
-      // with live Sun (+ DXR shadow on sun ONLY), live Forward+ Point Lights (+ 1 local DXR shadow
-      // on strongest caster), and map-matched native hemisphere ambient (c62/c63)!
+      // Phase B: True 3D Textured + GGX + Point-Lit World-Space TLAS Surface Shading!
+      // For populated static textured geometry (dbgTierTag == 1), always evaluate pure world-space
+      // 3D shading using the true reflected ray view vector (hitV = -Rw) instead of screen-space
+      // Tier-1 HDR: this eliminates BOTH screen-space mech disocclusion silhouettes (dark or white)
+      // and wrong-angle camera GGX glare / frustum-edge seams completely!
       if (!treatAsSkyMiss) {
-        if (onScreenWeight < 0.99 || rtr_debug_mode != 0u) {
+        uint meshId = hitInstId & 0x007FFFFFu;
+        bool wantWorldStatic = (!hitIsActor && hasSurfBufs && hasAlbedoArr && meshId < surf_mesh_count);
+        if (wantWorldStatic || onScreenWeight < 0.99 || rtr_debug_mode != 0u) {
           float3 offFinal = float3(0.0, 0.0, 0.0);
           bool shadedSurface = false;
           uint dbgTierTag = 0u; // 1=T2 Textured, 2=T2 Fallback Slice 0, 3=T2 DynActor
 
-          uint meshId = hitInstId & 0x007FFFFFu;
           if (!hitIsActor && hasSurfBufs && meshId < surf_mesh_count) {
             uint4 mRec = g_RtMeshTable.Load4(meshId * 16u);
             uint vbOff = mRec.x;
@@ -3257,17 +3319,50 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
               bool isEmissive = (triMat & 0x8000u) != 0u;
 
               float3 texRgb = float3(0.32, 0.32, 0.34);
+              float texContrast = 0.0;
               if (hasAlbedoArr && sliceId < 512u) {
-                float texMip = clamp(log2(max(hitT * max(roughness, 0.025) * 0.55, 1.0)), 0.0, 5.0);
-                texRgb = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex, float(sliceId)), texMip).rgb;
-                dbgTierTag = (sliceId > 0u) ? 1u : 2u;
+                float texMip = clamp(log2(max(hitT * max(roughness, 0.015) * 0.35, 1.0)), 0.0, 5.0);
+                float4 texSamp = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex, float(sliceId)), texMip);
+                // RtAlbedoBlit stamps a=1.0 on every populated slice; unpopulated slices are (0,0,0,0).
+                // g_RtAlbedoArray stores linear albedo (pow(tf0, 2.2)), which matches AC:FA's true
+                // diffuse scene_color (0.12 on sunlit B7 concrete when ggx_enabled=0) 1:1!
+                bool slicePopulated = (sliceId == 0u) || (texSamp.a > 0.5);
+                texRgb = slicePopulated ? texSamp.rgb : float3(0.28, 0.28, 0.30);
+                dbgTierTag = (sliceId > 0u && slicePopulated) ? 1u : 2u;
+
+                // Procedural micro-bump normal from 256x256 albedo luminance gradient so off-screen
+                // & on-screen walls/girders/pipes show crisp panel seams & specular micro-detail!
+                if (sliceId > 0u && slicePopulated && hitT < 320.0 && rtr_debug_mode != 2u) {
+                  float du = exp2(texMip) * (1.0 / 256.0);
+                  float3 sXp = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex + float2(du, 0.0), float(sliceId)), texMip).rgb;
+                  float3 sXm = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex - float2(du, 0.0), float(sliceId)), texMip).rgb;
+                  float3 sYp = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex + float2(0.0, du), float(sliceId)), texMip).rgb;
+                  float3 sYm = g_RtAlbedoArray.SampleLevel(sLinearWrap, float3(hitUvTex - float2(0.0, du), float(sliceId)), texMip).rgb;
+                  float lXp = sqrt(max(dot(sXp, float3(0.299, 0.587, 0.114)), 1e-5));
+                  float lXm = sqrt(max(dot(sXm, float3(0.299, 0.587, 0.114)), 1e-5));
+                  float lYp = sqrt(max(dot(sYp, float3(0.299, 0.587, 0.114)), 1e-5));
+                  float lYm = sqrt(max(dot(sYm, float3(0.299, 0.587, 0.114)), 1e-5));
+                  float gx = clamp((lXp - lXm) * 2.4, -0.65, 0.65);
+                  float gy = clamp((lYp - lYm) * 2.4, -0.65, 0.65);
+                  texContrast = saturate((abs(gx) + abs(gy)) * 1.5);
+                  float bumpFade = 1.0 - smoothstep(140.0, 320.0, hitT);
+                  float3 tHit, bHit;
+                  BuildBasisRtr(hitN, tHit, bHit);
+                  hitN = normalize(hitN + (tHit * gx + bHit * gy) * (0.55 * bumpFade));
+                }
               } else {
                 dbgTierTag = 2u;
               }
 
+              // Guard against FLVER0 multi-texture splat weight masks (saturated R/G/B vertex colors):
+              // AC:FA vertex color is linear (not sRGB); preserve authentic crevice AO cleanly.
               float vPeak = max(vCol.r, max(vCol.g, vCol.b));
-              float3 aoLin = (hasVtxCol && vPeak > 0.05) ? pow(saturate(vCol), 2.2) : float3(1.0, 1.0, 1.0);
-              float3 hitAlbedo = texRgb * lerp(float3(1.0, 1.0, 1.0), aoLin, 0.70);
+              float vMin = min(vCol.r, min(vCol.g, vCol.b));
+              bool vColIsAchromatic = (vPeak - vMin) < 0.10;
+              float3 aoLin = (hasVtxCol && vPeak > 0.05 && vColIsAchromatic)
+                                 ? saturate(vCol)
+                                 : float3(1.0, 1.0, 1.0);
+              float3 hitAlbedo = texRgb * lerp(float3(1.0, 1.0, 1.0), aoLin, 0.45);
 
               if (rtr_debug_mode == 2u) {
                 offFinal = hitN * 0.5 + 0.5;
@@ -3276,7 +3371,7 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                 offFinal = hitAlbedo;
                 shadedSurface = true;
               } else {
-                // 1. Map-matched native hemisphere ambient (c62/c63) — never washes interiors blue-grey!
+                // 1. Map-matched native hemisphere ambient (c62/c63) + GI/RTGI parity + native fill light (c65/c68).
                 float3 skyAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(sky_ambient_rgb.rgb, float3(0.015, 0.015, 0.018))
                                                                       : float3(0.14, 0.18, 0.24);
                 float3 gndAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(ground_ambient_rgb.rgb, float3(0.010, 0.010, 0.012))
@@ -3288,8 +3383,36 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                   if (LookupGiWorldHash(hitW, Rw, giRad, giConf)) {
                     hemiAmb += giRad * (giConf * 0.30);
                   }
+                } else if (rtgiActive) {
+                  // When DXR RTGI is active (no RUBICON-GI hash grid), match RTGI interior bounce lift.
+                  hemiAmb *= 1.35;
                 }
-                float3 litCol = hitAlbedo * hemiAmb;
+                float3 fillLight = float3(0.0, 0.0, 0.0);
+                float3 litCol = float3(0.0, 0.0, 0.0);
+                float3 hitV = -Rw;
+                float hitNdv = saturate(dot(hitN, hitV));
+                float hitFres = pow(1.0 - hitNdv, 5.0);
+                float hitLuma = dot(hitAlbedo, float3(0.299, 0.587, 0.114));
+                float hitRough = clamp(0.28 + 0.22 * sqrt(max(hitLuma, 1e-4)) - 0.14 * texContrast, 0.16, 0.58);
+                float hitA2 = max(hitRough * hitRough * hitRough * hitRough, 0.0018);
+                float3 hitF0 = lerp(float3(0.14, 0.14, 0.15), hitAlbedo, 0.40);
+                float3 hitF = hitF0 + (1.0 - hitF0) * hitFres;
+                // Grazing sky/ambient Fresnel sheen so metallic girders & floors stay rich in reflection
+                float3 envSpec = hitF * hemiAmb * (0.22 * (1.0 - hitRough * 0.5));
+
+                if ((flags & kRtrFlagHasLighting) != 0u &&
+                    (fill_color_rgb.r + fill_color_rgb.g + fill_color_rgb.b) > 0.005) {
+                  float3 fillRgb = max(fill_color_rgb.rgb, float3(0.0, 0.0, 0.0));
+                  float ndlF = saturate(dot(hitN, fill_dir_world.xyz));
+                  float3 Hf = normalize(fill_dir_world.xyz + hitV);
+                  float ndhF = saturate(dot(hitN, Hf));
+                  float dF = (ndhF * ndhF) * (hitA2 - 1.0) + 1.0;
+                  float ggxF = min(hitA2 / max(3.14159265 * dF * dF, 1e-4), 10.0) * 0.30;
+                  fillLight = fillRgb * ndlF;
+                  litCol = hitAlbedo * (hemiAmb + fillLight) + hitF * fillRgb * (ggxF * ndlF) + envSpec;
+                } else {
+                  litCol = hitAlbedo * hemiAmb + envSpec;
+                }
 
                 // 2. Direct Sun + 1-ray DXR shadow (multiplies ONLY the direct sun term!).
                 float sunL2 = dot(sun_dir_world.xyz, sun_dir_world.xyz);
@@ -3310,10 +3433,14 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                     shRay.TMax = shTMax;
                     if (all(isfinite(shRay.Origin)) && all(isfinite(shRay.Direction)) &&
                         shRay.TMin < shRay.TMax) {
+                      // Match RtShadowTrace & FroxelInjectRt: cull sun-back-facing single-sided
+                      // interior ceilings (like B7) so Tier-2 sunlit floors match Tier-1 1:1!
                       RayQuery<RAY_FLAG_FORCE_OPAQUE |
+                               RAY_FLAG_CULL_FRONT_FACING_TRIANGLES |
                                RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sq;
                       sq.TraceRayInline(g_Tlas,
                                         RAY_FLAG_FORCE_OPAQUE |
+                                            RAY_FLAG_CULL_FRONT_FACING_TRIANGLES |
                                             RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                                         0xFFu, shRay);
                       sq.Proceed();
@@ -3324,13 +3451,19 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                   if (hitT < 1500.0) {
                     sunVis = secShadowFactor;
                   }
-                  float3 Hsun = normalize(safeSunDir - Rw);
-                  float specSun = pow(saturate(dot(hitN, Hsun)), 24.0) * 0.14;
-                  litCol += (hitAlbedo * ndlSun + specSun) * sunRgb * sunVis;
+                  float3 Hsun = normalize(safeSunDir + hitV);
+                  float ndhS = saturate(dot(hitN, Hsun));
+                  float dS = (ndhS * ndhS) * (hitA2 - 1.0) + 1.0;
+                  float ggxS = min(hitA2 / max(3.14159265 * dS * dS, 1e-4), 16.0) * 0.45;
+                  litCol += (hitAlbedo * ndlSun + hitF * (ggxS * ndlSun)) * sunRgb * sunVis;
                 }
 
-                // 3. Live Forward+ World Point Lights (exact Lagarde/Frostbite falloff + 1 local
-                //    shadow ray toward the strongest shadow-casting light so lights never leak!).
+                // Scale sun + ambient to AC:FA's true 0.5x 7e3 diffuse HDR scale (live-proven:
+                // 0.13 * 1.81 * 0.5 = 0.117 matching B7 diffuse floor 0.115 to 3 decimals!).
+                litCol *= 0.5;
+
+                // 3. Live Forward+ World Point Lights (added at 0.75x resolved HDR scale so B7's
+                //    warm corridor lights pop crisply with full GGX specular + local shadows!).
                 if (hasFplusLights && fplus_light_count > 0u) {
                   uint nLights = min(fplus_light_count, 48u);
                   float3 ptUnshadowed = float3(0.0, 0.0, 0.0);
@@ -3362,9 +3495,11 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                     win *= win;
                     float atten = saturate(win / (1.0 + 16.0 * r2.x * r2.x * r2n));
                     float3 lRad = r1.rgb * atten;
-                    float3 Hpt = normalize(lDir - Rw);
-                    float specPt = pow(saturate(dot(hitN, Hpt)), 20.0) * 0.14 * saturate(r2.z);
-                    float3 contrib = (hitAlbedo * ndl + specPt) * lRad;
+                    float3 Hpt = normalize(lDir + hitV);
+                    float ndhP = saturate(dot(hitN, Hpt));
+                    float dP = (ndhP * ndhP) * (hitA2 - 1.0) + 1.0;
+                    float ggxP = min(hitA2 / max(3.14159265 * dP * dP, 1e-4), 14.0) * 0.42 * saturate(r2.z);
+                    float3 contrib = (hitAlbedo * ndl + hitF * (ggxP * ndl)) * lRad;
                     if (r2.w > 0.5) {
                       float score = contrib.r + contrib.g + contrib.b;
                       if (score > bestShScore) {
@@ -3374,7 +3509,7 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                         bestShDist = dist;
                         bestShScore = score;
                         float4 r3 = g_RtFplusLights.Load(int3(int(li), 3, 0));
-                        bestShDarkness = clamp(r3.w, 0.0, 1.0);
+                        bestShDarkness = clamp(r3.z, 0.0, 1.0);
                       } else {
                         ptUnshadowed += contrib;
                       }
@@ -3405,31 +3540,199 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                     }
                     bestShContrib *= ptVis;
                   }
-                  litCol += ptUnshadowed + bestShContrib;
+                  litCol += (ptUnshadowed + bestShContrib) * 0.75;
                 }
 
                 if (isEmissive) {
-                  litCol += hitAlbedo * 1.5;
+                  litCol += hitAlbedo * 1.10;
                 }
-                // Match distant fog fade smoothly with Tier 1
+                // Match distant fog fade smoothly
                 float fogT = smoothstep(850.0, 4200.0, hitT);
-                offFinal = lerp(litCol, hemiAmb * 0.85, fogT * 0.75);
+                offFinal = lerp(litCol, hemiAmb * 0.425, fogT * 0.75);
                 shadedSurface = true;
               }
             }
           } else if (hitIsActor) {
-            // Off-screen dynamic actor (enemy NEXT / Arms Fort): shade cleanly as dark metal
+            // Mirror-facing / off-screen dynamic actor (player NEXT / enemy NEXT / Arms Fort):
+            // 1. Recover exact 3D world-space triangle normal directly from live skinned rt_dyn_skin_vb!
             float3 hitN = -Rw;
-            float3 skyAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(sky_ambient_rgb.rgb, float3(0.02, 0.02, 0.02))
-                                                                  : float3(0.14, 0.18, 0.24);
-            float3 gndAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(ground_ambient_rgb.rgb, float3(0.01, 0.01, 0.01))
-                                                                  : float3(0.05, 0.05, 0.06);
-            float3 hemiAmb = lerp(gndAmb, skyAmb, saturate(hitN.y * 0.5 + 0.5));
-            float3 sunRgb = ((flags & kRtrFlagHasLighting) != 0u) ? max(sun_color_rgb.rgb, float3(0.0, 0.0, 0.0))
-                                                                  : float3(0.95, 0.88, 0.75);
-            float ndl = saturate(dot(hitN, normalize(sun_dir_world.xyz)));
-            offFinal = float3(0.14, 0.14, 0.16) * (hemiAmb + sunRgb * ndl * 0.6);
-            shadedSurface = true;
+            uint dynInstIdx = hitInstId & 0x007FFFFFu;
+            if (hasDynGeom && dynInstIdx < liveDynInstCount && dynInstIdx < 256u) {
+              uint geomBase = g_RtDynMeta.Load(dynInstIdx * 4u);
+              uint geomEntryIdx = geomBase + hitGeomIdx;
+              if (geomBase != 0xFFFFFFFFu && geomEntryIdx < liveDynGeomCount) {
+                uint vBase = g_RtDynMeta.Load((256u + geomEntryIdx) * 4u);
+                if (vBase != 0xFFFFFFFFu) {
+                  uint byteOff = (vBase + hitPrimIdx * 3u) * 12u;
+                  float3 p0 = asfloat(g_RtDynVerts.Load3(byteOff +  0u));
+                  float3 p1 = asfloat(g_RtDynVerts.Load3(byteOff + 12u));
+                  float3 p2 = asfloat(g_RtDynVerts.Load3(byteOff + 24u));
+                  float3 gnTri = cross(p1 - p0, p2 - p0);
+                  float gnL2 = dot(gnTri, gnTri);
+                  if (all(isfinite(gnTri)) && gnL2 > 1e-10) {
+                    hitN = gnTri * rsqrt(gnL2);
+                    if (dot(hitN, Rw) > 0.0) {
+                      hitN = -hitN;
+                    }
+                  }
+                }
+              }
+            }
+
+            // 2. Recover player's custom NEXT paint albedo from g_GbufAlbedo:
+            //    First try direct projection at tier1HitUv; if the mirrored front/arm/leg projects
+            //    just beside the on-screen back silhouette, search an 8-tap cross gated by g_DynVel
+            //    (live moving actor pixels) so the entire mirrored NEXT keeps its real custom paint!
+            float3 actorAlbedo = float3(0.28, 0.28, 0.30);
+            if (hasGbufAlbedo && gbufAlbW > 0u && gbufAlbH > 0u && tier1HasScreenInfo) {
+              bool foundPaint = false;
+              if (tier1SceneZ < 64000.0 && tier1HitCamZ > tier1SceneZ &&
+                  (tier1HitCamZ - tier1SceneZ) < 16.0) {
+                int2 aPx = ClampPxRtr(int2(tier1HitUv * float2(gbufAlbW, gbufAlbH)), uint2(gbufAlbW, gbufAlbH));
+                float4 aSamp = g_GbufAlbedo.Load(int3(aPx, 0));
+                if (aSamp.a > 0.15) {
+                  actorAlbedo = clamp(aSamp.rgb, float3(0.05, 0.05, 0.05), float3(0.88, 0.88, 0.88));
+                  foundPaint = true;
+                }
+              }
+              if (!foundPaint) {
+                const float2 kPaintOffs[8] = {
+                  float2( 16.0,   0.0), float2(-16.0,   0.0),
+                  float2(  0.0,  16.0), float2(  0.0, -16.0),
+                  float2( 40.0,   0.0), float2(-40.0,   0.0),
+                  float2(  0.0,  40.0), float2(  0.0, -40.0),
+                };
+                float2 invGbuf = 1.0 / float2(gbufAlbW, gbufAlbH);
+                [unroll]
+                for (uint pi = 0u; pi < 8u; ++pi) {
+                  float2 pUvN = tier1HitUv + kPaintOffs[pi] * invGbuf;
+                  if (pUvN.x > 0.01 && pUvN.x < 0.99 && pUvN.y > 0.01 && pUvN.y < 0.99) {
+                    bool isActorPx = false;
+                    if (hasDynMv && dynW > 0u && dynH > 0u) {
+                      int2 vPxN = ClampPxRtr(int2(pUvN * float2(dynW, dynH)), uint2(dynW, dynH));
+                      float2 mvN = g_DynVel.Load(int3(vPxN, 0));
+                      isActorPx = (abs(mvN.x) > 1e-6 || abs(mvN.y) > 1e-6);
+                    }
+                    if (!isActorPx) {
+                      int2 dPxN = ClampPxRtr(int2(pUvN * float2(depth_size)), depth_size);
+                      float sceneZN = g_LinearZ.Load(int3(dPxN, 0));
+                      isActorPx = (sceneZN < 45.0 && tier1HitCamZ > sceneZN && (tier1HitCamZ - sceneZN) < 12.0);
+                    }
+                    if (isActorPx) {
+                      int2 aPxN = ClampPxRtr(int2(pUvN * float2(gbufAlbW, gbufAlbH)), uint2(gbufAlbW, gbufAlbH));
+                      float4 aSampN = g_GbufAlbedo.Load(int3(aPxN, 0));
+                      if (aSampN.a > 0.15) {
+                        actorAlbedo = clamp(aSampN.rgb, float3(0.05, 0.05, 0.05), float3(0.88, 0.88, 0.88));
+                        foundPaint = true;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            if (rtr_debug_mode == 2u) {
+              offFinal = hitN * 0.5 + 0.5;
+              shadedSurface = true;
+            } else if (rtr_debug_mode == 3u) {
+              offFinal = actorAlbedo;
+              shadedSurface = true;
+            } else {
+              float3 skyAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(sky_ambient_rgb.rgb, float3(0.02, 0.02, 0.02))
+                                                                    : float3(0.14, 0.18, 0.24);
+              float3 gndAmb = ((flags & kRtrFlagHasLighting) != 0u) ? max(ground_ambient_rgb.rgb, float3(0.01, 0.01, 0.01))
+                                                                    : float3(0.05, 0.05, 0.06);
+              float3 hemiAmb = lerp(gndAmb, skyAmb, saturate(hitN.y * 0.5 + 0.5));
+              if (hasGiHash) {
+                float3 giRadA = float3(0.0, 0.0, 0.0);
+                float giConfA = 0.0;
+                if (LookupGiWorldHash(hitW, Rw, giRadA, giConfA)) {
+                  hemiAmb += giRadA * (giConfA * 0.30);
+                }
+              } else if (rtgiActive) {
+                hemiAmb *= 1.25;
+              }
+              float3 fillLightA = float3(0.0, 0.0, 0.0);
+              if ((flags & kRtrFlagHasLighting) != 0u &&
+                  (fill_color_rgb.r + fill_color_rgb.g + fill_color_rgb.b) > 0.005) {
+                fillLightA = max(fill_color_rgb.rgb, float3(0.0, 0.0, 0.0)) *
+                             saturate(dot(hitN, fill_dir_world.xyz));
+              }
+              float3 actorLit = actorAlbedo * (hemiAmb + fillLightA);
+
+              // Direct Sun + DXR shadow + metallic GGX-like highlight
+              float sunL2a = dot(sun_dir_world.xyz, sun_dir_world.xyz);
+              float3 safeSunA = (isfinite(sunL2a) && sunL2a > 1e-6)
+                                    ? (sun_dir_world.xyz * rsqrt(sunL2a))
+                                    : float3(0.0, 1.0, 0.0);
+              float3 sunRgb = ((flags & kRtrFlagHasLighting) != 0u) ? max(sun_color_rgb.rgb, float3(0.0, 0.0, 0.0))
+                                                                    : float3(0.95, 0.88, 0.75);
+              float ndlSunA = saturate(dot(hitN, safeSunA));
+              if (ndlSunA > 0.01 && (sunRgb.r + sunRgb.g + sunRgb.b) > 0.01) {
+                float sunVisA = 1.0;
+                if (!tracedSecShadow && hitT < 1500.0) {
+                  float shTMaxA = max(min(effMaxDist, 4000.0), 1.0);
+                  RayDesc shRayA;
+                  shRayA.Origin = hitW + hitN * max(0.10, hitT * 0.002);
+                  shRayA.Direction = safeSunA;
+                  shRayA.TMin = min(0.15, shTMaxA * 0.5);
+                  shRayA.TMax = shTMaxA;
+                  if (all(isfinite(shRayA.Origin)) && all(isfinite(shRayA.Direction)) &&
+                      shRayA.TMin < shRayA.TMax) {
+                    RayQuery<RAY_FLAG_FORCE_OPAQUE |
+                             RAY_FLAG_CULL_FRONT_FACING_TRIANGLES |
+                             RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> sqA;
+                    sqA.TraceRayInline(g_Tlas,
+                                       RAY_FLAG_FORCE_OPAQUE |
+                                           RAY_FLAG_CULL_FRONT_FACING_TRIANGLES |
+                                           RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+                                       0xFFu, shRayA);
+                    sqA.Proceed();
+                    secShadowFactor = (sqA.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0 : 1.0;
+                  }
+                  tracedSecShadow = true;
+                }
+                if (hitT < 1500.0) {
+                  sunVisA = secShadowFactor;
+                }
+                float3 HsunA = normalize(safeSunA - Rw);
+                float specSunA = pow(saturate(dot(hitN, HsunA)), 32.0) * 0.28;
+                actorLit += (actorAlbedo * ndlSunA + specSunA * lerp(float3(1.0, 1.0, 1.0), actorAlbedo, 0.5)) *
+                            sunRgb * sunVisA;
+              }
+
+              // Live Forward+ Point Lights + metallic highlight (matching Tier 1 & Tier 2 static!)
+              if (hasFplusLights && fplus_light_count > 0u) {
+                uint nLightsA = min(fplus_light_count, 48u);
+                float3 ptActor = float3(0.0, 0.0, 0.0);
+                [loop]
+                for (uint lia = 0u; lia < nLightsA; ++lia) {
+                  float4 r0a = g_RtFplusLights.Load(int3(int(lia), 0, 0));
+                  float3 lVa = r0a.xyz - hitW;
+                  float dSqA = dot(lVa, lVa);
+                  float dA = sqrt(max(dSqA, 1e-8));
+                  float rNa = dA * r0a.w;
+                  if (rNa >= 1.0) continue;
+                  float3 lDa = lVa / dA;
+                  float ndlA = saturate(dot(hitN, lDa));
+                  if (ndlA <= 1e-4) continue;
+                  float4 r1a = g_RtFplusLights.Load(int3(int(lia), 1, 0));
+                  float4 r2a = g_RtFplusLights.Load(int3(int(lia), 2, 0));
+                  float r2na = rNa * rNa;
+                  float winA = saturate(1.0 - r2na * r2na);
+                  winA *= winA;
+                  float attA = saturate(winA / (1.0 + 16.0 * r2a.x * r2a.x * r2na));
+                  float3 Hpa = normalize(lDa - Rw);
+                  float specA = pow(saturate(dot(hitN, Hpa)), 24.0) * 0.25 * saturate(r2a.z);
+                  ptActor += (actorAlbedo * ndlA + specA * lerp(float3(1.0, 1.0, 1.0), actorAlbedo, 0.5)) *
+                             (r1a.rgb * attA);
+                }
+                actorLit += ptActor;
+              }
+              offFinal = actorLit * 0.72;
+              shadedSurface = true;
+            }
             dbgTierTag = 3u;
           }
 
@@ -3439,6 +3742,16 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
             offFinal = max(skyAmb * 0.20, float3(0.04, 0.045, 0.055));
           }
 
+          // Populated static textured geometry (dbgTierTag == 1) uses pure world-space 3D RT
+          // (zero screen-space mech disocclusion cutouts & zero frustum-edge seams!), while still
+          // preserving super-bright emissive VFX/explosions (>1.25 HDR) and using Tier 1 for
+          // unpopulated fallback slices (dbgTierTag == 2) or on-screen dynamic actors.
+          float effScreenW = (dbgTierTag == 1u) ? 0.0 : onScreenWeight;
+          float3 vfxCarry = (dbgTierTag == 1u && onScreenWeight > 0.01)
+                                ? (max(onScreenCol - float3(1.25, 1.25, 1.25), float3(0.0, 0.0, 0.0)) *
+                                   (onScreenWeight * 0.75))
+                                : float3(0.0, 0.0, 0.0);
+
           if (rtr_debug_mode == 1u || rtr_debug_mode == 2u || rtr_debug_mode == 3u) {
             rayCol = offFinal;
           } else if (rtr_debug_mode == 4u) {
@@ -3446,9 +3759,9 @@ bool LookupGiWorldHash(float3 worldPos, float3 rayDir, out float3 outRad, out fl
                          : (dbgTierTag == 2u) ? float3(0.95, 0.75, 0.10)
                          : (dbgTierTag == 3u) ? float3(0.90, 0.20, 0.85)
                                               : float3(0.60, 0.20, 0.20);
-            rayCol = lerp(t2Dbg, float3(0.10, 0.95, 0.20), onScreenWeight);
+            rayCol = lerp(t2Dbg, float3(0.10, 0.95, 0.20), effScreenW);
           } else {
-            rayCol = lerp(offFinal, onScreenCol, onScreenWeight);
+            rayCol = lerp(offFinal + vfxCarry, onScreenCol, effScreenW);
           }
         } else {
           rayCol = (rtr_debug_mode == 4u) ? float3(0.10, 0.95, 0.20) : onScreenCol;

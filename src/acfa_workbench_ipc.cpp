@@ -2,6 +2,7 @@
 
 #include "acfa_workbench_ipc.h"
 #include "acfa_mission_presets.h"
+#include "acfa_space_sky.h"
 
 #ifdef _WIN32
 
@@ -655,6 +656,13 @@ struct WorkbenchState {
       {"fplus_capture_native_lights", &AcfaFoundationBridge::fplus_capture_native_lights, "Capture non-overridden native point lights into Forward+"},
       {"fplus_shadow_blur_enabled", &AcfaFoundationBridge::fplus_shadow_blur_enabled, "Depth-aware bilateral soft penumbra filter for local pointlight shadows"},
       {"fplus_shadow_volfog", &AcfaFoundationBridge::fplus_shadow_volfog, "DXR local pointlight shadows inside Froxel volumetric fog"},
+      {"space_sky_enabled", &AcfaFoundationBridge::space_sky_enabled, "Real-Space Observatory skybox (ICRS J2000 <-> Galactic)"},
+      {"space_sky_replace_vanilla", &AcfaFoundationBridge::space_sky_replace_vanilla, "Skip vanilla skybox dome so Space Sky renders on outdoor maps too"},
+      {"space_sky_use_live_utc", &AcfaFoundationBridge::space_sky_use_live_utc, "Use real system UTC clock for sidereal sky rotation"},
+      {"space_sky_use_3d_parallax", &AcfaFoundationBridge::space_sky_use_3d_parallax, "Enable true 3D Galactic parsec parallax"},
+      {"space_sky_diffraction_spikes", &AcfaFoundationBridge::space_sky_diffraction_spikes, "Optical 4-point diffraction spikes on bright stars"},
+      {"space_sky_coord_grid", &AcfaFoundationBridge::space_sky_coord_grid, "ICRS J2000 + Galactic Equator debug grid overlay"},
+      {"space_sky_dof_auto", &AcfaFoundationBridge::space_sky_dof_auto, "Auto-couple Space Sky blur to AC:FA live far-field DoF"},
   };
 
   std::vector<IntBind> ints = {
@@ -670,6 +678,8 @@ struct WorkbenchState {
        "DXR 1.1 RTGI debug: 0=Normal, 1=Hit-Tier Overlay, 2=White-Sky Furnace, 3=Geom Sky Vis"},
       {"refl_backend_mode", &AcfaFoundationBridge::refl_backend_mode, 0, 2,
        "0=Off, 1=Stochastic Hi-Z SSR (Raster), 2=DXR 1.1 Inline RTR"},
+      {"rtr_debug_mode", &AcfaFoundationBridge::rtr_debug_mode, 0, 4,
+       "DXR 1.1 RTR debug: 0=Normal, 1=ForceTier2, 2=Tier2Normal, 3=Tier2Albedo, 4=TierSplit"},
       {"refl_steps", &AcfaFoundationBridge::refl_steps, 16, 96,
        "Stochastic Hi-Z SSR march steps"},
       {"refl_rays", &AcfaFoundationBridge::refl_rays, 1, 2,
@@ -713,6 +723,8 @@ struct WorkbenchState {
        "0=Off (Vanilla),1=GGX Neural (World),2=GGX Neural (All)"},
       {"water_aniso_mode", &AcfaFoundationBridge::water_aniso_mode, 0, 4,
        "Ocean water normal map AF: 0=1x,1=2x,2=4x,3=8x,4=16x"},
+      {"space_sky_preset", &AcfaFoundationBridge::space_sky_preset, 0, 6,
+       "Space Sky viewpoint: 0=GalacticCore,1=EarthUTC,2=Andromeda,3=Orion3D,4=Magellanic,5=Halo+2500pc,6=Custom"},
   };
 
   std::vector<FloatBind> floats = {
@@ -820,6 +832,33 @@ struct WorkbenchState {
       {"terrain_tess_tex_relief", &AcfaFoundationBridge::terrain_tess_tex_relief, 0.0f, 1.0f, "Terrain texture micro-relief blend"},
       {"terrain_tess_min_extent", &AcfaFoundationBridge::terrain_tess_min_extent, 100.0f, 1000.0f, "Min extent (m) for geometric terrain tier"},
       {"native_fill_light_scale", &AcfaFoundationBridge::native_fill_light_scale, 0.0f, 2.0f, "Multiplier on AC:FA native directional fill light (PS c68)"},
+      {"space_sky_obs_lat_deg", &AcfaFoundationBridge::space_sky_obs_lat_deg, -89.9f, 89.9f, "Space Sky observer latitude (deg)"},
+      {"space_sky_obs_lon_deg", &AcfaFoundationBridge::space_sky_obs_lon_deg, -180.0f, 180.0f, "Space Sky observer longitude (deg)"},
+      {"space_sky_time_scale", &AcfaFoundationBridge::space_sky_time_scale, -30.0f, 30.0f, "Space Sky rotation speed (deg/sec)"},
+      {"space_sky_obs_pc_x", &AcfaFoundationBridge::space_sky_obs_pc_x, -5000.0f, 5000.0f, "Space Sky 3D observer X (parsecs)"},
+      {"space_sky_obs_pc_y", &AcfaFoundationBridge::space_sky_obs_pc_y, -5000.0f, 5000.0f, "Space Sky 3D observer Y (parsecs)"},
+      {"space_sky_obs_pc_z", &AcfaFoundationBridge::space_sky_obs_pc_z, -5000.0f, 5000.0f, "Space Sky 3D observer Z (parsecs)"},
+      {"space_sky_world_yaw_deg", &AcfaFoundationBridge::space_sky_world_yaw_deg, -180.0f, 180.0f, "Space Sky map alignment yaw (deg)"},
+      {"space_sky_world_pitch_deg", &AcfaFoundationBridge::space_sky_world_pitch_deg, -90.0f, 90.0f, "Space Sky map alignment pitch (deg)"},
+      {"space_sky_world_roll_deg", &AcfaFoundationBridge::space_sky_world_roll_deg, -180.0f, 180.0f, "Space Sky map alignment roll (deg)"},
+      {"space_sky_exposure", &AcfaFoundationBridge::space_sky_exposure, 0.0f, 6.0f, "Space Sky global HDR exposure"},
+      {"space_sky_milkyway_gain", &AcfaFoundationBridge::space_sky_milkyway_gain, 0.0f, 6.0f, "Space Sky ESO Milky Way gain"},
+      {"space_sky_dso_gain", &AcfaFoundationBridge::space_sky_dso_gain, 0.0f, 6.0f, "Space Sky deep-sky photography gain"},
+      {"space_sky_dso_scale", &AcfaFoundationBridge::space_sky_dso_scale, 0.25f, 4.0f, "Space Sky DSO angular scale (1.0=true)"},
+      {"space_sky_star_gain", &AcfaFoundationBridge::space_sky_star_gain, 0.0f, 10.0f, "Space Sky Yale BSC5 star flux gain"},
+      {"space_sky_star_size", &AcfaFoundationBridge::space_sky_star_size, 0.4f, 3.0f, "Space Sky analytic star PSF scale"},
+      {"space_sky_mag_limit", &AcfaFoundationBridge::space_sky_mag_limit, 1.0f, 8.5f, "Space Sky visual magnitude limit"},
+      {"space_sky_saturation", &AcfaFoundationBridge::space_sky_saturation, 0.0f, 2.0f, "Space Sky color saturation"},
+      {"space_sky_glass_preserve", &AcfaFoundationBridge::space_sky_glass_preserve, 0.0f, 2.0f, "Glass surface/grime & translucent open-sky preservation"},
+      {"space_sky_refl_blend", &AcfaFoundationBridge::space_sky_refl_blend, 0.0f, 2.0f, "SSR / DXR RT window reflection blend over deep space"},
+      {"space_sky_glass_fresnel", &AcfaFoundationBridge::space_sky_glass_fresnel, 0.0f, 1.5f, "Physical Schlick Fresnel curve on glass window portals"},
+      {"space_sky_glass_transmission", &AcfaFoundationBridge::space_sky_glass_transmission, 0.0f, 1.0f, "Armored glass clarity / deep-space transmission"},
+      {"space_sky_glass_tint", &AcfaFoundationBridge::space_sky_glass_tint, -1.0f, 1.0f, "Armored glass optical tint (-1 cool cyan .. +1 warm gold)"},
+      {"space_sky_blur", &AcfaFoundationBridge::space_sky_blur, 0.0f, 1.0f, "Optical lens defocus / bokeh blur across MW+DSO+Stars"},
+      {"space_sky_parallax", &AcfaFoundationBridge::space_sky_parallax, 0.0f, 2.0f, "3D depth parallax (stars/DSO/MW + glass refraction)"},
+      {"space_sky_contrast", &AcfaFoundationBridge::space_sky_contrast, 0.5f, 2.0f, "Deep-space filmic contrast / dust-lane punch"},
+      {"space_sky_twinkle", &AcfaFoundationBridge::space_sky_twinkle, 0.0f, 1.0f, "Optional per-star optical scintillation shimmer"},
+      {"space_sky_horizon_fade", &AcfaFoundationBridge::space_sky_horizon_fade, 0.0f, 1.0f, "Space Sky nadir fade"},
   };
 
   void PullFromBridge(const AcfaFoundationBridge& b) {
@@ -864,6 +903,9 @@ struct WorkbenchState {
       } else {
         x.cur = x.prev = (b.*(x.member)).load(std::memory_order_relaxed);
       }
+    }
+    if (b.space_sky_enabled.load(std::memory_order_relaxed) != 0u) {
+      AcfaSpaceSkyManager::Get().EnsureLoaded(&b);
     }
   }
 
@@ -1320,6 +1362,11 @@ constexpr const char* kAcfaShaderSlots[] = {
     "acfa_smaa_blend_cs",
     "acfa_cubemap_capture_face_cs",
     "acfa_cubemap_prefilter_cs",
+    "acfa_space_sky_bake_cube_cs",
+    "acfa_space_sky_star_clear_cs",
+    "acfa_space_sky_star_bin_cs",
+    "acfa_space_sky_render_cs",
+    "acfa_space_sky_render_inplace_cs",
 };
 
 }  // namespace

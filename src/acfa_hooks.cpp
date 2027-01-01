@@ -1701,16 +1701,23 @@ REX_DETOUR(AcfaDrawSceneObject, void, (rex::u32 scene_renderer, rex::u32 render_
   // ships, turrets, missiles: part_type != 0 && part_type != 1) while keeping all static
   // MapPieces (0), static Buildings/Objects (1), and the skybox dome (flags & 0x8000).
   if (rex::gpu::AcfaFoundationBridge* bridge = GetBridge()) {
-    if (bridge->cubemap_capture_active.load(std::memory_order_acquire) != 0u &&
-        obj >= 0x10000u && obj <= 0xFFFFFE00u) {
+    const bool cubemap_cap = bridge->cubemap_capture_active.load(std::memory_order_acquire) != 0u;
+    const bool space_skip_sky =
+        bridge->space_sky_enabled.load(std::memory_order_relaxed) != 0u &&
+        bridge->space_sky_replace_vanilla.load(std::memory_order_relaxed) != 0u;
+    if ((cubemap_cap || space_skip_sky) && obj >= 0x10000u && obj <= 0xFFFFFE00u) {
       rex::ppc::detail::DetourFrame* frame = rex::ppc::detail::GetInnermostDetourFrame();
       if (frame && frame->base && acfa::IsGuestSpanReadable(frame->base, obj, 328u, 4u)) {
         const rex::u8 part_type = frame->base[obj + 320u];
         const rex::u16 obj_flags = rex::memory::load_and_swap<rex::u16>(frame->base + obj + 326u);
         const bool is_skybox = (obj_flags & 0x8000u) != 0u;
+        // Skip vanilla skybox dome when Real-Space Observatory replace_vanilla is enabled.
+        if (space_skip_sky && is_skybox) {
+          return;
+        }
         // Skip only confirmed dynamic actor types (2 = Enemy/MT/Ship/AF, 255 = NEXT/scripted);
         // keep all static MapPieces (0), Objects (1), props, and skybox (0x8000).
-        if (!is_skybox && (part_type == 2u || part_type == 255u)) {
+        if (cubemap_cap && !is_skybox && (part_type == 2u || part_type == 255u)) {
           return;
         }
       }

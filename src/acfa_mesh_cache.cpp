@@ -1048,12 +1048,13 @@ bool ExtractHostMeshFromFlver0(const uint8_t* flv, size_t max_bytes, HostMeshExt
       }
       uint32_t packed_col = 0xFFFFFFFFu;
       if (has_vtx_col) {
-        // X360 BE UBYTE4N COLOR is [a, b, g, r] or [r, g, b, a]; in FLVER0 X360 D3DCOLOR is ARGB BE:
-        // byte0=A, byte1=R, byte2=G, byte3=B -> pack LE RGBA8 (R | G<<8 | B<<16 | A<<24).
-        const uint8_t ca = sv[col_off + 0];
-        const uint8_t cr = sv[col_off + 1];
-        const uint8_t cg = sv[col_off + 2];
-        const uint8_t cb = sv[col_off + 3];
+        // X360 FLVER0 UBYTE4N COLOR stores bytes in [R, G, B, A] order in memory (byte3=A is 255).
+        // Pack LE RGBA8 (R | G<<8 | B<<16 | A<<24) so UnpackRgba8Rtr decodes true RGB without
+        // putting Alpha=255 into the Blue channel.
+        const uint8_t cr = sv[col_off + 0];
+        const uint8_t cg = sv[col_off + 1];
+        const uint8_t cb = sv[col_off + 2];
+        const uint8_t ca = sv[col_off + 3];
         packed_col = static_cast<uint32_t>(cr) | (static_cast<uint32_t>(cg) << 8u) |
                      (static_cast<uint32_t>(cb) << 16u) | (static_cast<uint32_t>(ca) << 24u);
       }

@@ -188,7 +188,7 @@ cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
 }
 
 cbuffer AcfaMatReflTable layout(cbuffer16) {
-    g_MatRefl : f32x4[333];
+    g_MatRefl : f32x4[444];
 }
 
 cbuffer AcfaCubemapProbeTable layout(cbuffer16) {
@@ -1706,9 +1706,9 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     uint matA8 = (uint)round(saturate(matSample.a) * 255.0);
     bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
     uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
-    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
-    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
-    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
+    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 4u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 4u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 4u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
     uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR, 4=Planar 1/2, 5=Planar 1/4 Up
     uint cubePack = hasMatOv ? (uint)round(max(mr2.w, 0.0)) : 0u;
     uint cubeSlot = cubePack & 31u; // 0=None, 1..16=probeIdx+1
@@ -2419,9 +2419,9 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
     uint matA8 = (uint)round(saturate(matSample.a) * 255.0);
     bool hasMatOv = hasMatTable && (matA8 >= 144u) && (matA8 < 255u);
     uint matSlot = hasMatOv ? (matA8 - 144u) : 0u;
-    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 3u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
-    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 3u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
-    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 3u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
+    float4 mr0 = hasMatOv ? g_MatRefl[matSlot * 4u + 0u] : float4(0.0, 0.0, 0.0, 0.55);
+    float4 mr1 = hasMatOv ? g_MatRefl[matSlot * 4u + 1u] : float4(0.0, 0.0, 1.0, 1.0);
+    float4 mr2 = hasMatOv ? g_MatRefl[matSlot * 4u + 2u] : float4(0.0, 0.45, -1.0, 0.0);
     uint matMode = hasMatOv ? (uint)round(mr0.x) : 0u; // 0=Global, 1=Off, 2=SSR, 3=RTR, 4=Planar 1/2, 5=Planar 1/4 Up
     uint cubePack = hasMatOv ? (uint)round(max(mr2.w, 0.0)) : 0u;
     uint cubeSlot = cubePack & 31u; // 0=None, 1..16=probeIdx+1

@@ -1,0 +1,38 @@
+Armored Core: For Answer (AC:FA) — Real-Space Skybox Official Data & Photography Attributions
+All assets below are Public Domain or Creative Commons Attribution 4.0 International (CC BY 4.0).
+No NASA, ESA, ESO, or STScI logos are used, and no agency endorsement is implied.
+
+1. Star Catalog:
+   - Yale Bright Star Catalog, 5th Revised Ed. (Hoffleit & Warren, 1991; CDS Catalog V/50)
+     License: Public Domain (NASA Astronomical Data Center / Yale University Observatory)
+
+2. All-Sky Optical Milky Way Panorama:
+   - ESO GigaGalaxy Zoom 360-degree Milky Way Panorama (eso0932a)
+     License: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+     Credit: ESO / S. Brunier (modified: inverse-sRGB linear HDR cubemap resampling)
+
+3. WCS-Registered Official Deep-Sky Photographs:
+   - M31 Andromeda Galaxy (m31_andromeda.jpg)
+     License: CC BY 4.0
+     Credit: NASA, ESA, and R. Gendler / NOIRLab (heic1112f / noao-m31) (modified: linear HDR radial vignette compositing)
+   - M42 Great Orion Nebula (m42_orion.jpg)
+     License: CC BY 4.0 / Public Domain
+     Credit: NASA, ESA, M. Robberto (STScI/ESA) and the Hubble Space Telescope Orion Treasury Project Team (heic0601a) (modified: linear HDR radial vignette compositing)
+   - NGC 3372 Carina Nebula (ngc3372_carina.jpg)
+     License: CC BY 4.0 / Public Domain
+     Credit: NASA, ESA, N. Smith (University of California, Berkeley), and The Hubble Heritage Team (STScI/AURA) (heic0707a) (modified: linear HDR radial vignette compositing)
+   - Large Magellanic Cloud (lmc_magellanic.jpg)
+     License: CC BY 4.0
+     Credit: ESO / B. Bardon (magellan-ch17-bardon-cc) (modified: linear HDR radial vignette compositing)
+   - M16 Eagle Nebula (Pillars of Creation) (m16_pillars.jpg)
+     License: CC BY 4.0 / Public Domain
+     Credit: NASA, ESA, CSA, STScI (JWST NIRCam, weic2216a) (modified: linear HDR radial vignette compositing)
+   - M51 Whirlpool Galaxy (m51_whirlpool.jpg)
+     License: CC BY 4.0 / Public Domain
+     Credit: NASA, ESA, S. Beckwith (STScI), and The Hubble Heritage Team (STScI/AURA) (heic0506a) (modified: linear HDR radial vignette compositing)
+   - M104 Sombrero Galaxy (m104_sombrero.jpg)
+     License: Public Domain / CC BY 4.0
+     Credit: NASA and The Hubble Heritage Team (STScI/AURA) (opo0328a) (modified: linear HDR radial vignette compositing)
+   - M8 Lagoon Nebula (m8_lagoon.jpg)
+     License: CC BY 4.0 / Public Domain
+     Credit: NASA, ESA, STScI (Hubble 28th Anniversary, heic1808a) (modified: linear HDR radial vignette compositing)
