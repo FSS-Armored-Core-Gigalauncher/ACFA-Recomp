@@ -489,14 +489,81 @@ float2 TraceRtShadowPixel(uint2 px, float linZ, float3 rayOrigin, float3 sunDir,
 
         float ndotl = dot(nGeo, sunDir);
         if (ndotl <= 0.005) {
+          // C0-continuous crease guard: min-delta one-sided differences can pick the neighbor
+          // across a sharp geometry crease where depth is continuous (no Z jump) but the surface
+          // normal flips across the sun terminator, falsely early-outing a sun-facing shadowed
+          // pixel to 0.0 (unshadowed). Check the remaining depth-continuous quadrants (L/R x U/D)
+          // and trace using the best sun-facing quadrant normal if any faces the sun.
+          bool altUseR = !useR;
+          bool altUseD = !useD;
+          float dAltX = altUseR ? dR : dL;
+          float dAltY = altUseD ? dD : dU;
+          bool skyAltX = altUseR ? skyR : skyL;
+          bool skyAltY = altUseD ? skyD : skyU;
+          float zContTol = max(linZ * 0.04, 0.25);
+          bool contAltX = !skyAltX && (abs(LinearizeDepth(dAltX, isRev) - linZ) < zContTol);
+          bool contAltY = !skyAltY && (abs(LinearizeDepth(dAltY, isRev) - linZ) < zContTol);
+
+          bool okAltX = false, okAltY = false;
+          float3 wpAltX = contAltX
+              ? ReconstructWorldPos(uvC + float2(altUseR ? invOut.x : -invOut.x, 0.0), dAltX, okAltX)
+              : worldPos;
+          float3 wpAltY = contAltY
+              ? ReconstructWorldPos(uvC + float2(0.0, altUseD ? invOut.y : -invOut.y), dAltY, okAltY)
+              : worldPos;
+
+          float3 dPdx0 = okX ? (useR ? (wpX - worldPos) : (worldPos - wpX)) : float3(0.0, 0.0, 0.0);
+          float3 dPdy0 = okY ? (useD ? (wpY - worldPos) : (worldPos - wpY)) : float3(0.0, 0.0, 0.0);
+          float3 dPdx1 = okAltX ? (altUseR ? (wpAltX - worldPos) : (worldPos - wpAltX)) : float3(0.0, 0.0, 0.0);
+          float3 dPdy1 = okAltY ? (altUseD ? (wpAltY - worldPos) : (worldPos - wpAltY)) : float3(0.0, 0.0, 0.0);
+
+          float bestNdotL = ndotl;
+          float3 bestN = nGeo;
+          if (okAltX && okY) {
+            float3 nc = cross(dPdx1, dPdy0);
+            float nl2 = dot(nc, nc);
+            if (nl2 > 1e-12) {
+              nc *= rsqrt(nl2);
+              if (dot(nc, viewDir) < 0.0) nc = -nc;
+              float cNdotL = dot(nc, sunDir);
+              if (cNdotL > bestNdotL) { bestNdotL = cNdotL; bestN = nc; }
+            }
+          }
+          if (okX && okAltY) {
+            float3 nc = cross(dPdx0, dPdy1);
+            float nl2 = dot(nc, nc);
+            if (nl2 > 1e-12) {
+              nc *= rsqrt(nl2);
+              if (dot(nc, viewDir) < 0.0) nc = -nc;
+              float cNdotL = dot(nc, sunDir);
+              if (cNdotL > bestNdotL) { bestNdotL = cNdotL; bestN = nc; }
+            }
+          }
+          if (okAltX && okAltY) {
+            float3 nc = cross(dPdx1, dPdy1);
+            float nl2 = dot(nc, nc);
+            if (nl2 > 1e-12) {
+              nc *= rsqrt(nl2);
+              if (dot(nc, viewDir) < 0.0) nc = -nc;
+              float cNdotL = dot(nc, sunDir);
+              if (cNdotL > bestNdotL) { bestNdotL = cNdotL; bestN = nc; }
+            }
+          }
+          nGeo = bestN;
+          ndotl = bestNdotL;
+        }
+
+        if (ndotl <= 0.005) {
           // Shadow-terminator safe back-face early-out:
           // Never hard-stamp ShMask=1.0 on flat geometric back-faces (nGeo·L <= 0). On truly
           // back-facing surfaces AC:FA's smooth-normal lighting already zeroes direct sun
           // (saturate(N_smooth·L) == 0), while on low-poly curved terrain/glacier terminators
           // where N_smooth·L > 0 > nGeo·L, returning 0.0 eliminates razor-sharp flat-triangle
           // shadow cutouts across smoothly lit slopes.
+          // Tag hitDist = -1.0 so RtShadowDenoise never leaks this 0.0 across creases onto
+          // adjacent sun-facing shadowed pixels.
           hasEarlyOut = true;
-          earlyOut = float2(0.0, 0.0);
+          earlyOut = float2(0.0, -1.0);
         } else {
           float grazing = 1.0 - saturate(ndotl);
           float slopeExtra = grazing * (bias_normal * 2.0 + bias_dist_scale * (0.8 + 1.4 * grazing) * linZ);
@@ -870,7 +937,8 @@ float LinearizeDepth(float rawD, bool isRev) {
         gs_rawD[ly][lx] = sd;
         bool skipWaterNeighbor = isWaterOverlay && (abs(sd - g_DepthHist_prev.Load(int3(sp, 0))) <= 1e-6);
         gs_linZ[ly][lx] = skipWaterNeighbor ? -1.0 : LinearizeDepth(sd, isRev);
-        gs_occ[ly][lx] = g_TempHist_prev.Load(int3(sp, 0)).x;
+        float4 sHist1 = g_TempHist_prev.Load(int3(sp, 0));
+        gs_occ[ly][lx] = (sHist1.z < -0.5) ? -1.0 : sHist1.x;
       }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -957,7 +1025,8 @@ float LinearizeDepth(float rawD, bool isRev) {
           int lx = cx + ox * stride;
           int ly = cy + oy * stride;
           float sLinZ = gs_linZ[ly][lx];
-          if (sLinZ < 0.0) continue;
+          float sOcc = gs_occ[ly][lx];
+          if (sLinZ < 0.0 || sOcc < 0.0) continue;
           float zRel = abs(sLinZ - curLinZ) * invZDenom;
           if (zRel > 2.5) continue;
           float wPlane = 1.0;
@@ -973,7 +1042,6 @@ float LinearizeDepth(float rawD, bool isRev) {
               wPlane = exp2(-pDist * pDist * 1.5);
             }
           }
-          float sOcc = gs_occ[ly][lx];
           float wSpatial = kGauss[ox + 2] * kGauss[oy + 2];
           float wDepth = exp2(-zRel * zRel * 3.0);
           float dOcc = abs(sOcc - cOcc) / phiOcc;
@@ -1056,6 +1124,8 @@ float LinearizeDepth(float rawD, bool isRev) {
         bool isSky = isRev ? (rawD <= 1e-6) : (rawD >= 1.0 - 1e-6);
         if (isSky) {
           g_TempHist_curr[dispatch_id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        } else if (gs_hit[lyC][lxC] < -0.5) {
+          g_TempHist_curr[dispatch_id.xy] = float4(0.0, 0.0, -1.0, 16.0);
         } else {
           float occC = saturate(gs_occ[lyC][lxC]);
           float hitC = max(gs_hit[lyC][lxC], 0.0);
@@ -1076,10 +1146,11 @@ float LinearizeDepth(float rawD, bool isRev) {
               if (sLinZ > 0.0 && sLinZ < 64000.0) {
                 min3x3Z = min(min3x3Z, sLinZ);
               }
+              float sHit = gs_hit[lyC + oy][lxC + ox];
+              if (sHit < -0.5) continue;
               float zRel = abs(sLinZ - curLinZ) * zNorm;
               float w = (ox == 0 && oy == 0) ? 1.0 : exp2(-zRel * zRel * 2.0);
               float sOcc = gs_occ[lyC + oy][lxC + ox];
-              float sHit = gs_hit[lyC + oy][lxC + ox];
               m1 += sOcc * w;
               m2 += sOcc * sOcc * w;
               if (sHit > 0.0 && w > 0.25) {
@@ -1100,12 +1171,12 @@ float LinearizeDepth(float rawD, bool isRev) {
             int sx = lxC + kOuter4[k].x;
             int sy = lyC + kOuter4[k].y;
             float sLinZ = gs_linZ[sy][sx];
-            if (sLinZ < 0.0) continue;
+            float sHit = gs_hit[sy][sx];
+            if (sLinZ < 0.0 || sHit < -0.5) continue;
             float zRel = abs(sLinZ - curLinZ) * zNorm;
             float w = 0.55 * exp2(-zRel * zRel * 2.5);
             if (w > 0.05) {
               float sOcc = gs_occ[sy][sx];
-              float sHit = gs_hit[sy][sx];
               m1 += sOcc * w;
               m2 += sOcc * sOcc * w;
               if (sHit > 0.0 && w > 0.25) {
@@ -1207,13 +1278,15 @@ float LinearizeDepth(float rawD, bool isRev) {
                 float zDiff = abs(prevLinZ - expectedPrevLinZ) / zTol;
                 if (zDiff < 1.0) {
                   float4 tapH = g_TempHist_prev.Load(int3(ClampPx(tapCoord, output_size), 0));
-                  disoccValid += bw[t];
-                  innerMinOcc = min(innerMinOcc, tapH.x);
-                  innerMaxOcc = max(innerMaxOcc, tapH.x);
-                  innerValidCount += 1u;
-                  float wt = bw[t] * (1.0 - 0.5 * zDiff);
-                  histSum += tapH * wt;
-                  histWSum += wt;
+                  if (tapH.z >= -0.5) {
+                    disoccValid += bw[t];
+                    innerMinOcc = min(innerMinOcc, tapH.x);
+                    innerMaxOcc = max(innerMaxOcc, tapH.x);
+                    innerValidCount += 1u;
+                    float wt = bw[t] * (1.0 - 0.5 * zDiff);
+                    histSum += tapH * wt;
+                    histWSum += wt;
+                  }
                 }
               }
 
@@ -1232,8 +1305,11 @@ float LinearizeDepth(float rawD, bool isRev) {
                     float plz = LinearizeDepth(prd, isRev);
                     float err = abs(plz - expectedPrevLinZ) / zTol;
                     if (err < bestErr) {
-                      bestErr = err;
-                      bestHist = g_TempHist_prev.Load(int3(ClampPx(pNear + int2(rx, ry), output_size), 0));
+                      float4 candH = g_TempHist_prev.Load(int3(ClampPx(pNear + int2(rx, ry), output_size), 0));
+                      if (candH.z >= -0.5) {
+                        bestErr = err;
+                        bestHist = candH;
+                      }
                     }
                   }
                 }
@@ -1331,9 +1407,10 @@ float LinearizeDepth(float rawD, bool isRev) {
                                                                    : lerp(occC, mean3, flushMix);
                 outOcc = lerp(clampedHistOcc, curSample, alpha);
                 outVar = max(lerp(hist.y, var, max(alpha, 0.25)), (ghostReact > 0.5 && sigma3 > 0.03) ? max(var3, 0.06) : 0.0);
+                float safeHistZ = max(hist.z, 0.0);
                 outHit = (bestHit3 > 0.0)
-                             ? ((hist.z > 0.0) ? lerp(hist.z, bestHit3, max(0.30, ghostReact * 0.85)) : bestHit3)
-                             : (hist.z * lerp(0.80, 0.0, ghostReact));
+                             ? ((safeHistZ > 0.0) ? lerp(safeHistZ, bestHit3, max(0.30, ghostReact * 0.85)) : bestHit3)
+                             : (safeHistZ * lerp(0.80, 0.0, ghostReact));
                 outLen = hLen;
               }
             }
