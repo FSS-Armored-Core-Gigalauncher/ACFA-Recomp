@@ -844,7 +844,11 @@ bool SaveF6SettingsToPath(const AcfaFoundationBridge& bridge, const std::filesys
       << bridge.fplus_shadow_volfog.load(std::memory_order_relaxed) << '\n';
 
   out << "\n[space_sky]\n";
-  out << "space_sky_enabled=" << bridge.space_sky_enabled.load(std::memory_order_relaxed) << '\n';
+  // Real-Space Observatory skybox is strictly opt-in per Map/Mission preset (active on B7 by
+  // default); never persist space_sky_enabled=1 into Global Default (acfa_f6_settings.ini).
+  const uint32_t save_space_sky_en =
+      visual_only ? bridge.space_sky_enabled.load(std::memory_order_relaxed) : 0u;
+  out << "space_sky_enabled=" << save_space_sky_en << '\n';
   out << "space_sky_replace_vanilla="
       << bridge.space_sky_replace_vanilla.load(std::memory_order_relaxed) << '\n';
   out << "space_sky_preset=" << bridge.space_sky_preset.load(std::memory_order_relaxed) << '\n';
@@ -2734,6 +2738,8 @@ void EnsureF6SettingsLoaded(AcfaFoundationBridge* bridge) {
   if (!loaded && bridge) {
     loaded = true;
     LoadF6Settings(*bridge);
+    // Space Sky is per-map/mission opt-in only (e.g. B7), never enabled globally or in Garage.
+    bridge->space_sky_enabled.store(0u, std::memory_order_relaxed);
     const auto snap = GetLiveMissionSnapshot();
     AcfaPointLightManager::Get().OnActiveMapChanged(
         snap.in_mission ? snap.map_id : "garage",
@@ -2910,6 +2916,9 @@ PresetLoadTier ApplyVisualPresetFor(std::string_view mission_id, std::string_vie
   ResetVisualSettingsToDefaults(*bridge);
   const auto global_path = GetF6SettingsPath();
   LoadF6SettingsFromPath(*bridge, global_path, /*visual_only=*/true);
+  // Real-Space Observatory skybox is strictly per-map/mission opt-in (active on B7 by default,
+  // or any other map/mission where the user explicitly enables and saves it).
+  bridge->space_sky_enabled.store(0u, std::memory_order_relaxed);
   PresetLoadTier tier = PresetLoadTier::kGlobalDefault;
   std::string label = "Global Default (" + global_path.filename().generic_string() + ")";
 
