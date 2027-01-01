@@ -9,7 +9,9 @@ param(
 
     [string]$RexSdkDir = "",
 
-    [string]$PythonExecutable = ""
+    [string]$PythonExecutable = "",
+
+    [switch]$UseSccache
 )
 
 $ErrorActionPreference = "Stop"
@@ -139,6 +141,15 @@ try {
         }
     }
 
+    $ConfigurePreset = "win-amd64"
+    if ($UseSccache) {
+        if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
+            throw "-UseSccache requested, but sccache.exe was not found on PATH. Install via 'winget install Mozilla.sccache' or 'cargo install sccache'."
+        }
+        $ConfigurePreset = "win-amd64-sccache"
+        Write-Host "[build] Using sccache content-addressed compile cache (preset: $ConfigurePreset)"
+    }
+
     if ($Action -eq "configure" -or $Action -eq "all") {
         if ($UseSourceSdk) {
             $CacheFile = Join-Path $BuildDir "CMakeCache.txt"
@@ -155,7 +166,7 @@ try {
                     }
                 }
             }
-            $CmakeArgs = @("--preset", "win-amd64", "-DREXSDK_DIR=$SourceSdkForward", "-DREXGLUE_BUILD_TESTS=OFF")
+            $CmakeArgs = @("--preset", $ConfigurePreset, "-DREXSDK_DIR=$SourceSdkForward", "-DREXGLUE_BUILD_TESTS=OFF")
             if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
                 $PyForward = ($PythonExecutable -replace "\\", "/")
                 $CmakeArgs += "-DPYTHON_EXECUTABLE=$PyForward"
@@ -170,7 +181,7 @@ try {
             cmake @CmakeArgs
         }
         else {
-            cmake --preset win-amd64 "-DCMAKE_PREFIX_PATH=$SdkPrefixForward"
+            cmake --preset $ConfigurePreset "-DCMAKE_PREFIX_PATH=$SdkPrefixForward"
         }
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
@@ -178,7 +189,7 @@ try {
     }
 
     if ($Action -eq "build" -or $Action -eq "all") {
-        cmake --build --preset "win-amd64-$PresetConfig"
+        cmake --build --preset "$ConfigurePreset-$PresetConfig"
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }

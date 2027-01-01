@@ -95,6 +95,17 @@
             "inherits": "win-base"
         },
         {
+            "name": "win-amd64-sccache",
+            "displayName": "Windows AMD64 (sccache)",
+            "description": "Multi-config build for Windows AMD64 using Clang + sccache content-addressed compile cache",
+            "inherits": "win-base",
+            "binaryDir": "${sourceDir}/out/build/win-amd64",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER_LAUNCHER": "sccache",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "sccache"
+            }
+        },
+        {
             "name": "win-arm64",
             "displayName": "Windows ARM64",
             "description": "Multi-config build for Windows ARM64 using Clang",
@@ -105,6 +116,17 @@
             "displayName": "Linux AMD64",
             "description": "Multi-config build for Linux AMD64 using Clang",
             "inherits": "linux-base"
+        },
+        {
+            "name": "linux-amd64-sccache",
+            "displayName": "Linux AMD64 (sccache)",
+            "description": "Multi-config build for Linux AMD64 using Clang + sccache content-addressed compile cache",
+            "inherits": "linux-base",
+            "binaryDir": "${sourceDir}/out/build/linux-amd64",
+            "cacheVariables": {
+                "CMAKE_C_COMPILER_LAUNCHER": "sccache",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "sccache"
+            }
         },
         {
             "name": "linux-arm64",
@@ -129,6 +151,9 @@
         { "name": "win-amd64-debug", "configurePreset": "win-amd64", "configuration": "Debug" },
         { "name": "win-amd64-release", "configurePreset": "win-amd64", "configuration": "Release" },
         { "name": "win-amd64-relwithdebinfo", "configurePreset": "win-amd64", "configuration": "RelWithDebInfo" },
+        { "name": "win-amd64-sccache-debug", "configurePreset": "win-amd64-sccache", "configuration": "Debug" },
+        { "name": "win-amd64-sccache-release", "configurePreset": "win-amd64-sccache", "configuration": "Release" },
+        { "name": "win-amd64-sccache-relwithdebinfo", "configurePreset": "win-amd64-sccache", "configuration": "RelWithDebInfo" },
         { "name": "win-arm64-debug", "configurePreset": "win-arm64", "configuration": "Debug" },
         { "name": "win-arm64-release", "configurePreset": "win-arm64", "configuration": "Release" },
         { "name": "win-arm64-relwithdebinfo", "configurePreset": "win-arm64", "configuration": "RelWithDebInfo" },
