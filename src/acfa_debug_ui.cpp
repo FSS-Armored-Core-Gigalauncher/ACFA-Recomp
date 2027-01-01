@@ -6044,8 +6044,8 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::PushID("synth_spec_section");
           static constexpr const char* kSpecModes[] = {
               "Off (Vanilla Specular Maps)",
-              "GGX Neural (World / Environment Only)",
-              "GGX Neural (All Surfaces incl. NEXTs)",
+              "GGX Neural (World — Missing Specular Only)",
+              "GGX Neural (All Surfaces — Missing Specular Only)",
           };
           int spec_mode =
               static_cast<int>(bridge->synth_spec_mode.load(std::memory_order_relaxed));
@@ -6058,8 +6058,9 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
             }
           }
           ImGui::TextDisabled(
-              "Optional full-res (100%%) BC3 (RGB=GGX F0*Cavity, A=Per-Pixel GGX Roughness). Drives "
-              "Direct GGX, Karis EnvBRDF, and Hammon Rough Diffuse.");
+              "Automatically bypasses surfaces with an authored unmodded specular map (tf1) and "
+              "only creates BC3 GGX F0/Roughness maps for surfaces lacking one (no tf1, "
+              "diffuse-reused tf1==tf0, or flat/tiny dummy tf1).");
 
           SliderFloatWithRevert("GGX Roughness Blend", bridge->synth_spec_rough_blend,
                                 defs.synth_spec_rough_blend.load(std::memory_order_relaxed), 0.0f,
@@ -6084,9 +6085,6 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           SliderFloatWithRevert("Micro-Cavity Strength", bridge->synth_spec_cavity_strength,
                                 defs.synth_spec_cavity_strength.load(std::memory_order_relaxed),
                                 0.0f, 2.0f);
-          SliderFloatWithRevert("Vanilla tf1 Mask Fusion", bridge->synth_spec_tf1_fusion,
-                                defs.synth_spec_tf1_fusion.load(std::memory_order_relaxed), 0.0f,
-                                1.0f);
           SliderIntWithRevert("Max GPU Gens / Frame", bridge->synth_spec_max_gens_per_frame,
                               defs.synth_spec_max_gens_per_frame.load(std::memory_order_relaxed), 1,
                               32);
@@ -10698,8 +10696,6 @@ class AcfaMaterialStudioOverlay final : public rex::ui::DialogBase {
                                           0.00f, 1.50f, "%.2f");
             changed |= ImGui::SliderFloat("Micro-Cavity Strength", &e.gen_spec_cavity_strength,
                                           0.00f, 2.00f, "%.2f");
-            changed |= ImGui::SliderFloat("Vanilla tf1 Fusion", &e.gen_spec_tf1_fusion, 0.00f,
-                                          1.00f, "%.2f");
             if (ImGui::Button("Regenerate Neural Specular Map (This Texture)")) {
               mgr.UpsertEntry(active_, bridge);
               pending_regen_spec_seq_ = mgr.RequestRegenerateNeuralSpec(e.tf0_base_hash, bridge);
