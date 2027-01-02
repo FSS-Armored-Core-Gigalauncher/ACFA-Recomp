@@ -1082,6 +1082,15 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
     const bool probeValid = all(isfinite(origin)) && all(isfinite(nGeo)) &&
                             isfinite(linZ) && rayTMin < safeMaxDist;
 
+    // Unified Wave64 RTGI + Radiometric AO (0 extra rays, 0 extra VRAM):
+    // Perspective-scaled dual-band crevice + macro radii calibrated to AC:FA's 10m NEXT /
+    // 100m Hangar / 5km Arms Fort geometry (matching acfa_rt.cnd RTAO scale).
+    float rNearAo = 4.5 * (1.0 + 0.0035 * min(linZ, 600.0));
+    float rMacroAo = max(rNearAo * 1.6, 32.0) * (1.0 + 0.0020 * min(linZ, 800.0));
+    float dMinAo = max(0.25, rayTMin * 1.15);
+    float invNearSpan = rcp(max(rNearAo - dMinAo, 0.5));
+    float invMacroSpan = rcp(max(rMacroAo - dMinAo, 2.0));
+
     [loop]
     for (uint it = 0u; it < iters; ++it) {
       uint rIdx = it * 64u + rayInProbe;
@@ -1101,11 +1110,22 @@ void TraceSingleRtgiRay(float3 origin, float3 rayDir, float rayTMin, float3 rayJ
       shR += float4(rad.r, rad.r * rayDir);
       shG += float4(rad.g, rad.g * rayDir);
       shB += float4(rad.b, rad.b * rayDir);
-      skyAcc += sky;
+
+      // Dual-band crevice + macro AO coupled directly to this ray's bounce radiance:
+      // bright sunlit/thruster/flare hits relieve occlusion instead of fighting warm GI bounce.
+      float rayAoVis = 1.0;
       if (sky < 0.5) {
         distAcc += hDist;
         hitAcc += 1.0;
+        if (hDist > dMinAo) {
+          float nearOcc = pow(1.0 - saturate((hDist - dMinAo) * invNearSpan), 1.45);
+          float macroOcc = pow(1.0 - saturate((hDist - dMinAo) * invMacroSpan), 2.20) * 0.36;
+          float radLuma = dot(rad, float3(0.2126, 0.7152, 0.0722));
+          float bounceRelief = 1.0 - saturate(radLuma * 0.45);
+          rayAoVis = saturate(1.0 - max(nearOcc, macroOcc) * bounceRelief);
+        }
       }
+      skyAcc += rayAoVis;
       ghostAcc += ghost;
     }
   }
@@ -1831,7 +1851,10 @@ void AccumulatePackedProbe(float4 posZ, float4 normSky, uint4 sh01, uint2 sh2,
   float fogT = 1.0 - smoothstep(max(fog_fade_start, 100.0), max(fog_fade_end, fog_fade_start + 100.0), linZ) * 0.85;
   irrOverPi *= fogT;
 
-  g_RtgiOut[dispatch_id.xy] = float4(irrOverPi, finSky);
+  // Fade unified radiometric AO smoothly to 1.0 on distant vistas (matches AC:FA AO haze fade).
+  float unifiedAo = lerp(finSky, 1.0, smoothstep(200.0, 800.0, linZ));
+
+  g_RtgiOut[dispatch_id.xy] = float4(irrOverPi, unifiedAo);
     }
 }
 

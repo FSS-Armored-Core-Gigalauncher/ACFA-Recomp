@@ -65,13 +65,16 @@ add_library(acfa_common OBJECT ${ACFA_HOST_SOURCES})
 rexglue_setup_host_library(acfa_common)
 
 if (WIN32)
-  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
+  add_executable(acfa WIN32 src/main.cpp src/acfa_debug_ui.cpp src/acfa_music.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
 else ()
-  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
+  add_executable(acfa src/main.cpp src/acfa_debug_ui.cpp src/acfa_music.cpp src/acfa_point_lights.cpp src/acfa_material_studio.cpp src/acfa_cubemaps.cpp src/acfa_space_sky.cpp src/acfa_workbench_ipc.cpp src/acfa_save_paths.cpp)
 endif ()
 
 rexglue_setup_target(acfa)
 target_link_libraries(acfa PRIVATE acfa_common ac::core)
+if (TARGET libavcodec)
+  target_link_libraries(acfa PRIVATE libavcodec libavutil)
+endif ()
 ac_core_configure_build_stamp(
   TARGET acfa
   GAME_ID "acfa"

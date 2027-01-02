@@ -185,6 +185,10 @@ cbuffer AcfaGtaoCompositeConstants layout(cbuffer16) {
     refl_max_brightness   : f32;
     fplus_fill_size       : u32x2;
     cam_pos_world         : f32x4;
+    fog_start             : f32;
+    fog_inv_span          : f32;
+    fog_pad0              : f32;
+    fog_pad1              : f32;
 }
 
 cbuffer AcfaMatReflTable layout(cbuffer16) {
@@ -1403,6 +1407,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   float linZ = 65000.0;
   bool isSky = false;
   bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive ||
+                    (fog_inv_span > 1e-6) ||
                     ((flags & (kFlagHasCustomCubes | kFlagHasFplusShadowFill)) != 0u)) &&
                    depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
@@ -1543,6 +1548,14 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       }
     }
 
+    if (fog_inv_span > 1e-6) {
+      float fogT = saturate((linZ - fog_start) * fog_inv_span);
+      float aoHazeFade = saturate(max(fogT, smoothstep(200.0, 800.0, linZ)));
+      float csHazeFade = saturate(max(fogT, smoothstep(100.0, 280.0, linZ)));
+      aoFactor = lerp(aoFactor, float3(1.0, 1.0, 1.0), aoHazeFade);
+      contactFactor = lerp(contactFactor, float3(1.0, 1.0, 1.0), csHazeFade);
+    }
+
     float3 combined = aoFactor * contactFactor;
     float luma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
@@ -1636,8 +1649,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
     if (rtgiActive) {
       // Dedicated RTGI composite path (no skyReb crushing sun/specular, no litRatio distortion!):
-      //   Mode 0 (Replace Ambient): out = src + albedo * (E_rt/pi * gain - nativeHemiAmb * reb)
-      //   Mode 1 (Additive Bounce): out = src + albedo * (E_rt/pi * gain)
+      //   Mode 0 (Replace Ambient): out = base * unifiedAo + albedo * (E_rt/pi * gain)
+      //   Mode 1 (Additive Bounce): out = src  * unifiedAo + albedo * (E_rt/pi * gain)
       float3 rtIrrScaled = giIrr * max(gi_intensity, 0.0);
       float maxGi = max(gi_max_brightness, 0.05);
       float3 rtAdd = rtIrrScaled * estAlbedo;
@@ -1646,13 +1659,36 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
         rtAdd *= (compPeak / giPeak);
       }
+
+      // Unified Wave64 RTGI + Radiometric AO coupling:
+      // When separate RTAO/GTAO is OFF (!gtaoActive), apply the 16/32-ray radiometric AO carried
+      // in gi.a with Jimenez multi-bounce on real linearized G-Buffer albedo, smoothly relieved by
+      // warm GI bounce (giLift) and emissive protection, and faded by mission fog.
+      float3 unifiedAoMod = float3(1.0, 1.0, 1.0);
+      if (!gtaoActive) {
+        float aoVis = vSky;
+        if (fog_inv_span > 1e-6) {
+          float fogT = saturate((linZ - fog_start) * fog_inv_span);
+          aoVis = lerp(aoVis, 1.0, fogT);
+        }
+        float uAo = pow(saturate(aoVis), 1.15);
+        float3 mbAo = saturate(MultiBounceAO(uAo, estAlbedo));
+        float3 aoBase = max(lerp(uAo.xxx, mbAo, 0.85), float3(0.18, 0.18, 0.18));
+        float giLift = saturate(dot(rtAdd, float3(0.2126, 0.7152, 0.0722)) * 4.0);
+        float aoWeight = (rtgiReplaceAmb && haveNativeHemi)
+                             ? lerp(1.0, 0.72, saturate(gi_sky_rebalance))
+                             : 1.0;
+        unifiedAoMod = lerp(float3(1.0, 1.0, 1.0), aoBase,
+                            aoWeight * (1.0 - max(protectGi, giLift * 0.45)));
+      }
+
       if (rtgiReplaceAmb && haveNativeHemi) {
         float3 subAmb = nativeHemiAmb * estAlbedo * saturate(gi_sky_rebalance);
         float3 floorRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * 0.20;
-        float3 replaced = max(outRgb - subAmb * (1.0 - protectGi), floorRgb) + rtAdd * (1.0 - protectGi * 0.85);
-        outRgb = replaced;
+        float3 baseRgb = max(outRgb - subAmb * (1.0 - protectGi), floorRgb);
+        outRgb = baseRgb * unifiedAoMod + rtAdd * (1.0 - protectGi * 0.85);
       } else {
-        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) + rtAdd * (1.0 - protectGi * 0.85);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * unifiedAoMod + rtAdd * (1.0 - protectGi * 0.85);
       }
     } else {
       float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);
@@ -2116,6 +2152,7 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
   float linZ = 65000.0;
   bool isSky = false;
   bool needDepth = (contactActive || halfResGtao || volfogActive || giActive || reflActive ||
+                    (fog_inv_span > 1e-6) ||
                     ((flags & (kFlagHasCustomCubes | kFlagHasFplusShadowFill)) != 0u)) &&
                    depth_size.x > 0u && depth_size.y > 0u;
   if (needDepth) {
@@ -2256,6 +2293,14 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
       }
     }
 
+    if (fog_inv_span > 1e-6) {
+      float fogT = saturate((linZ - fog_start) * fog_inv_span);
+      float aoHazeFade = saturate(max(fogT, smoothstep(200.0, 800.0, linZ)));
+      float csHazeFade = saturate(max(fogT, smoothstep(100.0, 280.0, linZ)));
+      aoFactor = lerp(aoFactor, float3(1.0, 1.0, 1.0), aoHazeFade);
+      contactFactor = lerp(contactFactor, float3(1.0, 1.0, 1.0), csHazeFade);
+    }
+
     float3 combined = aoFactor * contactFactor;
     float luma = dot(srcRgb, float3(0.2126, 0.7152, 0.0722));
     float protect = smoothstep(emissive_protect * 0.4, max(emissive_protect, 0.01), luma);
@@ -2349,8 +2394,8 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
 
     if (rtgiActive) {
       // Dedicated RTGI composite path (no skyReb crushing sun/specular, no litRatio distortion!):
-      //   Mode 0 (Replace Ambient): out = src + albedo * (E_rt/pi * gain - nativeHemiAmb * reb)
-      //   Mode 1 (Additive Bounce): out = src + albedo * (E_rt/pi * gain)
+      //   Mode 0 (Replace Ambient): out = base * unifiedAo + albedo * (E_rt/pi * gain)
+      //   Mode 1 (Additive Bounce): out = src  * unifiedAo + albedo * (E_rt/pi * gain)
       float3 rtIrrScaled = giIrr * max(gi_intensity, 0.0);
       float maxGi = max(gi_max_brightness, 0.05);
       float3 rtAdd = rtIrrScaled * estAlbedo;
@@ -2359,13 +2404,36 @@ float3 ComputeWorldNormal(float2 uv, int2 depthPx, float linZ, bool hasValidTrue
         float compPeak = (giPeak * maxGi) / (giPeak + maxGi);
         rtAdd *= (compPeak / giPeak);
       }
+
+      // Unified Wave64 RTGI + Radiometric AO coupling:
+      // When separate RTAO/GTAO is OFF (!gtaoActive), apply the 16/32-ray radiometric AO carried
+      // in gi.a with Jimenez multi-bounce on real linearized G-Buffer albedo, smoothly relieved by
+      // warm GI bounce (giLift) and emissive protection, and faded by mission fog.
+      float3 unifiedAoMod = float3(1.0, 1.0, 1.0);
+      if (!gtaoActive) {
+        float aoVis = vSky;
+        if (fog_inv_span > 1e-6) {
+          float fogT = saturate((linZ - fog_start) * fog_inv_span);
+          aoVis = lerp(aoVis, 1.0, fogT);
+        }
+        float uAo = pow(saturate(aoVis), 1.15);
+        float3 mbAo = saturate(MultiBounceAO(uAo, estAlbedo));
+        float3 aoBase = max(lerp(uAo.xxx, mbAo, 0.85), float3(0.18, 0.18, 0.18));
+        float giLift = saturate(dot(rtAdd, float3(0.2126, 0.7152, 0.0722)) * 4.0);
+        float aoWeight = (rtgiReplaceAmb && haveNativeHemi)
+                             ? lerp(1.0, 0.72, saturate(gi_sky_rebalance))
+                             : 1.0;
+        unifiedAoMod = lerp(float3(1.0, 1.0, 1.0), aoBase,
+                            aoWeight * (1.0 - max(protectGi, giLift * 0.45)));
+      }
+
       if (rtgiReplaceAmb && haveNativeHemi) {
         float3 subAmb = nativeHemiAmb * estAlbedo * saturate(gi_sky_rebalance);
         float3 floorRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * 0.20;
-        float3 replaced = max(outRgb - subAmb * (1.0 - protectGi), floorRgb) + rtAdd * (1.0 - protectGi * 0.85);
-        outRgb = replaced;
+        float3 baseRgb = max(outRgb - subAmb * (1.0 - protectGi), floorRgb);
+        outRgb = baseRgb * unifiedAoMod + rtAdd * (1.0 - protectGi * 0.85);
       } else {
-        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) + rtAdd * (1.0 - protectGi * 0.85);
+        outRgb = max(outRgb, float3(0.0, 0.0, 0.0)) * unifiedAoMod + rtAdd * (1.0 - protectGi * 0.85);
       }
     } else {
       float shadowWeight = lerp(1.0 + saturate(gi_shadow_lift) * 1.5, 0.25, litRatio);

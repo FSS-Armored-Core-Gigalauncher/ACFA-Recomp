@@ -46,3 +46,11 @@ kIdentityMatAddr = 0x82BA83F0
 0x827150B0 = { name = "AcfaSmd4Parse" }
 0x82530508 = { name = "AcfaSmd4Finalize" }
 0x82548FB0 = { name = "AcfaLodAttachSlotResource" }
+
+# AppSoundSystem BGM hooks (src/acfa_hooks.cpp -> src/acfa_music.cpp)
+0x825DC4E8 = { name = "AcfaAppSoundPlayBgmImmediate" }
+0x825DCE58 = { name = "AcfaAppSoundPlayPreparedBgm" }
+0x825DCF28 = { name = "AcfaAppSoundStopBgm" }
+0x825DCDC0 = { name = "AcfaAppSoundUpdate" }
+0x825DBFB0 = { name = "AcfaAppSoundSetBgmVolume" }
+0x825DB860 = { name = "AcfaAppSoundIsCuePlaying" }

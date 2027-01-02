@@ -3,6 +3,7 @@
 #include "acfa_lod_state.h"
 #include "acfa_material_studio.h"
 #include "acfa_mission_presets.h"
+#include "acfa_music.h"
 #include "acfa_point_lights.h"
 #include "acfa_space_sky.h"
 #include "acfa_workbench_ipc.h"
@@ -3729,6 +3730,12 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
           ImGui::PopID();
           ImGui::EndTabItem();
         }
+
+        // ==================== SIMPLE: MUSIC ====================
+        if (ImGui::BeginTabItem("Music")) {
+          DrawMusicTabContent();
+          ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
       }
 
@@ -7338,6 +7345,12 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
         ImGui::EndTabItem();
       }
 
+      // ==================== MUSIC ====================
+      if (ImGui::BeginTabItem("Music")) {
+        DrawMusicTabContent();
+        ImGui::EndTabItem();
+      }
+
       // ==================== DEBUG ====================
       if (ImGui::BeginTabItem("Debug")) {
         if (ImGui::Combo("Debug View", &debug_view, kDebugViewNames.data(),
@@ -8139,6 +8152,408 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
   }
 
  private:
+  static std::string FormatOstTrackLabel(const music::OstTrackInfo& t) {
+    const uint32_t mins = t.duration_sec / 60u;
+    const uint32_t secs = t.duration_sec % 60u;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%s (%u:%02u)", t.title, mins, secs);
+    return std::string(buf);
+  }
+
+  void DrawMusicTabContent() {
+    ImGui::PushID("acfa_music_tab");
+
+    const music::MusicStatusSnapshot snap = music::GetStatusSnapshot();
+    const LiveMissionSnapshot live = GetLiveMissionSnapshot();
+
+    if (live.change_seq != music_last_live_seq_) {
+      music_last_live_seq_ = live.change_seq;
+      music_manual_target_ = false;
+      if (live.in_mission && !live.mission_id.empty()) {
+        music_target_mission_id_ = live.mission_id;
+        music_target_map_id_ = live.map_id;
+      } else {
+        music_target_mission_id_.clear();
+        music_target_map_id_.clear();
+      }
+    }
+
+    // ---- 1. Live Status Banner ----
+    if (!snap.wavebanks_ready) {
+      ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+                         "OST WaveBank (sound/bgm.xwb) not found in game data root.");
+      ImGui::Separator();
+    }
+
+    if (snap.in_mission && !snap.mission_id.empty()) {
+      ImGui::Text("Stage: %s - %s", snap.mission_id.c_str(), snap.mission_name.c_str());
+      ImGui::TextDisabled("Map: %s  |  Loaded Preset: %s", snap.map_name.c_str(),
+                          snap.loaded_file_label.c_str());
+    } else {
+      ImGui::TextDisabled("Location: Garage / Menu (Custom OST plays during missions only)");
+      ImGui::TextDisabled("Loaded Preset: %s", snap.loaded_file_label.c_str());
+    }
+
+    switch (snap.state) {
+      case music::PlaybackState::kPlayingCustom: {
+        const uint32_t mins = snap.current_track_duration_sec / 60u;
+        const uint32_t secs = snap.current_track_duration_sec % 60u;
+        ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.45f, 1.0f),
+                           "Now Playing (Custom OST): %s (%u:%02u)",
+                           snap.current_track_title.empty() ? snap.current_track_id.c_str()
+                                                            : snap.current_track_title.c_str(),
+                           mins, secs);
+        break;
+      }
+      case music::PlaybackState::kFadingOutForGameBgm:
+        ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.30f, 1.0f),
+                           "Fading out Custom OST for Game BGM (%s)...",
+                           snap.game_bgm_title.empty() ? snap.game_bgm_cue.c_str()
+                                                       : snap.game_bgm_title.c_str());
+        break;
+      case music::PlaybackState::kFadingOutStop:
+        ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.55f, 1.0f), "Stopping Custom OST...");
+        break;
+      case music::PlaybackState::kYieldingToGameBgm:
+        if (!snap.game_bgm_cue.empty()) {
+          ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
+                             "Yielding to Game Planned BGM: %s (cue: %s)",
+                             snap.game_bgm_title.c_str(), snap.game_bgm_cue.c_str());
+        } else {
+          ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Yielding to Game Planned BGM");
+        }
+        break;
+      case music::PlaybackState::kWaitingForMission:
+        if (snap.active_config.enabled) {
+          ImGui::TextDisabled("Status: Standby (will play in missions without planned game BGM)");
+        } else {
+          ImGui::TextDisabled("Status: Off");
+        }
+        break;
+      case music::PlaybackState::kIdle:
+      default:
+        ImGui::TextDisabled("Status: Off (Custom OST disabled)");
+        break;
+    }
+
+    if (snap.game_bgm_volume_pct == 0u) {
+      ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f),
+                         "Note: In-game BGM Volume is currently 0%% (Options -> Sound).");
+    }
+
+    ImGui::Separator();
+
+    // ---- 2. Main Toggle & Random / Manual OST Controls ----
+    bool enabled = snap.active_config.enabled;
+    if (ImGui::Checkbox("Play Random OST Track in Missions", &enabled)) {
+      music::SetLiveEnabled(enabled);
+    }
+    ImGui::SetItemTooltip(
+        "Plays a random track from the AC:FA OST during mission gameplay whenever the game's own "
+        "planned BGM is not playing.\n"
+        "If the game triggers planned music, our OST smoothly fades out to let the game's track "
+        "play.\n"
+        "Turning this off live stops our custom OST immediately, but never interrupts the game's "
+        "planned music.");
+
+    if (enabled && !snap.active_config.manual_select) {
+      ImGui::SameLine();
+      const bool can_reroll = snap.in_mission && !snap.game_bgm_active && snap.wavebanks_ready;
+      ImGui::BeginDisabled(!can_reroll);
+      if (ImGui::SmallButton("Reroll Track")) {
+        music::RerollRandomTrack();
+      }
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(can_reroll
+                              ? "Pick a different random OST track right now"
+                              : "Available during missions when Custom OST is active");
+      }
+    }
+
+    bool include_menu = snap.active_config.include_menu_in_random;
+    ImGui::BeginDisabled(snap.active_config.manual_select);
+    if (ImGui::Checkbox("Include Menu / Garage / Title Tracks in Random Pool", &include_menu)) {
+      music::SetLiveIncludeMenuInRandom(include_menu);
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+
+    bool manual_select = snap.active_config.manual_select;
+    if (ImGui::Checkbox("Manually Select OST Track", &manual_select)) {
+      music::SetLiveManualSelect(manual_select);
+    }
+    ImGui::SetItemTooltip(
+        "Override random selection and play a specific song from the AC:FA OST.");
+
+    const music::OstTrackInfo* selected_track =
+        music::FindOstTrackById(snap.active_config.manual_track_id);
+    if (!selected_track && !music::GetAllOstTracks().empty()) {
+      selected_track = &music::GetAllOstTracks().front();
+    }
+    const std::string track_preview =
+        selected_track ? FormatOstTrackLabel(*selected_track) : std::string("Select OST Track...");
+
+    ImGui::BeginDisabled(!manual_select);
+    ImGui::PushItemWidth(-1.0f);
+    if (ImGui::BeginCombo("##ManualOstTrackCombo", track_preview.c_str(),
+                          ImGuiComboFlags_HeightLarge)) {
+      ImGui::SeparatorText("Mission & Arena OST (21)");
+      for (const auto& t : music::GetAllOstTracks()) {
+        if (!t.is_mission_track) continue;
+        const bool is_sel = (selected_track && std::string_view(selected_track->id) == t.id);
+        const std::string lbl = FormatOstTrackLabel(t);
+        if (ImGui::Selectable(lbl.c_str(), is_sel)) {
+          music::SetLiveManualTrack(t.id);
+        }
+        if (is_sel) {
+          ImGui::SetItemDefaultFocus();
+        }
+      }
+      ImGui::SeparatorText("Menu, Garage & Title OST (9)");
+      for (const auto& t : music::GetAllOstTracks()) {
+        if (t.is_mission_track) continue;
+        const bool is_sel = (selected_track && std::string_view(selected_track->id) == t.id);
+        const std::string lbl = FormatOstTrackLabel(t);
+        if (ImGui::Selectable(lbl.c_str(), is_sel)) {
+          music::SetLiveManualTrack(t.id);
+        }
+        if (is_sel) {
+          ImGui::SetItemDefaultFocus();
+        }
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+
+    float vol_pct = snap.custom_volume * 100.0f;
+    ImGui::PushItemWidth(220.0f);
+    if (ImGui::SliderFloat("Custom OST Volume", &vol_pct, 0.0f, 150.0f, "%.0f%%")) {
+      music::SetCustomVolume(vol_pct * 0.01f);
+    }
+    ImGui::PopItemWidth();
+    ImGui::SetItemTooltip(
+        "Volume multiplier for our Custom OST (also scales with AC:FA's in-game BGM Volume: %u%%).",
+        snap.game_bgm_volume_pct);
+    if (std::fabs(snap.custom_volume - 1.0f) > 0.005f) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Reset##VolReset")) {
+        music::SetCustomVolume(1.0f);
+      }
+    }
+
+    ImGui::Separator();
+
+    // ---- 3. 3-Tier Preset Saving (Map Default / Mission Default / Global Default) ----
+    ImGui::SeparatorText("Save Music Default");
+
+    // Target Stage / Map picker (defaults to live mission; lets user configure any stage from Garage).
+    std::string target_preview;
+    if (!music_target_mission_id_.empty()) {
+      const AcfaMissionInfo* mi = FindMissionById(music_target_mission_id_);
+      const std::string mname =
+          mi ? std::string(mi->mission_name)
+             : (live.mission_id == music_target_mission_id_ ? live.mission_name
+                                                            : music_target_mission_id_);
+      const std::string map_name =
+          mi ? std::string(mi->map_name)
+             : (live.mission_id == music_target_mission_id_ ? live.map_name : music_target_map_id_);
+      const char* tag = music::HasMissionMusicPreset(music_target_mission_id_)
+                            ? " [Mission Saved]"
+                            : (music::HasMapMusicPreset(music_target_map_id_) ? " [Map Saved]" : "");
+      target_preview = music_target_mission_id_ + ": " + mname + " (" + map_name + ")" + tag;
+    } else if (!music_target_map_id_.empty()) {
+      const AcfaMapInfo* mp = FindMapById(music_target_map_id_);
+      target_preview = std::string("Map Only: ") +
+                       (mp ? std::string(mp->map_name) : music_target_map_id_) +
+                       (music::HasMapMusicPreset(music_target_map_id_) ? " [Map Saved]" : "");
+    } else {
+      target_preview = "Global Only (pick a mission or map below to save per-stage)";
+    }
+
+    const float follow_btn_w = (music_manual_target_ && live.in_mission) ? 92.0f : 0.0f;
+    ImGui::PushItemWidth(std::max(180.0f, ImGui::GetContentRegionAvail().x - follow_btn_w - 60.0f));
+    if (ImGui::BeginCombo("Target##MusicTargetCombo", target_preview.c_str(),
+                          ImGuiComboFlags_HeightLarge)) {
+      if (live.in_mission && !live.mission_id.empty()) {
+        const std::string live_lbl = "LIVE: " + live.mission_id + ": " + live.mission_name +
+                                     " (" + live.map_name + ")";
+        const bool sel_live =
+            (!music_manual_target_ && music_target_mission_id_ == live.mission_id);
+        if (ImGui::Selectable(live_lbl.c_str(), sel_live)) {
+          music_target_mission_id_ = live.mission_id;
+          music_target_map_id_ = live.map_id;
+          music_manual_target_ = false;
+        }
+        ImGui::Separator();
+      }
+
+      ImGui::SeparatorText("Story Missions (42)");
+      for (const auto& m : GetAllMissions()) {
+        if (m.category != MissionCategory::kStory) continue;
+        const char* tag = music::HasMissionMusicPreset(m.mission_id)
+                              ? " [Mission Saved]"
+                              : (music::HasMapMusicPreset(m.map_id) ? " [Map Saved]" : "");
+        const std::string item = std::string(m.mission_id) + ": " + m.mission_name + " (" +
+                                 m.map_name + ")" + tag;
+        const bool sel = (music_target_mission_id_ == m.mission_id);
+        if (ImGui::Selectable(item.c_str(), sel)) {
+          music_target_mission_id_ = m.mission_id;
+          music_target_map_id_ = m.map_id;
+          music_manual_target_ = !(live.in_mission && live.mission_id == m.mission_id);
+        }
+      }
+
+      ImGui::SeparatorText("Order Match / VS / AC Test");
+      for (const auto& m : GetAllMissions()) {
+        if (m.category == MissionCategory::kStory) continue;
+        const char* tag = music::HasMissionMusicPreset(m.mission_id)
+                              ? " [Mission Saved]"
+                              : (music::HasMapMusicPreset(m.map_id) ? " [Map Saved]" : "");
+        const std::string item = std::string(m.mission_id) + ": " + m.mission_name + " (" +
+                                 m.map_name + ")" + tag;
+        const bool sel = (music_target_mission_id_ == m.mission_id);
+        if (ImGui::Selectable(item.c_str(), sel)) {
+          music_target_mission_id_ = m.mission_id;
+          music_target_map_id_ = m.map_id;
+          music_manual_target_ = !(live.in_mission && live.mission_id == m.mission_id);
+        }
+      }
+
+      ImGui::SeparatorText("Maps Only (35)");
+      for (const auto& mp : GetAllMaps()) {
+        const std::string item = std::string("Map: ") + mp.map_name +
+                                 (music::HasMapMusicPreset(mp.map_id) ? " [Map Saved]" : "");
+        const bool sel = (music_target_mission_id_.empty() && music_target_map_id_ == mp.map_id);
+        if (ImGui::Selectable(item.c_str(), sel)) {
+          music_target_mission_id_.clear();
+          music_target_map_id_ = mp.map_id;
+          music_manual_target_ = true;
+        }
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::PopItemWidth();
+
+    if (music_manual_target_ && live.in_mission) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Follow Live")) {
+        music_target_mission_id_ = live.mission_id;
+        music_target_map_id_ = live.map_id;
+        music_manual_target_ = false;
+      }
+    }
+
+    const bool has_map_target = !music_target_map_id_.empty();
+    const bool has_mission_target = !music_target_mission_id_.empty();
+    const bool map_override_exists =
+        has_map_target && music::HasMapMusicPreset(music_target_map_id_);
+    const bool mission_override_exists =
+        has_mission_target && music::HasMissionMusicPreset(music_target_mission_id_);
+
+    const AcfaMapInfo* target_map_info =
+        has_map_target ? FindMapById(music_target_map_id_) : nullptr;
+    const std::string target_map_label =
+        target_map_info ? std::string(target_map_info->map_name) : music_target_map_id_;
+
+    // Row A: Save as Map Default + Clear Map Override
+    ImGui::BeginDisabled(!has_map_target);
+    if (ImGui::Button("Save as Map Default")) {
+      std::filesystem::path saved;
+      if (music::SaveMapMusicPreset(music_target_map_id_, snap.active_config, &saved)) {
+        music_status_ok_ = true;
+        music_status_msg_ = "Saved Map Default for " + target_map_label + " (" +
+                            saved.filename().generic_string() + ")";
+      } else {
+        music_status_ok_ = false;
+        music_status_msg_ = "Failed to save Map Default";
+      }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      if (has_map_target) {
+        ImGui::SetTooltip(
+            "Save current music toggle/track as the default for all missions on map '%s' "
+            "(whenever planned game music isn't playing).",
+            target_map_label.c_str());
+      } else {
+        ImGui::SetTooltip(
+            "Enter a mission or pick a target stage/map above to save a Map Default.");
+      }
+    }
+    if (map_override_exists) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Clear Map##ClearMusicMap")) {
+        if (music::ClearMapMusicPreset(music_target_map_id_)) {
+          music_status_ok_ = true;
+          music_status_msg_ = "Cleared Map Default for " + target_map_label;
+        }
+      }
+    }
+
+    // Row B: Save as Mission Default Only + Clear Mission Override
+    ImGui::BeginDisabled(!has_mission_target);
+    if (ImGui::Button("Save as Mission Default Only")) {
+      std::filesystem::path saved;
+      if (music::SaveMissionMusicPreset(music_target_mission_id_, snap.active_config, &saved)) {
+        music_status_ok_ = true;
+        music_status_msg_ = "Saved Mission Default for " + music_target_mission_id_ + " (" +
+                            saved.filename().generic_string() + ")";
+      } else {
+        music_status_ok_ = false;
+        music_status_msg_ = "Failed to save Mission Default";
+      }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      if (has_mission_target) {
+        ImGui::SetTooltip(
+            "Save current music toggle/track for mission '%s' only (overrides Map & Global).",
+            music_target_mission_id_.c_str());
+      } else {
+        ImGui::SetTooltip(
+            "Enter a mission or pick a target mission above to save a Mission Default.");
+      }
+    }
+    if (mission_override_exists) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Clear Mission##ClearMusicMission")) {
+        if (music::ClearMissionMusicPreset(music_target_mission_id_)) {
+          music_status_ok_ = true;
+          music_status_msg_ = "Cleared Mission Default for " + music_target_mission_id_;
+        }
+      }
+    }
+
+    // Row C: Save as Global Default (All Missions)
+    if (ImGui::Button("Save as Global Default (All Missions)")) {
+      std::filesystem::path saved;
+      if (music::SaveGlobalMusicPreset(snap.active_config, snap.custom_volume, &saved)) {
+        music_status_ok_ = true;
+        music_status_msg_ = "Saved Global Mission Music Default (" +
+                            saved.filename().generic_string() + ")";
+      } else {
+        music_status_ok_ = false;
+        music_status_msg_ = "Failed to save Global Music Default";
+      }
+    }
+    ImGui::SetItemTooltip(
+        "Save current music toggle, track selection, and Custom OST Volume as the global default "
+        "for all mission gameplay (used when no Mission or Map default overrides it).");
+
+    if (!music_status_msg_.empty()) {
+      const ImVec4 col =
+          music_status_ok_ ? ImVec4(0.4f, 1.0f, 0.5f, 1.0f) : ImVec4(1.0f, 0.55f, 0.3f, 1.0f);
+      ImGui::TextColored(col, "%s", music_status_msg_.c_str());
+    }
+
+    ImGui::PopID();
+  }
+
   rex::ui::IUISystem& ui_;
   std::string status_msg_;
   bool status_ok_ = true;
@@ -8148,6 +8563,14 @@ class AcfaDebugPanelOverlay final : public rex::ui::DialogBase {
   std::string selected_mission_id_;
   std::string selected_map_id_;
   bool manual_preset_selection_ = false;
+
+  // Music tab UI state
+  std::string music_status_msg_;
+  bool music_status_ok_ = true;
+  uint64_t music_last_live_seq_ = ~0ull;
+  std::string music_target_mission_id_;
+  std::string music_target_map_id_;
+  bool music_manual_target_ = false;
 };
 
 class AcfaMiniPerfHudOverlay final : public rex::ui::DialogBase {

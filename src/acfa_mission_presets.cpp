@@ -1,4 +1,5 @@
 #include "acfa_mission_presets.h"
+#include "acfa_music.h"
 
 #include <algorithm>
 #include <array>
@@ -313,6 +314,7 @@ VOID CALLBACK OnExitTimerFired(PTP_CALLBACK_INSTANCE /*inst*/, PVOID /*ctx*/,
   }
   if (fired) {
     (void)FinishPublishUnlocked(st, pending);
+    acfa::music::OnMissionExited();
     REXSYS_INFO(
         "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
         prev, zero_ms);
@@ -470,6 +472,7 @@ void OnGuestFileOpened(std::string_view canonical_path) {
       }
       if (do_apply) {
         const std::string label = FinishPublishUnlocked(st, pending);
+        acfa::music::OnMissionExited();
         REXSYS_INFO("AcfaMissionPresets: Returned to Garage/Menu (m730) -> loaded {}", label);
       }
       return;
@@ -504,6 +507,7 @@ void OnGuestFileOpened(std::string_view canonical_path) {
       REXSYS_INFO("AcfaMissionPresets: Reloaded mission '{}' ({}) [preset unchanged: {}]", code,
                   m_name, unchanged_label);
     }
+    acfa::music::OnMissionEventOpened(code, m_name, map_id, map_name);
     return;
   }
 
@@ -526,6 +530,7 @@ void OnGuestFileOpened(std::string_view canonical_path) {
     }
     if (do_apply) {
       (void)FinishPublishUnlocked(st, pending);
+      acfa::music::OnMissionExited();
       REXSYS_INFO(
           "AcfaMissionPresets: Exited '{}' to Menu/Garage (file='{}') -> restored Global Default",
           prev, canonical_path);
@@ -542,6 +547,7 @@ void OnGuestFileOpened(std::string_view canonical_path) {
     }
     if (fired) {
       (void)FinishPublishUnlocked(st, pending);
+      acfa::music::OnMissionExited();
       REXSYS_INFO(
           "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
           prev, zero_ms);
@@ -566,19 +572,18 @@ void OnSceneObjectCountSampled(uint32_t active_scene_obj_count) {
     if (active_scene_obj_count > 0u) {
       st.seen_scene_objs_in_mission = true;
       CancelExitTimerLocked(st);
-      return;
+    } else if (st.seen_scene_objs_in_mission) {
+      // Scene objects dropped to 0 after a loaded mission tore down: arm 3.1s one-shot timer so we
+      // cleanly revert to Global Default even if all menu/garage files stay cached in RAM (Retry
+      // re-opens mXXX_event.bnd / respawns objects well within 3s).
+      ArmExitTimerLocked(st);
+      fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
     }
-    if (!st.seen_scene_objs_in_mission) {
-      return;
-    }
-    // Scene objects dropped to 0 after a loaded mission tore down: arm 3.1s one-shot timer so we
-    // cleanly revert to Global Default even if all menu/garage files stay cached in RAM (Retry
-    // re-opens mXXX_event.bnd / respawns objects well within 3s).
-    ArmExitTimerLocked(st);
-    fired = CheckZeroObjExitLocked(st, pending, prev, zero_ms);
   }
+  acfa::music::OnSceneObjectCount(active_scene_obj_count);
   if (fired) {
     (void)FinishPublishUnlocked(st, pending);
+    acfa::music::OnMissionExited();
     REXSYS_INFO(
         "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
         prev, zero_ms);
@@ -631,6 +636,7 @@ LiveMissionSnapshot GetLiveMissionSnapshot() {
   }
   if (fired) {
     (void)FinishPublishUnlocked(st, pending);
+    acfa::music::OnMissionExited();
     REXSYS_INFO(
         "AcfaMissionPresets: Exited '{}' (0 scene objects for {}ms) -> restored Global Default",
         prev, zero_ms);

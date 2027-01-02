@@ -2,6 +2,7 @@
 
 #include "acfa_lod_state.h"
 #include "acfa_mesh_cache.h"
+#include "acfa_music.h"
 #include "acfa_smd4_synth.h"
 #include "acfa_addresses.h"
 #include "acfa_funcs.h"
@@ -1926,4 +1927,110 @@ REX_DETOUR(AcfaSubmitSceneCamera, rex::u32, (rex::u32 scene_renderer, rex::u32 r
   bridge->cpu_cam_valid.store(1u, std::memory_order_release);
   bridge->cpu_cam_seq.fetch_add(1u, std::memory_order_release);
   return ret;
+}
+
+// ============================================================================
+// AppSoundSystem BGM Hooks (Custom Mission OST Strict Yield & Volume Sync)
+// ============================================================================
+namespace {
+
+std::string ReadGuestAsciiZ(const rex::u8* base, rex::u32 guest_addr, size_t max_len) {
+  if (!base || guest_addr == 0u || max_len == 0u ||
+      !acfa::IsGuestSpanReadable(base, guest_addr, static_cast<rex::u32>(max_len), 1u)) {
+    return {};
+  }
+  const char* p = reinterpret_cast<const char*>(base + guest_addr);
+  size_t len = 0u;
+  while (len < max_len && p[len] != '\0') {
+    ++len;
+  }
+  return std::string(p, len);
+}
+
+}  // namespace
+
+REX_EXTERN(__imp__AcfaAppSoundPlayBgmImmediate);
+REX_HOOK_RAW(AcfaAppSoundPlayBgmImmediate) {
+  const rex::u32 self = ctx.r3.u32;
+  const rex::u32 desc_ptr = ctx.r4.u32;
+  const std::string attempted_cue = ReadGuestAsciiZ(base, desc_ptr + 4u, 32u);
+
+  __imp__AcfaAppSoundPlayBgmImmediate(ctx, base);
+
+  if (!base || !acfa::IsGuestSpanReadable(base, self, 400u, 4u)) {
+    return;
+  }
+  const auto saved_r3 = ctx.r3;
+  const rex::u32 is_playing =
+      rex::ppc::Call<rex::u32>(ctx, base, AcfaAppSoundIsCuePlaying, self + 184u);
+  ctx.r3 = saved_r3;
+
+  const std::string cur_cue = ReadGuestAsciiZ(base, self + 260u, 32u);
+  const rex::u32 bgm_vol = rex::memory::load_and_swap<rex::u32>(base + self + 392u);
+  acfa::music::OnGameBgmPlayAttempt(
+      is_playing != 0u, (is_playing != 0u && !cur_cue.empty()) ? cur_cue : attempted_cue, bgm_vol);
+}
+
+REX_EXTERN(__imp__AcfaAppSoundPlayPreparedBgm);
+REX_HOOK_RAW(AcfaAppSoundPlayPreparedBgm) {
+  const rex::u32 self = ctx.r3.u32;
+
+  __imp__AcfaAppSoundPlayPreparedBgm(ctx, base);
+
+  if (!base || !acfa::IsGuestSpanReadable(base, self, 400u, 4u)) {
+    return;
+  }
+  const auto saved_r3 = ctx.r3;
+  const rex::u32 is_playing =
+      rex::ppc::Call<rex::u32>(ctx, base, AcfaAppSoundIsCuePlaying, self + 184u);
+  ctx.r3 = saved_r3;
+
+  if (is_playing != 0u) {
+    const std::string cur_cue = ReadGuestAsciiZ(base, self + 260u, 32u);
+    const rex::u32 bgm_vol = rex::memory::load_and_swap<rex::u32>(base + self + 392u);
+    acfa::music::OnGameBgmPlayAttempt(true, cur_cue, bgm_vol);
+  }
+}
+
+REX_EXTERN(__imp__AcfaAppSoundStopBgm);
+REX_HOOK_RAW(AcfaAppSoundStopBgm) {
+  const rex::u32 self = ctx.r3.u32;
+
+  __imp__AcfaAppSoundStopBgm(ctx, base);
+
+  rex::u32 bgm_vol = 100u;
+  if (base && acfa::IsGuestSpanReadable(base, self, 400u, 4u)) {
+    bgm_vol = rex::memory::load_and_swap<rex::u32>(base + self + 392u);
+  }
+  acfa::music::OnGameBgmStopped(bgm_vol);
+}
+
+REX_EXTERN(__imp__AcfaAppSoundSetBgmVolume);
+REX_HOOK_RAW(AcfaAppSoundSetBgmVolume) {
+  const rex::u32 vol = ctx.r4.u32;
+
+  __imp__AcfaAppSoundSetBgmVolume(ctx, base);
+
+  acfa::music::OnGameBgmVolumeChanged(vol);
+}
+
+REX_EXTERN(__imp__AcfaAppSoundUpdate);
+REX_HOOK_RAW(AcfaAppSoundUpdate) {
+  const rex::u32 self = ctx.r3.u32;
+
+  __imp__AcfaAppSoundUpdate(ctx, base);
+
+  if (!base || !acfa::IsGuestSpanReadable(base, self, 400u, 4u)) {
+    return;
+  }
+  const auto saved_r3 = ctx.r3;
+  const rex::u32 is_playing =
+      rex::ppc::Call<rex::u32>(ctx, base, AcfaAppSoundIsCuePlaying, self + 184u);
+  ctx.r3 = saved_r3;
+
+  const std::string cur_cue =
+      (is_playing != 0u) ? ReadGuestAsciiZ(base, self + 260u, 32u) : std::string{};
+  const rex::u32 bgm_state = rex::memory::load_and_swap<rex::u32>(base + self + 388u);
+  const rex::u32 bgm_vol = rex::memory::load_and_swap<rex::u32>(base + self + 392u);
+  acfa::music::OnGameSoundTick(is_playing != 0u, cur_cue, bgm_state, bgm_vol);
 }

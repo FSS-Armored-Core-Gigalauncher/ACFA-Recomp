@@ -14,6 +14,7 @@
 
 #include "acfa_debug_ui.h"
 #include "acfa_mission_presets.h"
+#include "acfa_music.h"
 #include "acfa_save_paths.h"
 #include "acfa_workbench_ipc.h"
 #include "generated/acfa_init.h"
@@ -80,6 +81,7 @@ class AcfaApp : public rex::app::TitleApp {
 
   [[nodiscard]] rex::Result<void> OnTitleLaunch(rex::kernel::TitleRuntime& title) override {
     REX_TRY_VOID(TitleApp::OnTitleLaunch(title));
+    acfa::music::Initialize(title.GetTitlePaths().game_root.Get());
     acfa::InitializeVisualSettingsAndPresets();
     REX_TRY_VOID(acfa::RegisterAcfaDebugOverlays(GetUI()));
     acfa::StartWorkbenchIpc(GetUI());
@@ -89,11 +91,13 @@ class AcfaApp : public rex::app::TitleApp {
   void OnStop() override {
     acfa::StopWorkbenchIpc();
     acfa::ShutdownMissionPresets();
+    acfa::music::Shutdown();
     TitleApp::OnStop();
   }
 
   void OnRelease() override {
     acfa::ShutdownMissionPresets();
+    acfa::music::Shutdown();
     acfa::StopWorkbenchIpc();
     TitleApp::OnRelease();
   }
